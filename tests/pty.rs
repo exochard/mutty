@@ -494,6 +494,17 @@ fn the_page_of_keys_shields_what_it_covers() {
 }
 
 #[test]
+fn standing_in_a_folder_opens_it_however_deep_its_songs_are() {
+    let home = home("standing");
+    let album = home.join("Collection/Mina/Tides");
+    fs::create_dir_all(&album).unwrap();
+    fs::copy(music().join("1.mp3"), album.join("1.mp3")).unwrap();
+    let t = Term::run(home, Command::new(BIN));
+    let text = t.see("Harbour");
+    assert!(text.contains("standing-"), "{text}");
+}
+
+#[test]
 fn songs_show_even_when_they_cannot_be_remembered() {
     use std::os::unix::ffi::OsStrExt;
 

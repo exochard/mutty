@@ -166,13 +166,13 @@ fn tabs(f: &mut Frame, app: &mut App, colors: &Colors, area: Rect) {
         app.hits.push((place, Hit::Tab(i)));
         f.render_widget(label, place);
     }
-    // With songs on screen and none that are new there is nothing to wait for.
-    let known = app.browser.songs_here() > 0;
-    let reading = match app.reading.values().sum() {
+    // Without a new file there is nothing to wait for.
+    let (read, all) = app.reading.values().fold((0, 0), |sum, (r, a)| (sum.0 + r, sum.1 + a));
+    let reading = match read {
         _ if app.reading.is_empty() => None,
-        0 if known => None,
+        0 if all > 0 => None,
         0 => Some("Reading".to_string()),
-        count => Some(format!("Reading {}", songs(count))),
+        read => Some(format!("Reading {read} of {}", songs(all))),
     };
     if let Some(text) = reading {
         f.render_widget(Line::styled(text, colors.quiet).right_aligned(), row(area, 0));

@@ -3,11 +3,13 @@
 
 use std::collections::HashMap;
 use std::fs::{self, DirEntry, Metadata};
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lofty::config::ParseOptions;
@@ -130,10 +132,9 @@ pub struct Scanned {
 }
 
 pub enum ScanNews {
-    /// Songs read so far.
-    Reading(usize),
-    /// The songs as they were last time.
-    Remembered(Vec<Arc<Song>>),
+    /// The songs as far as they are known, and how many files have been read
+    /// for them. The others go by their names, or by what they were last time.
+    Reading(Vec<Arc<Song>>, usize),
     Songs(Vec<Arc<Song>>),
     Failed(String),
 }
@@ -142,6 +143,15 @@ const FORMATS: [&str; 14] = [
     "mp3", "flac", "ogg", "opus", "oga", "m4a", "m4b", "aac", "wav", "aiff", "aif", "wv", "ape", "mpc",
 ];
 
+/// Reading that takes longer than this shows what there is so far, and then
+/// again at every `PACE`.
+const PATIENCE: Duration = Duration::from_millis(150);
+const PACE: Duration = Duration::from_millis(400);
+/// How long to look for a first song when mutty starts inside a folder.
+const GLANCE: Duration = Duration::from_millis(150);
+
+/// Stands for the time of change of a file that has not been read.
+const UNREAD: i64 = i64::MIN;
 /// The cache is thrown away when its version differs.
 const CACHE_VERSION: u32 = 3;
 
@@ -156,8 +166,8 @@ struct Cached {
 /// Reads one folder and everything below it.
 pub struct Scanner {
     pub folder: PathBuf,
-    /// Where to keep what was read; `None` for a folder opened in passing.
-    pub cache: Option<PathBuf>,
+    /// Where to keep what was read.
+    pub cache: PathBuf,
     /// Set when nobody wants the songs any more.
     pub stop: Arc<AtomicBool>,
 }
@@ -180,13 +190,13 @@ impl Scanner {
         }
     }
 
-    fn scan(&self, tell: &(impl Fn(ScanNews) -> bool + Sync)) -> Result<()> {
+    fn scan(&self, tell: &impl Fn(ScanNews) -> bool) -> Result<()> {
         if self.stopped() {
             return Ok(());
         }
         let known = self.remembered();
         if !known.is_empty() {
-            tell(ScanNews::Remembered(known.values().map(|c| c.song.clone()).collect()));
+            tell(ScanNews::Reading(known.values().map(|c| c.song.clone()).collect(), 0));
         }
         let disk = fs::metadata(&self.folder)?.dev();
         fs::read_dir(&self.folder)?;
@@ -199,7 +209,8 @@ impl Scanner {
         }
         // The songs go first: they are worth more than saving them.
         tell(ScanNews::Songs(songs.iter().map(|c| c.song.clone()).collect()));
-        if fresh > 0 || songs.len() != before {
+        // An empty folder may be a disk that is not there today.
+        if !songs.is_empty() && (fresh > 0 || songs.len() != before) {
             self.remember(&songs).context("what was read could not be saved")?;
         }
         Ok(())
@@ -211,7 +222,7 @@ impl Scanner {
 
     fn remembered(&self) -> HashMap<PathBuf, Cached> {
         let read = || -> Option<Vec<Cached>> {
-            let bytes = fs::read(self.cache.as_ref()?).ok()?;
+            let bytes = fs::read(&self.cache).ok()?;
             let (version, rest) = postcard::take_from_bytes::<u32>(&bytes).ok()?;
             (version == CACHE_VERSION).then(|| postcard::from_bytes(rest).ok())?
         };
@@ -223,10 +234,9 @@ impl Scanner {
     }
 
     fn remember(&self, songs: &[Cached]) -> Result<()> {
-        let Some(cache) = &self.cache else { return Ok(()) };
         let mut bytes = postcard::to_stdvec(&CACHE_VERSION)?;
         bytes.extend(postcard::to_stdvec(songs)?);
-        write_whole(cache, &bytes)
+        write_whole(&self.cache, &bytes)
     }
 
     /// Audio files below a folder. Hidden folders, links and other disks stay out.
@@ -248,53 +258,70 @@ impl Scanner {
     }
 
     /// Every song, and how many of them had to be read: new and changed files
-    /// only, on every core.
+    /// only, on every core. When that takes a while, those still to come are
+    /// told by their names.
     fn read_all(
         &self,
         files: Vec<(PathBuf, Metadata)>,
         mut known: HashMap<PathBuf, Cached>,
-        tell: &(impl Fn(ScanNews) -> bool + Sync),
+        tell: &impl Fn(ScanNews) -> bool,
     ) -> (Vec<Cached>, usize) {
-        let mut done = Vec::with_capacity(files.len());
+        let mut songs = Vec::with_capacity(files.len());
         let mut unread = Vec::new();
         for (path, meta) in files {
+            let (changed, size) = (meta.ctime(), meta.size());
             match known.remove(&path) {
-                Some(c) if c.changed == meta.ctime() && c.size == meta.size() => done.push(c),
-                _ => unread.push((path, meta)),
+                Some(c) if c.changed == changed && c.size == size => songs.push(c),
+                _ => {
+                    let song = Arc::new(by_place(&path, &self.folder));
+                    unread.push((songs.len(), path, changed));
+                    songs.push(Cached {
+                        changed: UNREAD,
+                        size,
+                        song,
+                    });
+                }
             }
         }
         let next = AtomicUsize::new(0);
-        let fresh = Mutex::new(Vec::with_capacity(unread.len()));
+        let so_far = Mutex::new((songs, 0));
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
             .min(unread.len());
+        let work = || {
+            while let Some((place, path, changed)) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if self.stopped() {
+                    return;
+                }
+                let song = read_song(path, &self.folder);
+                let (songs, read) = &mut *so_far.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(song) = song {
+                    songs[*place].changed = *changed;
+                    songs[*place].song = Arc::new(song);
+                }
+                *read += 1;
+            }
+        };
         std::thread::scope(|scope| {
+            let (at_work, all_done) = mpsc::channel::<()>();
             for _ in 0..workers {
-                scope.spawn(|| {
-                    while let Some((path, meta)) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if self.stopped() {
-                            return;
-                        }
-                        let song = Arc::new(read_song(path));
-                        let read = {
-                            let mut fresh = fresh.lock().unwrap_or_else(PoisonError::into_inner);
-                            fresh.push(Cached {
-                                changed: meta.ctime(),
-                                size: meta.size(),
-                                song,
-                            });
-                            fresh.len()
-                        };
-                        if read % 100 == 0 {
-                            tell(ScanNews::Reading(read));
-                        }
-                    }
+                let at_work = at_work.clone();
+                scope.spawn(move || {
+                    work();
+                    drop(at_work);
                 });
             }
+            drop(at_work);
+            let mut wait = PATIENCE;
+            while all_done.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+                let (songs, read) = &*so_far.lock().unwrap_or_else(PoisonError::into_inner);
+                let songs = songs.iter().map(|c| c.song.clone()).collect();
+                tell(ScanNews::Reading(songs, *read));
+                wait = PACE;
+            }
         });
-        let count = unread.len();
-        done.extend(fresh.into_inner().unwrap_or_else(PoisonError::into_inner));
-        (done, count)
+        let (songs, ..) = so_far.into_inner().unwrap_or_else(PoisonError::into_inner);
+        (songs, unread.len())
     }
 }
 
@@ -320,14 +347,24 @@ fn is_audio(path: &Path) -> bool {
     FORMATS.iter().any(|f| f.eq_ignore_ascii_case(extension))
 }
 
-/// Whether a folder, or a folder directly in it, holds songs.
+/// Whether there are songs in a folder or anywhere below it, as far as one can
+/// see at a glance.
 pub fn holds_songs(folder: &Path) -> bool {
-    let Ok(disk) = fs::metadata(folder).map(|m| m.dev()) else {
-        return false;
-    };
-    let song = |e: &DirEntry| e.file_type().is_ok_and(|t| t.is_file()) && is_audio(&e.path());
-    let below = |e: &DirEntry| e.metadata().is_ok_and(|m| m.is_dir() && m.dev() == disk);
-    entries(folder).any(|e| song(&e) || below(&e) && entries(&e.path()).any(|e| song(&e)))
+    fn look(folder: &Path, disk: u64, until: Instant) -> bool {
+        let mut below = Vec::new();
+        for entry in entries(folder) {
+            if Instant::now() >= until {
+                return false;
+            }
+            match entry.metadata() {
+                Ok(meta) if meta.is_file() && is_audio(&entry.path()) => return true,
+                Ok(meta) if meta.is_dir() && meta.dev() == disk => below.push(entry.path()),
+                _ => {}
+            }
+        }
+        below.iter().any(|folder| look(folder, disk, until))
+    }
+    fs::metadata(folder).is_ok_and(|meta| look(folder, meta.dev(), Instant::now() + GLANCE))
 }
 
 /// A file's tags; `None` when it has none that can be read.
@@ -345,36 +382,64 @@ pub fn tags(path: &Path, pictures: bool) -> Option<TaggedFile> {
 }
 
 /// A song from its tags; what they leave out comes from the file's place.
-pub fn read_song(path: &Path) -> Song {
-    let file = tags(path, false);
-    let secs = file.as_ref().map_or(0.0, |f| f.properties().duration().as_secs_f64());
-    let tag = file.as_ref().and_then(|f| f.primary_tag().or_else(|| f.first_tag()));
+/// `None` when the file cannot be read at all.
+pub fn read_song(path: &Path, within: &Path) -> Option<Song> {
+    let place = by_place(path, within);
+    let Some(file) = tags(path, false) else {
+        let readable = fs::File::open(path).and_then(|mut f| f.read(&mut [0]));
+        return readable.is_ok().then_some(place);
+    };
+    let tag = file.primary_tag().or_else(|| file.first_tag());
     let text = |key: ItemKey| tag.and_then(|t| t.get_string(key)).map(clean).filter(|s| !s.is_empty());
-    let folder = path
-        .parent()
-        .and_then(Path::file_name)
-        .map(|n| clean(&n.to_string_lossy()));
-    let stem = path
-        .file_stem()
-        .map(|n| clean(&n.to_string_lossy()))
-        .unwrap_or_default();
-
     let (artist, album_artist) = (text(ItemKey::TrackArtist), text(ItemKey::AlbumArtist));
     let (artist, album_artist) = (artist.clone().or(album_artist.clone()), album_artist.or(artist));
-    let artist = artist.unwrap_or_else(|| "Unknown artist".to_string());
-    let album = text(ItemKey::AlbumTitle).or(folder).unwrap_or_default();
-    let title = text(ItemKey::TrackTitle).unwrap_or(stem);
-    let no = number(tag.and_then(Tag::track));
-    Song {
-        path: path.to_path_buf(),
-        title: bare_title(&title, &artist, &album, no).to_string(),
+    let artist = artist.unwrap_or(place.artist);
+    let album = text(ItemKey::AlbumTitle).unwrap_or(place.album);
+    let no = tag.and_then(Tag::track).map_or(place.no, |no| number(Some(no)));
+    let title = text(ItemKey::TrackTitle).map(|title| bare_title(&title, &artist, &album, no).to_string());
+    Some(Song {
+        title: title.unwrap_or(place.title),
         album_artist: album_artist.unwrap_or_else(|| artist.clone()),
         artist,
         album,
         year: tag.and_then(year),
         disc: number(tag.and_then(Tag::disk)).max(1),
         no,
-        secs,
+        secs: file.properties().duration().as_secs_f64(),
+        path: place.path,
+    })
+}
+
+/// What a file's place says about it: "Artist/Album/07 - Title.opus".
+pub fn by_place(path: &Path, within: &Path) -> Song {
+    let mut above = path.ancestors().skip(1).take_while(|folder| *folder != within);
+    let mut name = || Some(clean(&above.next()?.file_name()?.to_string_lossy()));
+    let album = name().unwrap_or_default();
+    let artist = name().unwrap_or_else(|| "Unknown artist".to_string());
+    let stem = clean(&path.file_stem().unwrap_or_default().to_string_lossy());
+    let (no, title) = numbered(&stem);
+    Song {
+        path: path.to_path_buf(),
+        title: title.to_string(),
+        album_artist: artist.clone(),
+        artist,
+        album,
+        year: None,
+        disc: 1,
+        no,
+        secs: 0.0,
+    }
+}
+
+/// "07 Title", "7. Title" and "7 - Title" are numbered; "99 Luftballons" is not.
+fn numbered(stem: &str) -> (u16, &str) {
+    let rest = stem.trim_start_matches(|c: char| c.is_ascii_digit());
+    let title = rest.trim_start_matches([' ', '.', '-', '_']);
+    let (digits, between) = (&stem[..stem.len() - rest.len()], &rest[..rest.len() - title.len()]);
+    let loose = between.is_empty() || between == " " && !digits.starts_with('0');
+    match digits.parse() {
+        Ok(no) if !loose && !title.is_empty() && digits.len() <= 3 => (no, title),
+        _ => (0, stem),
     }
 }
 
@@ -454,7 +519,7 @@ mod tests {
         odd.path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/not \xff text.mp3"));
         let scanner = Scanner {
             folder: PathBuf::from("/"),
-            cache: Some(folder.join("deep/enough")),
+            cache: folder.join("deep/enough"),
             stop: Arc::default(),
         };
         let cached = Cached {
@@ -465,6 +530,28 @@ mod tests {
         scanner.remember(&[cached]).unwrap();
         assert_eq!(*scanner.remembered()[&odd.path].song, odd);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_place_tells_who_and_what() {
+        let told = |path: &str| {
+            let s = by_place(Path::new(path), Path::new("/music"));
+            (s.artist, s.album, s.no, s.title)
+        };
+        let words = |a: &str, b: &str, no, t: &str| (a.to_string(), b.to_string(), no, t.to_string());
+        assert_eq!(
+            told("/music/Mina/Tides/07 - Lamp.opus"),
+            words("Mina", "Tides", 7, "Lamp")
+        );
+        assert_eq!(
+            told("/music/Tides/07 Lamp.mp3"),
+            words("Unknown artist", "Tides", 7, "Lamp")
+        );
+        assert_eq!(
+            told("/music/99 Luftballons.mp3"),
+            words("Unknown artist", "", 0, "99 Luftballons")
+        );
+        assert_eq!(told("/music/1999.mp3"), words("Unknown artist", "", 0, "1999"));
     }
 
     #[test]

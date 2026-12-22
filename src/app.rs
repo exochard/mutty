@@ -122,8 +122,8 @@ pub struct App {
     here: Option<PathBuf>,
     /// Songs of each folder that is read.
     folders: BTreeMap<PathBuf, Vec<Arc<Song>>>,
-    /// Songs read so far, while a folder is being read.
-    pub reading: BTreeMap<PathBuf, usize>,
+    /// Files read so far and files in all, while a folder is being read.
+    pub reading: BTreeMap<PathBuf, (usize, usize)>,
     /// The last scan, and how to stop it.
     scan: Option<(JoinHandle<()>, Arc<AtomicBool>)>,
     pub browser: Browser,
@@ -216,7 +216,7 @@ impl App {
         };
         let folders: Vec<PathBuf> = self.browser.places().iter().rev().filter_map(folder).collect();
         for folder in &folders {
-            self.reading.insert(folder.clone(), 0);
+            self.reading.insert(folder.clone(), (0, 0));
         }
         let before = self.scan.take().map(|(scan, stop)| {
             stop.store(true, Ordering::Relaxed);
@@ -226,7 +226,7 @@ impl App {
         let scanners: Vec<Scanner> = folders
             .into_iter()
             .map(|folder| Scanner {
-                cache: self.settings.folders.contains(&folder).then(|| cache_file(&folder)),
+                cache: cache_file(&folder),
                 folder,
                 stop: stop.clone(),
             })
@@ -320,10 +320,8 @@ impl App {
             return;
         }
         match scanned.news {
-            ScanNews::Reading(count) => {
-                self.reading.insert(scanned.folder, count);
-            }
-            ScanNews::Remembered(songs) => {
+            ScanNews::Reading(songs, count) => {
+                self.reading.insert(scanned.folder.clone(), (count, songs.len()));
                 self.folders.insert(scanned.folder, songs);
                 self.show_folders();
             }
@@ -1105,7 +1103,7 @@ fn lies(r: Rect, side: Side, from: Rect) -> bool {
     }
 }
 
-/// One file per music folder, at the folder's own path below the cache.
+/// One file per folder, at the folder's own path below the cache.
 fn cache_file(folder: &Path) -> PathBuf {
     let mut name = folder.strip_prefix("/").unwrap_or(folder).as_os_str().to_owned();
     name.push(".songs");

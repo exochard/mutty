@@ -17,7 +17,7 @@ mod text;
 mod ui;
 
 use std::io::stdout;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,6 +35,7 @@ use signal_hook::iterator::Signals;
 use app::{App, Msg, Next};
 use config::Source;
 use engine::Engine;
+use library::Song;
 
 const HELP: &str = "\
 mutty plays music in the terminal.
@@ -172,9 +173,15 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
 
     let mut app = App::new(settings, source, start.here, engine, covers, cell, tx);
     if !start.files.is_empty() {
-        app.play_songs(start.files.iter().map(|f| library::read_song(f).into()).collect(), 0);
+        app.play_songs(start.files.iter().map(|f| song(f).into()).collect(), 0);
     }
     show(&mut app, &session, &rx)
+}
+
+/// A file named on the command line, which stands for itself when unreadable.
+fn song(file: &Path) -> Song {
+    let within = file.ancestors().nth(2).unwrap_or(file);
+    library::read_song(file, within).unwrap_or_else(|| library::by_place(file, within))
 }
 
 /// Draw, wait for something to happen, repeat.
