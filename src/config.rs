@@ -12,7 +12,7 @@ use serde::Deserialize;
 use toml::{Table, Value};
 
 use crate::command::Command;
-use crate::layout::{self, Drawing, Pane, Views};
+use crate::layout::{self, Drawing, Hidden, Pane, Views};
 use crate::template::Template;
 
 pub const DEFAULT: &str = include_str!("default.toml");
@@ -21,6 +21,8 @@ const THEMES: &str = include_str!("themes.toml");
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Frame {
+    /// A ground of its own under a coloured heading.
+    Panel,
     None,
     Rule,
     Line,
@@ -29,6 +31,7 @@ pub enum Frame {
     Double,
 }
 
+/// What can be told of a song.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Field {
@@ -37,13 +40,40 @@ pub enum Field {
     Artist,
     Album,
     Year,
+    Date,
+    Genre,
+    Format,
+    Kbps,
+    Khz,
+    Size,
     Time,
+    File,
 }
 
 impl Field {
     /// Set to the right and never cut.
     pub fn is_number(self) -> bool {
-        matches!(self, Field::No | Field::Year | Field::Time)
+        use Field::*;
+        matches!(self, No | Year | Date | Kbps | Khz | Size | Time)
+    }
+
+    /// Above a column. A unit stands here once instead of on every row.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Field::No => "",
+            Field::Title => "Title",
+            Field::Artist => "Artist",
+            Field::Album => "Album",
+            Field::Year => "Year",
+            Field::Date => "Date",
+            Field::Genre => "Genre",
+            Field::Format => "Format",
+            Field::Kbps => "kbps",
+            Field::Khz => "kHz",
+            Field::Size => "MB",
+            Field::Time => "Length",
+            Field::File => "File",
+        }
     }
 }
 
@@ -58,12 +88,24 @@ pub enum Accent {
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub text: Color,
+    /// Names and numbers that are read first.
+    pub bright: Color,
     /// Words that stand back: a colour, or the text colour dimmed.
     pub quiet: Style,
+    /// Lines, and the part of a song that is still to come.
     pub line: Color,
+    /// What plays.
     pub accent: Accent,
-    /// Text on the accent colour.
-    pub ink: Color,
+    /// The far ends of the wave, and the loud half of a meter.
+    pub glow: Accent,
+    /// Albums among their songs.
+    pub heading: Color,
+    /// Below the row that the keys act on; the terminal's own colour stands for
+    /// that row with text and ground changed over.
+    pub cursor: Color,
+    pub panel: Color,
+    /// Below a heading, and below the row a waiting list is on.
+    pub band: Color,
     pub error: Color,
     pub background: Color,
 }
@@ -73,8 +115,27 @@ pub struct PaneStyle {
     pub title: String,
     pub frame: Option<Frame>,
     pub columns: Vec<(Field, Constraint)>,
-    pub text: Vec<Template>,
+    /// Whether songs stand under a line for their album.
+    pub albums: bool,
+    pub text: Vec<TextLine>,
+    pub facts: Vec<Field>,
     pub bars: Bars,
+    /// Cells of plain line before and after the wave.
+    pub lead: u16,
+    /// Cells for the names of albums beside their lanes.
+    pub side: u16,
+    /// Cells for a minute on a lane.
+    pub minute: u16,
+    /// Whether a line joins the wave to the place its song is from.
+    pub wire: bool,
+}
+
+/// A line of a text pane.
+#[derive(Clone, Debug)]
+pub struct TextLine {
+    pub text: Template,
+    /// Twice as large, where the terminal can.
+    pub large: bool,
 }
 
 /// How wide the bars of a picture are, and the space between them.
@@ -95,15 +156,19 @@ impl Default for Bars {
 pub struct Symbols {
     pub playing: String,
     pub paused: String,
-    /// Played, the head, still to come.
-    #[serde(deserialize_with = "letters::<_, 3>")]
-    pub progress: [char; 3],
     /// From lowest to full.
     #[serde(deserialize_with = "letters::<_, 8>")]
     pub bars: [char; 8],
     pub shuffle: String,
     pub repeat: String,
     pub repeat_one: String,
+    /// What the large digits are made of.
+    #[serde(deserialize_with = "letter")]
+    pub digits: char,
+    /// Lies, stands, then the corners: top left, top right, bottom left, bottom
+    /// right. The last one parts the line in two.
+    #[serde(deserialize_with = "letters::<_, 7>")]
+    pub lines: [char; 7],
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -141,6 +206,8 @@ pub struct Settings {
     /// Tab order.
     pub tabs: Vec<String>,
     pub views: Views,
+    /// Views and panes that are switched off at the start.
+    pub hide: Hidden,
     pub theme: Theme,
     pub symbols: Symbols,
     pub audio: Audio,
@@ -154,8 +221,14 @@ impl Settings {
             title: String::new(),
             frame: None,
             columns: Vec::new(),
+            albums: false,
             text: Vec::new(),
+            facts: Vec::new(),
             bars: Bars { bar: 1, gap: 0 },
+            lead: 0,
+            side: 0,
+            minute: 1,
+            wire: false,
         };
         self.panes.get(&pane).unwrap_or(&PLAIN)
     }
@@ -169,6 +242,7 @@ struct File {
     theme: String,
     mouse: bool,
     views: Vec<String>,
+    hide: Hidden,
     frame: Frame,
     view: BTreeMap<String, Drawing>,
     pane: BTreeMap<Pane, PaneFile>,
@@ -184,9 +258,15 @@ struct PaneFile {
     title: Option<String>,
     frame: Option<Frame>,
     columns: Option<String>,
+    albums: Option<bool>,
     text: Option<OneOrMore>,
+    facts: Option<String>,
     bar: Option<u16>,
     gap: Option<u16>,
+    lead: Option<u16>,
+    side: Option<u16>,
+    minute: Option<u16>,
+    wire: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -200,10 +280,15 @@ enum OneOrMore {
 #[serde(deny_unknown_fields)]
 struct Palette {
     text: String,
+    bright: String,
     quiet: String,
     line: String,
     accent: String,
-    ink: String,
+    glow: String,
+    heading: String,
+    cursor: String,
+    panel: String,
+    band: String,
     error: String,
     background: String,
 }
@@ -214,6 +299,10 @@ fn letters<'de, D: serde::Deserializer<'de>, const N: usize>(d: D) -> Result<[ch
     letters
         .try_into()
         .map_err(|_| serde::de::Error::custom(format!("{text:?} needs {N} characters")))
+}
+
+fn letter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<char, D::Error> {
+    letters::<D, 1>(d).map(|[letter]| letter)
 }
 
 fn color(name: &str) -> Result<Color> {
@@ -263,31 +352,53 @@ fn theme(name: &str, over: &Table) -> Result<Theme> {
         .try_into()
         .map_err(|e: toml::de::Error| anyhow!("colors: {}", e.message()))?;
     let color = |key: &str, name: &str| color(name).with_context(|| format!("colors.{key}"));
+    let accent = |key: &str, name: &str| match name {
+        "cover" => Ok(Accent::Cover),
+        name => color(key, name).map(Accent::Fixed),
+    };
     let text = color("text", &p.text)?;
     Ok(Theme {
         text,
+        bright: color("bright", &p.bright)?,
         quiet: match p.quiet.as_str() {
             "dim" => Style::new().fg(text).add_modifier(Modifier::DIM),
             name => Style::new().fg(color("quiet", name)?),
         },
         line: color("line", &p.line)?,
-        accent: match p.accent.as_str() {
-            "cover" => Accent::Cover,
-            name => Accent::Fixed(color("accent", name)?),
-        },
-        ink: color("ink", &p.ink)?,
+        accent: accent("accent", &p.accent)?,
+        glow: accent("glow", &p.glow)?,
+        heading: color("heading", &p.heading)?,
+        cursor: color("cursor", &p.cursor)?,
+        panel: color("panel", &p.panel)?,
+        band: color("band", &p.band)?,
         error: color("error", &p.error)?,
         background: color("background", &p.background)?,
     })
 }
 
+fn field(name: &str) -> Result<Field> {
+    Field::deserialize(Value::String(name.into())).map_err(|_| anyhow!("{name:?} is not a column"))
+}
+
 fn columns(text: &str) -> Result<Vec<(Field, Constraint)>> {
     let column = |word: &str| {
         let (name, size) = word.split_once(':').unwrap_or((word, "1fr"));
-        let field = Field::deserialize(Value::String(name.into())).map_err(|_| anyhow!("{name:?} is not a column"))?;
-        Ok((field, layout::parse_size(size)?))
+        Ok((field(name)?, layout::parse_size(size)?))
     };
     text.split_whitespace().map(column).collect()
+}
+
+fn text_line(line: &str) -> Result<TextLine> {
+    let large = line.strip_prefix("# ");
+    let is_plain = |line: &str| !line.contains(['|', '*', '~', '^']);
+    ensure!(
+        large.is_none_or(is_plain),
+        "text: a large line has one side and one look"
+    );
+    Ok(TextLine {
+        text: Template::parse(large.unwrap_or(line))?,
+        large: large.is_some(),
+    })
 }
 
 fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
@@ -300,11 +411,19 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         title: file.title.clone().unwrap_or_default(),
         frame: file.frame,
         columns: columns(file.columns.as_deref().unwrap_or_default())?,
-        text: lines.iter().map(|l| Template::parse(l)).collect::<Result<_>>()?,
+        albums: file.albums.unwrap_or(false),
+        text: lines.iter().map(|l| text_line(l)).collect::<Result<_>>()?,
+        facts: (file.facts.as_deref().unwrap_or_default().split_whitespace())
+            .map(field)
+            .collect::<Result<_>>()?,
         bars: Bars {
             bar: file.bar.unwrap_or(1).max(1),
             gap: file.gap.unwrap_or(0),
         },
+        lead: file.lead.unwrap_or(0),
+        side: file.side.unwrap_or(0),
+        minute: file.minute.unwrap_or(1).max(1),
+        wire: file.wire.unwrap_or(false),
     })
 }
 
@@ -480,6 +599,17 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
     for name in &file.views {
         ensure!(views.contains(name), "views lists {name:?}, which is not drawn");
     }
+    let parts = views.parts();
+    if let Some(name) = file.hide.iter().find(|name| !parts.contains(name.as_str())) {
+        bail!("hide lists {name:?}, which is not part of any view");
+    }
+    let is_drawn = |name: &str| views.contains(name) || Pane::named(name).is_some();
+    let keys = Keys::parse(&file.keys)?;
+    for (key, command) in &keys.0 {
+        if let Command::Toggle(name) = command {
+            ensure!(is_drawn(name), "keys.{key}: {name:?} is neither a pane nor a view");
+        }
+    }
     let mut panes = BTreeMap::new();
     for (pane, style) in &file.pane {
         panes.insert(
@@ -502,11 +632,12 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         mouse: file.mouse,
         frame: file.frame,
         tabs: file.views,
+        hide: file.hide,
         views,
         theme: theme(theme_name.unwrap_or(&file.theme), &file.colors)?,
         symbols: file.symbols,
         audio: file.audio,
-        keys: Keys::parse(&file.keys)?,
+        keys,
         panes,
     })
 }
@@ -573,6 +704,8 @@ fn music_folder() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::layout::{Rect, Size};
+
     use super::*;
 
     fn error(text: &str) -> String {
@@ -582,8 +715,8 @@ mod tests {
     #[test]
     fn the_built_in_settings_pass_their_own_checks() {
         let s = parse("config.toml", "", None).unwrap();
-        assert_eq!(s.tabs, ["library", "playing"]);
-        assert_eq!(s.theme.accent, Accent::Cover);
+        assert_eq!(s.tabs, ["library", "notes", "lanes"]);
+        assert_eq!(s.theme.accent, Accent::Fixed(Color::from_u32(0xdda15e)));
         for name in theme_names() {
             parse("config.toml", "", Some(&name)).unwrap();
         }
@@ -600,7 +733,7 @@ mod tests {
         .unwrap();
         assert_eq!(s.theme.accent, Accent::Fixed(Color::from_u32(0xff8800)));
         assert_eq!(s.pane(Pane::Songs).title, "Tracks");
-        assert_eq!(s.pane(Pane::Songs).columns.len(), 5);
+        assert_eq!(s.pane(Pane::Songs).columns.len(), 9);
         let press = |c| {
             s.keys
                 .command(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
@@ -625,6 +758,9 @@ mod tests {
         assert!(error("[symbols]\nbars = \"12\"").contains("needs 8 characters"));
         assert!(error("[pane.songs]\ncolumns = \"mood:3\"").contains("\"mood\" is not a column"));
         assert!(error("[pane.title]\ntext = \"{mood}\"").contains("{mood}"));
+        assert!(error("[pane.info]\nfacts = \"mood\"").contains("\"mood\" is not a column"));
+        assert!(error("hide = [\"sidebra\"]").contains("hide lists \"sidebra\""));
+        assert!(error("[keys]\nz = \"toggle sidebra\"").contains("keys.z: \"sidebra\" is neither"));
         assert!(error("colour = 1").contains("colour"));
     }
 
@@ -643,5 +779,39 @@ mod tests {
         let left = |held| s.keys.command(KeyEvent::new(KeyCode::Left, held)).cloned();
         assert_eq!(left(KeyModifiers::SHIFT), "seek -60".parse().ok());
         assert_eq!(left(KeyModifiers::NONE), "seek -5".parse().ok());
+    }
+
+    #[test]
+    fn switching_a_part_off_costs_the_others_nothing() {
+        let s = parse("default", "", None).unwrap();
+        for (width, height) in [(359, 89), (181, 89), (140, 50), (100, 32), (80, 24)] {
+            let screen = Rect::new(0, 0, width, height);
+            for (tab, part) in s
+                .tabs
+                .iter()
+                .flat_map(|tab| s.views.parts().into_iter().map(move |p| (tab, p)))
+            {
+                let place = |hidden| s.views.place(tab, screen, Size::new(7, 15), &hidden).panes;
+                let (before, after) = (place(Hidden::new()), place(Hidden::from([part.to_string()])));
+                let told = format!("{tab} at {width}x{height} without {part}");
+                for (pane, now) in &after {
+                    let was = before.iter().find(|(p, _)| p == pane).map_or(Rect::ZERO, |(_, r)| *r);
+                    // Where columns are shared, what goes may take its own along.
+                    let own = before.iter().find(|(p, _)| Pane::named(part) == Some(*p));
+                    let own = own.map_or(Size::ZERO, |(_, r)| r.as_size());
+                    assert!(
+                        now.width + own.width >= was.width && now.height + own.height >= was.height,
+                        "{told}: {pane:?} was {was}, is {now}"
+                    );
+                }
+                let gone = |pane: &&(Pane, Rect)| !after.iter().any(|(p, _)| *p == pane.0);
+                let gone: Vec<Pane> = before.iter().filter(gone).map(|(pane, _)| *pane).collect();
+                let own = before.iter().map(|(p, _)| *p).filter(|p| Pane::named(part) == Some(*p));
+                assert!(
+                    Pane::named(part).is_none() || gone == own.collect::<Vec<_>>(),
+                    "{told}: {gone:?}"
+                );
+            }
+        }
     }
 }

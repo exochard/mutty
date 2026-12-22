@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,9 +19,11 @@ use crate::command::{Command, PaneMove, Seek, Side, Spec, Step, ViewChoice, Volu
 use crate::config::{self, Settings, Source};
 use crate::cover::{Picture, Tint, Want};
 use crate::engine::{self, Engine, EngineEvent};
-use crate::layout::Pane;
+use crate::lanes::Lanes;
+use crate::layout::{Hidden, Pane, Placed, is_form};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
 use crate::mpv::EntryId;
+use crate::outlines::{self, Outlines};
 use crate::queue::Queue;
 
 pub enum Msg {
@@ -29,6 +31,8 @@ pub enum Msg {
     Engine(EngineEvent),
     Scanned(Scanned),
     Cover(Picture),
+    /// One more song has been measured.
+    Outlined,
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -69,15 +73,28 @@ pub enum Hit {
     Timeline,
 }
 
+/// How far mpv is with a song it was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    /// What it reports still belongs to the song before.
+    #[default]
+    Asked,
+    Opening,
+    Open,
+}
+
 /// The song as it plays.
 #[derive(Default)]
 pub struct Playback {
     entry: Option<EntryId>,
+    phase: Phase,
     /// The place in the queue that mpv goes on to by itself.
     next: Option<(EntryId, usize)>,
     /// Where the song was, and when that was read.
     position: f64,
     read_at: Option<Instant>,
+    /// Where to go once the song is open.
+    wanted: Option<f64>,
     pub length: f64,
     pub paused: bool,
     pub codec: String,
@@ -110,14 +127,21 @@ impl Playback {
     }
 }
 
+/// What the terminal is like.
+pub struct Display {
+    /// Width and height of a cell in pixels.
+    pub cell: Size,
+    /// Whether it can write in twice the size.
+    pub large_text: bool,
+}
+
 pub struct App {
     pub settings: Settings,
     source: Source,
     tx: Sender<Msg>,
     engine: Engine,
     covers: Sender<Option<Want>>,
-    /// Width and height of a cell in pixels.
-    pub cell: Size,
+    pub display: Display,
     /// The folder mutty was opened on, beside those in the settings.
     here: Option<PathBuf>,
     /// Songs of each folder that is read.
@@ -133,6 +157,10 @@ pub struct App {
     pub volume: f64,
     pub muted: bool,
     pub analysis: Option<Arc<Analysis>>,
+    /// Opened by the first drawing that needs it.
+    outlines: Option<Outlines>,
+    /// The song the cursor is on while the queue is empty, and since when.
+    resting: Option<(PathBuf, Instant)>,
     pub cover: Option<Protocol>,
     /// The song has no cover, rather than one that is still on its way.
     pub coverless: bool,
@@ -141,13 +169,17 @@ pub struct App {
     /// How often the terminal has dropped its pictures.
     cover_turn: u32,
     pub tab: usize,
+    pub hidden: Hidden,
     pub focus: Pane,
     pub typing: Option<(Typing, String)>,
     pub message: Option<Message>,
     /// The first line of the help that shows, while it is open.
     pub help: Option<usize>,
-    /// What the last drawing put where.
-    pub panes: Vec<(Pane, Rect)>,
+    /// There is more of it than fits.
+    pub help_goes_on: bool,
+    /// The size of the window, and what the last drawing put where.
+    pub screen: Rect,
+    pub placed: Placed,
     pub hits: Vec<(Rect, Hit)>,
 }
 
@@ -159,6 +191,8 @@ pub struct Message {
 }
 
 const MESSAGE_FOR: Duration = Duration::from_secs(5);
+/// A cursor passes many songs. One it stays on this long is worth a wave.
+const REST: Duration = Duration::from_millis(150);
 
 impl App {
     pub fn new(
@@ -167,19 +201,20 @@ impl App {
         here: Option<PathBuf>,
         engine: Engine,
         covers: Sender<Option<Want>>,
-        cell: Size,
+        display: Display,
         tx: Sender<Msg>,
     ) -> Self {
-        let places = places(&settings, here.as_ref());
+        let places = places(&settings.folders, here.as_ref());
         let open = here.clone().map_or(Place::Everywhere, Place::Folder);
         let volume = settings.audio.volume;
+        let hidden = settings.hide.clone();
         let mut app = App {
             settings,
             source,
             tx,
             engine,
             covers,
-            cell,
+            display,
             here,
             folders: BTreeMap::new(),
             reading: BTreeMap::new(),
@@ -191,17 +226,22 @@ impl App {
             volume,
             muted: false,
             analysis: None,
+            outlines: None,
+            resting: None,
             cover: None,
             coverless: false,
             tint: None,
             wanted_cover: None,
             cover_turn: 0,
             tab: 0,
+            hidden,
             focus: Pane::Songs,
             typing: None,
             message: None,
             help: None,
-            panes: Vec::new(),
+            help_goes_on: false,
+            screen: Rect::ZERO,
+            placed: Placed::default(),
             hits: Vec::new(),
         };
         app.scan();
@@ -272,6 +312,8 @@ impl App {
             Msg::Engine(event) => self.heard(event),
             Msg::Scanned(scanned) => self.scanned(scanned),
             Msg::Cover(picture) => self.covered(picture),
+            // It is on screen, and every message brings a new drawing.
+            Msg::Outlined => {}
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -293,12 +335,15 @@ impl App {
             let set = self.engine.output(&new.output);
             self.check(set);
         }
+        if self.settings.hide != before.hide {
+            self.hidden.clone_from(&self.settings.hide);
+        }
         // A volume set by hand stays until the file names another.
         if new.volume != old.volume {
             self.set_volume(new.volume);
         }
         if self.settings.folders != before.folders {
-            let places = places(&self.settings, self.here.as_ref());
+            let places = places(&self.settings.folders, self.here.as_ref());
             self.reading.clear();
             self.folders.retain(|f, _| places.contains(&Place::Folder(f.clone())));
             self.browser.set_places(places);
@@ -318,6 +363,9 @@ impl App {
         let known = |row: &PlaceRow| matches!(&row.place, Place::Folder(f) if *f == scanned.folder);
         if !self.browser.places().iter().any(known) {
             return;
+        }
+        if let ScanNews::Reading(songs, _) | ScanNews::Songs(songs) = &scanned.news {
+            self.queue.renew(songs);
         }
         match scanned.news {
             ScanNews::Reading(songs, count) => {
@@ -346,8 +394,8 @@ impl App {
         }
     }
 
-    /// Whose cover to show: the song that plays, or before that the one under
-    /// the cursor.
+    /// The song the deck is about: the one that plays or would go on, and with
+    /// an empty queue the one under the cursor.
     pub fn subject(&self) -> Option<&Arc<Song>> {
         self.queue.current().or(self.browser.selected())
     }
@@ -376,9 +424,14 @@ impl App {
     fn heard(&mut self, event: EngineEvent) {
         match event {
             EngineEvent::Started(entry) => self.started(entry),
+            EngineEvent::Running if self.playback.phase == Phase::Asked => {}
             EngineEvent::Running => {
+                self.playback.phase = Phase::Open;
                 self.playback.failures = 0;
-                self.read_position();
+                match self.playback.wanted.take() {
+                    Some(to) => self.go_to(to),
+                    None => self.read_position(),
+                }
             }
             // Another song has been chosen since.
             EngineEvent::Ended(entry, _) if self.playback.entry != Some(entry) => {}
@@ -420,6 +473,9 @@ impl App {
             self.playback.entry = Some(entry);
             self.begin();
         }
+        if self.playback.entry == Some(entry) && self.playback.phase == Phase::Asked {
+            self.playback.phase = Phase::Opening;
+        }
     }
 
     /// Point the queue at another song. A cursor on the one that plays goes along.
@@ -449,22 +505,76 @@ impl App {
 
     /// The queue points at a song that mpv has just opened.
     fn begin(&mut self) {
+        self.playback.phase = Phase::Asked;
         self.playback.position = 0.0;
         self.playback.read_at = None;
+        self.playback.wanted = None;
         self.playback.length = self.queue.current().map_or(0.0, |s| s.secs);
         self.follow();
-        self.analyse();
     }
 
-    fn analyse(&mut self) {
-        let song = self.queue.current().map(|s| s.path.clone());
+    /// Seconds of the song that the deck shows.
+    pub fn length(&self) -> f64 {
+        match self.subject() {
+            Some(song) if !self.playback.is_playing() || self.playback.length == 0.0 => song.secs,
+            _ => self.playback.length,
+        }
+    }
+
+    /// Keep the wave on the song that the deck shows. With an empty queue that is
+    /// the one under the cursor, once the cursor rests there: how long until then.
+    pub fn tend_wave(&mut self) -> Option<Duration> {
+        let song = self.subject().map(|s| s.path.clone());
         if self.analysis.as_ref().map(|a| &a.file) == song.as_ref() {
-            return;
+            return None;
         }
         if let Some(old) = self.analysis.take() {
             old.cancel();
         }
-        self.analysis = song.and_then(|file| Analysis::start(&file).ok());
+        let song = song?;
+        if self.queue.current().is_none() {
+            if self.resting.as_ref().is_none_or(|(on, _)| *on != song) {
+                self.resting = Some((song.clone(), Instant::now()));
+            }
+            let since = self.resting.as_ref().map_or(REST, |(_, at)| at.elapsed());
+            if let Some(left) = REST.checked_sub(since).filter(|left| !left.is_zero()) {
+                return Some(left);
+            }
+        }
+        // Without a thread for it the song plays all the same, only unseen.
+        self.analysis = Analysis::start(&song).ok();
+        None
+    }
+
+    /// The songs of the list as lanes, and the cells that stand for time, while
+    /// the screen shows them.
+    pub fn lanes(&self) -> Option<(Lanes, Rect)> {
+        let (_, area) = self.placed.panes.iter().find(|(pane, _)| *pane == Pane::Lanes)?;
+        let style = self.settings.pane(Pane::Lanes);
+        let side = style.side.min(area.width / 3);
+        let time = Rect {
+            x: area.x + side,
+            width: area.width - side,
+            ..*area
+        };
+        let secs = |song: usize| self.browser.song(song).map_or(0.0, |s| s.secs);
+        let lanes = Lanes::new(self.browser.song_albums(), secs, time.width, style.minute);
+        Some((lanes, time))
+    }
+
+    /// Have the outlines of these songs of the list measured, unless they are
+    /// known.
+    pub fn want_outlines(&mut self, songs: impl DoubleEndedIterator<Item = usize>) {
+        let tx = self.tx.clone();
+        let outlines = self.outlines.get_or_insert_with(|| {
+            // Without a main loop there is no screen to draw them on.
+            Outlines::open(cache_folder().join("outlines"), move || drop(tx.send(Msg::Outlined)))
+        });
+        outlines.want(songs.filter_map(|i| self.browser.song(i)));
+    }
+
+    pub fn outlines(&self) -> Option<MutexGuard<'_, outlines::State>> {
+        self.outlines.as_ref().map(Outlines::state)
     }
 
     /// Tell mpv what comes after this song, so the change has no gap.
@@ -481,7 +591,6 @@ impl App {
     fn stopped(&mut self) {
         self.playback = Playback {
             paused: self.playback.paused,
-            length: self.queue.current().map_or(0.0, |s| s.secs),
             ..Playback::default()
         };
     }
@@ -539,12 +648,19 @@ impl App {
     /// The songs under the cursor: one, or all of an artist, album or place.
     fn chosen(&self) -> Vec<Arc<Song>> {
         match self.focus {
-            Pane::Songs => self.browser.selected().cloned().into_iter().collect(),
+            Pane::Songs | Pane::Lanes => self.browser.selected().cloned().into_iter().collect(),
             Pane::Queue => self.queue.song(self.queue_cursor.at).cloned().into_iter().collect(),
             Pane::Places | Pane::Artists | Pane::Albums => self.browser.songs().cloned().collect(),
-            Pane::Tabs | Pane::Cover | Pane::Title | Pane::Spectrum | Pane::Wave | Pane::Progress | Pane::Line => {
-                Vec::new()
-            }
+            Pane::Tabs
+            | Pane::Info
+            | Pane::Title
+            | Pane::Clock
+            | Pane::Wave
+            | Pane::Output
+            | Pane::Notes
+            | Pane::Spectrum
+            | Pane::Cover
+            | Pane::Line => Vec::new(),
         }
     }
 
@@ -552,7 +668,7 @@ impl App {
         match self.focus {
             Pane::Queue if self.queue.len() > 0 => self.play_place(self.queue_cursor.at),
             Pane::Queue => {}
-            Pane::Songs => self.play_songs(self.browser.songs().cloned().collect(), self.browser.song.at),
+            Pane::Songs | Pane::Lanes => self.play_songs(self.browser.songs().cloned().collect(), self.browser.song.at),
             _ => self.play_songs(self.chosen(), 0),
         }
     }
@@ -586,13 +702,8 @@ impl App {
             _ if !was_current => {}
             Some(place) if self.playback.is_playing() => self.open(place),
             Some(_) => {}
-            None => self.stop(),
+            None => self.halt(),
         }
-    }
-
-    fn stop(&mut self) {
-        self.halt();
-        self.analyse();
     }
 
     fn pause(&mut self) {
@@ -629,12 +740,20 @@ impl App {
             Seek::Share(share) => length * share,
         };
         // Seeking onto the very end would skip to the next song by surprise.
-        let to = to.clamp(0.0, (length - 1.0).max(0.0));
-        let sought = self.engine.seek(to);
-        if self.check(sought).is_some() {
-            self.playback.position = to;
-            self.playback.read_at = None;
+        self.go_to(to.clamp(0.0, (length - 1.0).max(0.0)));
+    }
+
+    fn go_to(&mut self, to: f64) {
+        if self.playback.phase == Phase::Open {
+            let sought = self.engine.seek(to);
+            if self.check(sought).is_none() {
+                return self.read_position();
+            }
+        } else {
+            self.playback.wanted = Some(to);
         }
+        self.playback.position = to;
+        self.playback.read_at = None;
     }
 
     fn turn_volume(&mut self, volume: Volume) {
@@ -680,13 +799,24 @@ impl App {
                 let len = b.album_rows();
                 (&mut b.album, len)
             }
-            Pane::Songs => {
+            Pane::Songs | Pane::Lanes => {
                 let len = b.song_rows();
                 (&mut b.song, len)
             }
             Pane::Queue => (&mut self.queue_cursor, self.queue.len()),
             _ => return None,
         })
+    }
+
+    /// Up and down in a list. On lanes that is the song above or below.
+    fn step_rows(&mut self, by: i32) {
+        if self.focus != Pane::Lanes {
+            return self.step_cursor(by);
+        }
+        if let Some((lanes, _)) = self.lanes() {
+            let at = self.browser.song.at;
+            self.browser.song.at = lanes.beside(at, by).unwrap_or(at);
+        }
     }
 
     fn step_cursor(&mut self, by: i32) {
@@ -711,18 +841,27 @@ impl App {
 
     fn page(&self) -> i32 {
         let height = self
+            .placed
             .panes
             .iter()
             .find(|(p, _)| *p == self.focus)
             .map_or(20, |(_, r)| r.height);
-        i32::from(height / 2).max(1)
+        // A lane is as high as several rows.
+        let rows = if self.focus == Pane::Lanes { 6 } else { 2 };
+        i32::from(height / rows).max(1)
     }
 
     fn lists(&self) -> Vec<(Pane, Rect)> {
-        self.panes.iter().copied().filter(|(p, _)| p.is_list()).collect()
+        self.placed.panes.iter().copied().filter(|(p, _)| p.is_list()).collect()
     }
 
     fn move_focus(&mut self, to: PaneMove) {
+        // Beside a song on a lane is another song.
+        match to {
+            PaneMove::To(Side::Left) if self.focus == Pane::Lanes => return self.step_cursor(-1),
+            PaneMove::To(Side::Right) if self.focus == Pane::Lanes => return self.step_cursor(1),
+            _ => {}
+        }
         let lists = self.lists();
         let Some(here) = lists.iter().position(|(p, _)| *p == self.focus) else {
             return self.settle_focus();
@@ -741,16 +880,15 @@ impl App {
         }
     }
 
-    /// Keep the cursor in a list that is on screen.
+    /// Keep the cursor in a list that is on screen, and out of one that is not.
     pub fn settle_focus(&mut self) {
         let lists = self.lists();
         if !lists.iter().any(|(p, _)| *p == self.focus) {
-            let wanted = [Pane::Songs, Pane::Queue]
+            let wanted = [Pane::Songs, Pane::Lanes, Pane::Queue]
                 .into_iter()
                 .find(|w| lists.iter().any(|(p, _)| p == w));
-            if let Some(pane) = wanted.or(lists.first().map(|(p, _)| *p)) {
-                self.focus = pane;
-            }
+            let pane = wanted.or(lists.first().map(|(p, _)| *p));
+            self.focus = pane.unwrap_or(Pane::Wave);
         }
     }
 
@@ -772,19 +910,45 @@ impl App {
         }
     }
 
+    fn toggle(&mut self, name: &str) {
+        match self.toggled(name) {
+            Some(hidden) => self.hidden = hidden,
+            None => self.complain(format!("There is no {name} on this screen")),
+        }
+    }
+
+    /// What is hidden once a view or pane is switched off or on; `None` where
+    /// that makes no difference to the screen.
+    pub fn toggled(&self, name: &str) -> Option<Hidden> {
+        let mut hidden = self.hidden.clone();
+        if !hidden.remove(name) {
+            hidden.insert(name.to_string());
+        }
+        (self.place(self.tab, &hidden) != self.place(self.tab, &self.hidden)).then_some(hidden)
+    }
+
+    /// What a tab puts where on the screen as it is.
+    pub fn place(&self, tab: usize, hidden: &Hidden) -> Placed {
+        (self.settings.views).place(&self.settings.tabs[tab], self.screen, self.display.cell, hidden)
+    }
+
+    /// Go to the songs, in the form this screen has them.
+    fn show_songs(&mut self) {
+        self.show_pane(if self.has_lanes() { Pane::Lanes } else { Pane::Songs });
+    }
+
+    fn has_lanes(&self) -> bool {
+        self.placed.panes.iter().any(|(pane, _)| *pane == Pane::Lanes)
+    }
+
     /// Open the first view that has a pane, unless this one does.
     fn show_pane(&mut self, pane: Pane) {
-        let screen = self.panes.iter().fold(Rect::ZERO, |all, (_, r)| all.union(*r));
-        let shows = |tab: &String| {
-            self.settings
-                .views
-                .place(tab, screen, self.cell)
-                .iter()
-                .any(|(p, _)| *p == pane)
+        let shows = |tab: &usize| {
+            let placed = self.place(*tab, &self.hidden);
+            placed.panes.iter().any(|(p, _)| *p == pane)
         };
-        if !shows(&self.settings.tabs[self.tab])
-            && let Some(tab) = self.settings.tabs.iter().position(shows)
-        {
+        let tabs = std::iter::once(self.tab).chain(0..self.settings.tabs.len());
+        if let Some(tab) = { tabs }.find(shows) {
             self.tab = tab;
         }
         self.focus = pane;
@@ -798,13 +962,15 @@ impl App {
             self.queue_cursor.at = self.queue.at().unwrap_or(0);
             return;
         }
-        if !self.browser.locate(&song.path) {
+        // Lanes show an album among the others, and no list to widen it again.
+        let among_all = self.has_lanes();
+        if !self.browser.locate(&song.path, among_all) {
             self.browser.set_search("");
             self.browser.place = Cursor::default();
             self.browser.open_place();
-            self.browser.locate(&song.path);
+            self.browser.locate(&song.path, among_all);
         }
-        self.show_pane(Pane::Songs);
+        self.show_songs();
     }
 
     // ── Input ──────────────────────────────────────────────────────────────
@@ -873,8 +1039,8 @@ impl App {
             KeyCode::Tab if kind == Typing::Command => {
                 text = self.completion(&text).unwrap_or(text);
             }
-            KeyCode::Down => self.step_cursor(1),
-            KeyCode::Up => self.step_cursor(-1),
+            KeyCode::Down => self.step_rows(1),
+            KeyCode::Up => self.step_rows(-1),
             _ => {}
         }
         self.typing = Some((kind, text));
@@ -882,11 +1048,20 @@ impl App {
         Next::Go
     }
 
-    /// The words a command takes, with the names of the user's own tabs.
+    /// The words a command takes, with the names that there are now.
     pub fn takes(&self, spec: &Spec) -> Vec<String> {
         match spec.name {
             "view" => self.settings.tabs.clone(),
             "theme" => config::theme_names(),
+            "toggle" => {
+                let parts = self.settings.views.parts();
+                // One name does for all forms of a view.
+                let is_first = |name: &str| !parts.iter().any(|of| is_form(name, of));
+                let names = parts
+                    .iter()
+                    .filter(|name| is_first(name) && self.toggled(name).is_some());
+                names.map(|name| name.to_string()).collect()
+            }
             _ => spec.takes.iter().map(|t| t.to_string()).collect(),
         }
     }
@@ -932,10 +1107,10 @@ impl App {
                     self.help = Some(top.saturating_add_signed(by as isize));
                     return;
                 }
-                match self.panes.iter().find(|(p, r)| p.is_list() && r.contains(at)) {
+                match self.placed.panes.iter().find(|(p, r)| p.is_list() && r.contains(at)) {
                     Some((pane, _)) => {
                         self.focus = *pane;
-                        self.step_cursor(by);
+                        self.step_rows(by);
                     }
                     None => self.turn_volume(Volume::By(f64::from(-by))),
                 }
@@ -948,6 +1123,7 @@ impl App {
     fn click_row(&mut self, pane: Pane, row: usize) {
         let again = self.focus == pane;
         self.focus = pane;
+        self.help = None;
         let Some((cursor, _)) = self.list(pane) else { return };
         if again && cursor.at == row {
             return self.play();
@@ -989,6 +1165,7 @@ impl App {
             | Command::Shuffle
             | Command::Repeat
             | Command::View(_)
+            | Command::Toggle(_)
             | Command::Theme(_)
             | Command::Rescan
             | Command::Suspend
@@ -1004,12 +1181,13 @@ impl App {
             return Next::Go;
         }
         match command {
-            Command::Rows(by) => self.step_cursor(*by),
-            Command::Pages(by) => self.step_cursor(by * self.page()),
+            Command::Rows(by) => self.step_rows(*by),
+            Command::Pages(by) => self.step_rows(by * self.page()),
             Command::Top => self.step_cursor(i32::MIN),
             Command::Bottom => self.step_cursor(i32::MAX),
             Command::Pane(to) => self.move_focus(*to),
             Command::View(choice) => self.open_view(choice),
+            Command::Toggle(name) => self.toggle(name),
             Command::Play => self.play(),
             Command::Add => self.add(false),
             Command::AddNext => self.add(true),
@@ -1017,7 +1195,7 @@ impl App {
             Command::Clear => {
                 self.queue.clear();
                 self.queue_cursor = Cursor::default();
-                self.stop();
+                self.halt();
             }
             Command::Move(by) if self.focus == Pane::Queue => {
                 let at = self.queue_cursor.at;
@@ -1039,7 +1217,7 @@ impl App {
             }
             Command::Repeat => self.reorder(|queue| queue.repeat = queue.repeat.cycle()),
             Command::Search => {
-                self.show_pane(Pane::Songs);
+                self.show_songs();
                 self.typing = Some((Typing::Search, self.browser.search().to_string()));
             }
             Command::Prompt => self.typing = Some((Typing::Command, String::new())),
@@ -1079,14 +1257,18 @@ impl App {
     }
 }
 
-/// Everything, the music folders, and the folder mutty was opened on.
-fn places(settings: &Settings, here: Option<&PathBuf>) -> Vec<Place> {
-    let mut places = vec![Place::Everywhere];
-    for folder in settings.folders.iter().chain(here) {
+/// The music folders and the folder mutty was opened on, and when there are
+/// several, everything in one.
+fn places(folders: &[PathBuf], here: Option<&PathBuf>) -> Vec<Place> {
+    let mut places: Vec<Place> = Vec::new();
+    for folder in folders.iter().chain(here) {
         let place = Place::Folder(folder.clone());
         if !places.contains(&place) {
             places.push(place);
         }
+    }
+    if places.len() > 1 {
+        places.insert(0, Place::Everywhere);
     }
     places
 }
@@ -1107,5 +1289,27 @@ fn lies(r: Rect, side: Side, from: Rect) -> bool {
 fn cache_file(folder: &Path) -> PathBuf {
     let mut name = folder.strip_prefix("/").unwrap_or(folder).as_os_str().to_owned();
     name.push(".songs");
-    config::base_dir("XDG_CACHE_HOME", ".cache").join("mutty").join(name)
+    cache_folder().join(name)
+}
+
+fn cache_folder() -> PathBuf {
+    config::base_dir("XDG_CACHE_HOME", ".cache").join("mutty")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_folders_are_also_one() {
+        let folders = ["/a", "/b"].map(PathBuf::from);
+        let [a, b] = folders.clone().map(Place::Folder);
+        assert_eq!(places(&folders, None), [Place::Everywhere, a.clone(), b.clone()]);
+        assert_eq!(
+            places(&folders[..1], Some(&folders[1])),
+            [Place::Everywhere, a.clone(), b]
+        );
+        // One folder is everything already.
+        assert_eq!(places(&folders[..1], Some(&folders[0])), [a]);
+    }
 }

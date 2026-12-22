@@ -1,6 +1,8 @@
 //! What plays, in which order.
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::command::Step;
@@ -41,6 +43,20 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// Take over what has been read about songs since they were queued.
+    pub fn renew(&mut self, songs: &[Arc<Song>]) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let read = songs.iter().filter(|s| s.secs > 0.0);
+        let read: HashMap<&Path, &Arc<Song>> = read.map(|s| (s.path.as_path(), s)).collect();
+        for entry in &mut self.entries {
+            if let Some(song) = read.get(entry.song.path.as_path()) {
+                entry.song = Arc::clone(song);
+            }
+        }
+    }
+
     pub fn songs(&self) -> impl ExactSizeIterator<Item = &Arc<Song>> + Clone {
         self.entries.iter().map(|e| &e.song)
     }
@@ -194,6 +210,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::by_place;
 
     fn queue(count: u16, start: usize) -> Queue {
         let mut q = Queue::default();
@@ -202,21 +219,34 @@ mod tests {
     }
 
     fn song(no: u16) -> Arc<Song> {
+        let path = format!("/{no}");
         Arc::new(Song {
-            path: "/s".into(),
-            title: String::new(),
-            artist: String::new(),
-            album_artist: String::new(),
-            album: String::new(),
-            year: None,
-            disc: 1,
+            title: no.to_string(),
             no,
             secs: 1.0,
+            ..by_place(Path::new(&path), Path::new("/"))
         })
     }
 
     fn order(q: &Queue) -> Vec<u16> {
         q.songs().map(|s| s.no).collect()
+    }
+
+    #[test]
+    fn a_queued_song_learns_what_is_read_later() {
+        let mut q = queue(3, 2);
+        let named = |title: &str, secs| {
+            Arc::new(Song {
+                title: title.into(),
+                secs,
+                ..(*song(2)).clone()
+            })
+        };
+        q.renew(&[named("Lantern", 9.0)]);
+        assert_eq!(q.current().unwrap().title, "Lantern");
+        // What has not been read knows less than what is there.
+        q.renew(&[named("02 lantern final", 0.0)]);
+        assert_eq!(q.current().unwrap().title, "Lantern");
     }
 
     #[test]

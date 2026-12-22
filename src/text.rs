@@ -1,6 +1,6 @@
 //! Display text: untrusted strings cleaned for the terminal, widths and times.
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 /// Remove control characters (including ESC) so a tag cannot drive the
 /// terminal. Tabs and newlines become spaces.
@@ -29,14 +29,13 @@ pub fn fit(s: &str, max: usize) -> String {
     }
     let budget = max.saturating_sub(1);
     let mut out = String::new();
-    let mut used = 0;
     for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w > budget {
+        out.push(c);
+        // Measured as a whole: a sign can widen the one before it.
+        if width(&out) > budget {
+            out.pop();
             break;
         }
-        used += w;
-        out.push(c);
     }
     if max > 0 {
         out.truncate(out.trim_end().len());
@@ -56,11 +55,12 @@ pub fn clock(secs: f64) -> String {
     }
 }
 
-/// A length to go by: "6 h 2 min", "12 min".
+/// A length to go by: "28 h", "6 h 2 min", "12 min".
 pub fn rough(secs: f64) -> String {
-    let minutes = (secs / 60.0).ceil().max(0.0) as u64;
+    let minutes = (secs / 60.0).max(1.0) as u64;
     match (minutes / 60, minutes % 60) {
         (0, m) => format!("{m} min"),
+        (h, m) if h >= 10 || m == 0 => format!("{h} h"),
         (h, m) => format!("{h} h {m} min"),
     }
 }
@@ -80,6 +80,42 @@ pub fn parse_clock(s: &str) -> Option<f64> {
         total = total * 60.0 + v;
     }
     Some(total)
+}
+
+/// On as many lines as it takes, broken where `between` stands. A piece that is
+/// too long for a line is cut.
+pub fn wrap(text: &str, between: &str, room: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for piece in text.split(between) {
+        match lines.last_mut() {
+            Some(line) if width(line) + width(between) + width(piece) <= room => {
+                line.push_str(between);
+                line.push_str(piece);
+            }
+            _ => lines.push(fit(piece, room)),
+        }
+    }
+    lines
+}
+
+/// The letters of a text one by one, each with whether a search for these
+/// folded words finds it.
+pub fn found<'a>(text: &'a str, words: &[String]) -> Vec<(&'a str, bool)> {
+    let mut folded = String::new();
+    // Where each letter begins and ends once it is folded.
+    let mut letters = Vec::new();
+    for (at, c) in text.char_indices() {
+        let from = folded.len();
+        let letter = &text[at..at + c.len_utf8()];
+        folded.push_str(&fold(letter));
+        letters.push((letter, from..folded.len()));
+    }
+    let hits: Vec<_> = (words.iter())
+        .flat_map(|word| folded.match_indices(word.as_str()))
+        .map(|(at, word)| at..at + word.len())
+        .collect();
+    let is_hit = |at: &std::ops::Range<usize>| hits.iter().any(|hit| hit.start < at.end && at.start < hit.end);
+    letters.into_iter().map(|(letter, at)| (letter, is_hit(&at))).collect()
 }
 
 /// Lower case without accents on Latin letters, so "gravita" finds "gravità".
@@ -118,6 +154,15 @@ mod tests {
         assert_eq!(fit("デスロウ", 8), "デスロウ");
         assert_eq!(fit("Broke For Free", 11), "Broke For…");
         assert_eq!(fit("abc", 0), "");
+        // A sign that follows makes the heart two cells wide.
+        for room in 0..9 {
+            assert!(
+                width(&fit(
+                    "\u{2764}\u{fe0f}\u{2764}\u{fe0f}\u{2764}\u{fe0f}\u{2764}\u{fe0f}",
+                    room
+                )) <= room
+            );
+        }
     }
 
     #[test]
@@ -125,6 +170,15 @@ mod tests {
         for (text, secs) in [("0:07", 7.0), ("4:15", 255.0), ("1:02:05", 3725.0)] {
             assert_eq!(clock(secs), text);
             assert_eq!(parse_clock(text), Some(secs));
+        }
+        for (told, minutes) in [
+            ("1 min", 0.2),
+            ("59 min", 59.9),
+            ("2 h", 120.5),
+            ("6 h 2 min", 362.0),
+            ("28 h", 1688.0),
+        ] {
+            assert_eq!(rough(minutes * 60.0), told);
         }
         for bad in ["", "1:", "1:60", "1.5:00", "1:2:3:4", "-1"] {
             assert_eq!(parse_clock(bad), None, "{bad}");
@@ -135,5 +189,27 @@ mod tests {
     fn search_ignores_case_and_accents() {
         assert_eq!(fold("Centro di GRAVITÀ"), "centro di gravita");
         assert_eq!(fold("İstanbul"), "istanbul");
+    }
+
+    #[test]
+    fn what_a_search_finds_is_marked_in_the_text_as_written() {
+        let marked = |text: &str, words: &[&str]| -> String {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let letters = found(text, &words).into_iter();
+            letters
+                .map(|(letter, hit)| if hit { letter.to_uppercase() } else { "-".into() })
+                .collect()
+        };
+        assert_eq!(marked("La gravità è", &["vita"]), "------VITÀ--");
+        assert_eq!(marked("on and on", &["on", "nd"]), "ON--ND-ON");
+        assert_eq!(marked("Ten", &["x"]), "---");
+        assert_eq!(marked("", &["x"]), "");
+    }
+
+    #[test]
+    fn text_goes_on_below() {
+        assert_eq!(wrap("a day in the life", " ", 8), ["a day in", "the life"]);
+        assert_eq!(wrap("Antidisestablishment is", " ", 8), ["Antidis…", "is"]);
+        assert_eq!(wrap("", " ", 8), [""]);
     }
 }

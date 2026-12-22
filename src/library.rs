@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lofty::config::ParseOptions;
-use lofty::file::TaggedFile;
+use lofty::file::{FileType, TaggedFile};
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::term::contain;
@@ -31,14 +32,66 @@ pub struct Song {
     /// Whose record it is, when that differs from who plays the song.
     pub album_artist: String,
     pub album: String,
-    pub year: Option<u16>,
+    pub date: Option<Date>,
+    pub genre: String,
     pub disc: u16,
     pub no: u16,
     pub secs: f64,
+    pub format: String,
+    pub kbps: u32,
+    pub hertz: u32,
+    /// Bytes on the disk.
+    pub size: u64,
+}
+
+impl Song {
+    pub fn year(&self) -> Option<u16> {
+        self.date.map(|d| d.year)
+    }
+}
+
+/// When a song came out. A month or day that is not known is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Date {
+    pub year: u16,
+    month: u8,
+    day: u8,
+}
+
+impl Date {
+    /// "2008", "2008-05-05", "20080505" and worse: the year is the first part.
+    pub fn parse(text: &str) -> Option<Self> {
+        /// Two digits and what follows them.
+        fn part(text: &str, most: u8) -> Option<(u8, &str)> {
+            let text = text.strip_prefix('-').unwrap_or(text);
+            let number = text.get(..2)?.parse().ok()?;
+            (1..=most).contains(&number).then(|| (number, &text[2..]))
+        }
+        let text = text.trim();
+        let year = text.get(..4)?.parse().ok().filter(|y| *y > 0)?;
+        let (month, rest) = part(&text[4..], 12).unwrap_or_default();
+        let (day, _) = part(rest, 31).unwrap_or_default();
+        Some(Date { year, month, day })
+    }
+}
+
+impl std::fmt::Display for Date {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let Date { year, month, day } = self;
+        let month = usize::from(*month).checked_sub(1).and_then(|m| MONTHS.get(m));
+        match (month, day) {
+            (None, _) => write!(f, "{year}"),
+            (Some(month), 0) => write!(f, "{month} {year}"),
+            (Some(month), day) => write!(f, "{day} {month} {year}"),
+        }
+    }
 }
 
 /// Paths as the bytes they are: a file name need not be valid text.
-mod raw_path {
+pub mod raw_path {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
@@ -115,7 +168,7 @@ impl Library {
                 *first = &l.song;
             }
         }
-        let year = |l: &Listed| firsts[&(l.owner.as_str(), l.record.as_str())].year;
+        let year = |l: &Listed| firsts[&(l.owner.as_str(), l.record.as_str())].year();
         let years: Vec<u16> = listed.iter().map(|l| year(l).unwrap_or(u16::MAX)).collect();
         let mut ranked: Vec<(u16, Listed)> = years.into_iter().zip(listed).collect();
         ranked.sort_by(|a, b| rank(a).cmp(&rank(b)));
@@ -147,13 +200,15 @@ const FORMATS: [&str; 14] = [
 /// again at every `PACE`.
 const PATIENCE: Duration = Duration::from_millis(150);
 const PACE: Duration = Duration::from_millis(400);
+/// When to save for the first time while still reading; then at twice that, and so on.
+const SAVE: Duration = Duration::from_secs(2);
 /// How long to look for a first song when mutty starts inside a folder.
 const GLANCE: Duration = Duration::from_millis(150);
 
 /// Stands for the time of change of a file that has not been read.
 const UNREAD: i64 = i64::MIN;
 /// The cache is thrown away when its version differs.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -186,7 +241,7 @@ impl Scanner {
             .is_ok()
         };
         if let Err(e) = self.scan(&tell) {
-            tell(ScanNews::Failed(format!("{}: {e:#}", self.folder.display())));
+            tell(ScanNews::Failed(format!("{e:#}: {}", self.folder.display())));
         }
     }
 
@@ -221,22 +276,12 @@ impl Scanner {
     }
 
     fn remembered(&self) -> HashMap<PathBuf, Cached> {
-        let read = || -> Option<Vec<Cached>> {
-            let bytes = fs::read(&self.cache).ok()?;
-            let (version, rest) = postcard::take_from_bytes::<u32>(&bytes).ok()?;
-            (version == CACHE_VERSION).then(|| postcard::from_bytes(rest).ok())?
-        };
-        read()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| (c.song.path.clone(), c))
-            .collect()
+        let songs: Vec<Cached> = read_kept(&self.cache, CACHE_VERSION).unwrap_or_default();
+        songs.into_iter().map(|c| (c.song.path.clone(), c)).collect()
     }
 
     fn remember(&self, songs: &[Cached]) -> Result<()> {
-        let mut bytes = postcard::to_stdvec(&CACHE_VERSION)?;
-        bytes.extend(postcard::to_stdvec(songs)?);
-        write_whole(&self.cache, &bytes)
+        write_whole(&self.cache, &pack(CACHE_VERSION, songs)?)
     }
 
     /// Audio files below a folder. Hidden folders, links and other disks stay out.
@@ -312,12 +357,17 @@ impl Scanner {
                 });
             }
             drop(at_work);
-            let mut wait = PATIENCE;
+            let (start, mut wait, mut save) = (Instant::now(), PATIENCE, SAVE);
             while all_done.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
                 let (songs, read) = &*so_far.lock().unwrap_or_else(PoisonError::into_inner);
-                let songs = songs.iter().map(|c| c.song.clone()).collect();
-                tell(ScanNews::Reading(songs, *read));
+                tell(ScanNews::Reading(songs.iter().map(|c| c.song.clone()).collect(), *read));
                 wait = PACE;
+                // Leaving early costs at most half of what has been read. The
+                // last save tells when it goes wrong.
+                if start.elapsed() >= save && !self.stopped() {
+                    let _ = self.remember(songs);
+                    save *= 2;
+                }
             }
         });
         let (songs, ..) = so_far.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -325,8 +375,22 @@ impl Scanner {
     }
 }
 
+/// What an earlier run kept, if it was written in the same form.
+pub fn read_kept<T: DeserializeOwned>(path: &Path, version: u32) -> Option<T> {
+    let bytes = fs::read(path).ok()?;
+    let (written, rest) = postcard::take_from_bytes::<u32>(&bytes).ok()?;
+    (written == version).then(|| postcard::from_bytes(rest).ok())?
+}
+
+/// What `read_kept` reads.
+pub fn pack(version: u32, what: &(impl Serialize + ?Sized)) -> Result<Vec<u8>> {
+    let mut bytes = postcard::to_stdvec(&version)?;
+    bytes.extend(postcard::to_stdvec(what)?);
+    Ok(bytes)
+}
+
 /// Write beside the file and rename, so a crash leaves the old one.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().context("no parent folder")?)?;
     let mut part = path.as_os_str().to_owned();
     part.push(format!(".part{}", std::process::id()));
@@ -386,8 +450,9 @@ pub fn tags(path: &Path, pictures: bool) -> Option<TaggedFile> {
 pub fn read_song(path: &Path, within: &Path) -> Option<Song> {
     let place = by_place(path, within);
     let Some(file) = tags(path, false) else {
-        let readable = fs::File::open(path).and_then(|mut f| f.read(&mut [0]));
-        return readable.is_ok().then_some(place);
+        let read = fs::File::open(path).and_then(|mut f| f.read(&mut [0]).and(f.metadata()));
+        let size = read.ok()?.len();
+        return Some(Song { size, ..place });
     };
     let tag = file.primary_tag().or_else(|| file.first_tag());
     let text = |key: ItemKey| tag.and_then(|t| t.get_string(key)).map(clean).filter(|s| !s.is_empty());
@@ -396,18 +461,42 @@ pub fn read_song(path: &Path, within: &Path) -> Option<Song> {
     let artist = artist.unwrap_or(place.artist);
     let album = text(ItemKey::AlbumTitle).unwrap_or(place.album);
     let no = tag.and_then(Tag::track).map_or(place.no, |no| number(Some(no)));
+    let sound = file.properties();
     let title = text(ItemKey::TrackTitle).map(|title| bare_title(&title, &artist, &album, no).to_string());
     Some(Song {
         title: title.unwrap_or(place.title),
         album_artist: album_artist.unwrap_or_else(|| artist.clone()),
         artist,
         album,
-        year: tag.and_then(year),
+        date: tag.and_then(date),
+        genre: text(ItemKey::Genre).unwrap_or_default(),
         disc: number(tag.and_then(Tag::disk)).max(1),
         no,
-        secs: file.properties().duration().as_secs_f64(),
+        secs: sound.duration().as_secs_f64(),
+        format: format(file.file_type()).to_string(),
+        kbps: sound.audio_bitrate().or(sound.overall_bitrate()).unwrap_or(0),
+        hertz: sound.sample_rate().unwrap_or(0),
+        size: path.metadata().map_or(0, |m| m.len()),
         path: place.path,
     })
+}
+
+fn format(kind: FileType) -> &'static str {
+    match kind {
+        FileType::Aac => "AAC",
+        FileType::Aiff => "AIFF",
+        FileType::Ape => "APE",
+        FileType::Flac => "FLAC",
+        FileType::Mpeg => "MP3",
+        // What is inside, AAC or ALAC, shows once it plays.
+        FileType::Mp4 => "M4A",
+        FileType::Mpc => "MPC",
+        FileType::Opus => "Opus",
+        FileType::Vorbis => "Vorbis",
+        FileType::Wav => "WAV",
+        FileType::WavPack => "WV",
+        _ => "",
+    }
 }
 
 /// What a file's place says about it: "Artist/Album/07 - Title.opus".
@@ -424,10 +513,15 @@ pub fn by_place(path: &Path, within: &Path) -> Song {
         album_artist: artist.clone(),
         artist,
         album,
-        year: None,
+        date: None,
+        genre: String::new(),
         disc: 1,
         no,
         secs: 0.0,
+        format: String::new(),
+        kbps: 0,
+        hertz: 0,
+        size: 0,
     }
 }
 
@@ -464,36 +558,84 @@ fn number(n: Option<u32>) -> u16 {
     n.and_then(|n| u16::try_from(n).ok()).unwrap_or(0)
 }
 
-/// Dates come as "2008", "2008-05-05" and worse; the year is the first part.
-fn year(tag: &Tag) -> Option<u16> {
-    let date = tag
-        .get_string(ItemKey::RecordingDate)
-        .or_else(|| tag.get_string(ItemKey::Year))?;
-    date.trim().get(..4)?.parse().ok().filter(|y| *y > 0)
+/// The day a song came out. What yt-dlp saves carries the day of the upload as
+/// its date; the release, where it is known, stands among the notes.
+fn date(tag: &Tag) -> Option<Date> {
+    let text = |key: ItemKey| tag.get_string(key);
+    let notes = || {
+        tag.get_strings(ItemKey::Comment)
+            .chain(tag.get_strings(ItemKey::Description))
+    };
+    let released = notes()
+        .flat_map(str::lines)
+        .find_map(|line| line.strip_prefix("Released on: "))
+        // Written so when only the year is known.
+        .map(|day| day.strip_suffix("-01-01").unwrap_or(day));
+    let is_upload = notes().any(|note| note.contains("youtube.com/watch"));
+    let tagged = text(ItemKey::RecordingDate)
+        .or_else(|| text(ItemKey::Year))
+        .filter(|_| !is_upload);
+    let dates = [text(ItemKey::OriginalReleaseDate), released, tagged];
+    dates.into_iter().flatten().find_map(Date::parse)
 }
 
 #[cfg(test)]
 mod tests {
+    use lofty::tag::TagType;
+
     use super::*;
 
     fn song(artist: &str, year: u16, album: &str, no: u16) -> Song {
+        let path = PathBuf::from(format!("/{artist}/{album}/{no}"));
         Song {
-            path: PathBuf::from(format!("/{artist}/{album}/{no}")),
             title: format!("Song {no}"),
             artist: artist.into(),
             album_artist: artist.into(),
             album: album.into(),
-            year: (year > 0).then_some(year),
-            disc: 1,
+            date: Date::parse(&year.to_string()),
             no,
             secs: 60.0,
+            ..by_place(&path, Path::new("/"))
         }
+    }
+
+    #[test]
+    fn dates_are_read_as_far_as_they_make_sense() {
+        let told = |text: &str| Date::parse(text).map(|d| d.to_string()).unwrap_or_default();
+        assert_eq!(told("20221115"), "15 Nov 2022");
+        assert_eq!(told("2008-05-05T00:00:00Z"), "5 May 2008");
+        assert_eq!(told("1981-09"), "Sep 1981");
+        assert_eq!(told("1973"), "1973");
+        assert_eq!(told("1973-00-00"), "1973");
+        assert_eq!(told("1973, remastered"), "1973");
+        assert_eq!(told("May 1973"), "");
+        assert_eq!(told("197é"), "");
+        assert_eq!(told("1973é"), "1973");
+    }
+
+    #[test]
+    fn the_day_of_an_upload_is_not_a_release() {
+        let told = |items: &[(ItemKey, &str)]| {
+            let mut tag = Tag::new(TagType::VorbisComments);
+            for (key, text) in items {
+                tag.insert_text(*key, text.to_string());
+            }
+            date(&tag).map(|d| d.to_string()).unwrap_or_default()
+        };
+        let day = (ItemKey::RecordingDate, "20160406");
+        let link = "https://www.youtube.com/watch?v=x";
+        let notes = format!("OK Computer\n\nReleased on: 1997-05-28\n\nAuto-generated;{link}");
+        assert_eq!(told(&[day]), "6 Apr 2016");
+        assert_eq!(told(&[day, (ItemKey::Comment, &notes)]), "28 May 1997");
+        assert_eq!(told(&[day, (ItemKey::Comment, "Released on: 1981-01-01")]), "1981");
+        assert_eq!(told(&[day, (ItemKey::Comment, link)]), "");
+        assert_eq!(told(&[day, (ItemKey::OriginalReleaseDate, "1997")]), "1997");
     }
 
     #[test]
     fn records_stay_whole_and_in_order() {
         let mut stray = song("The Beta Band", 1999, "Second", 2);
-        stray.year = Some(1997);
+        stray.date = Date::parse("1997");
         let songs = [
             song("Zed", 1990, "Z", 1),
             song("The Beta Band", 1999, "Second", 1),

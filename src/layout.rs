@@ -1,11 +1,13 @@
 //! Screens drawn as text: each word is a cell, a name repeated over
 //! neighbouring cells is one area, and a view may stand inside another.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use serde::Deserialize;
+use serde::de::IntoDeserializer;
+use serde::de::value::{Error as NoSuchPane, StrDeserializer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,39 +17,30 @@ pub enum Pane {
     Artists,
     Albums,
     Songs,
+    Lanes,
     Queue,
-    Cover,
+    Info,
     Title,
-    Spectrum,
+    Clock,
     Wave,
-    Progress,
+    Output,
+    Notes,
+    Spectrum,
+    Cover,
     Line,
 }
 
 impl Pane {
-    fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "tabs" => Pane::Tabs,
-            "places" => Pane::Places,
-            "artists" => Pane::Artists,
-            "albums" => Pane::Albums,
-            "songs" => Pane::Songs,
-            "queue" => Pane::Queue,
-            "cover" => Pane::Cover,
-            "title" => Pane::Title,
-            "spectrum" => Pane::Spectrum,
-            "wave" => Pane::Wave,
-            "progress" => Pane::Progress,
-            "line" => Pane::Line,
-            _ => return None,
-        })
+    pub fn named(name: &str) -> Option<Self> {
+        let name: StrDeserializer<NoSuchPane> = name.into_deserializer();
+        Pane::deserialize(name).ok()
     }
 
     /// Whether the pane is a list the cursor can enter.
     pub fn is_list(self) -> bool {
         matches!(
             self,
-            Pane::Places | Pane::Artists | Pane::Albums | Pane::Songs | Pane::Queue
+            Pane::Places | Pane::Artists | Pane::Albums | Pane::Songs | Pane::Lanes | Pane::Queue
         )
     }
 }
@@ -59,23 +52,25 @@ pub struct Drawing {
     draw: String,
     rows: Option<String>,
     columns: Option<String>,
+    /// Empty cells between columns, and empty lines between rows.
     #[serde(default)]
     gap: u16,
+    #[serde(default)]
+    gap_rows: u16,
+    /// One coloured ground below everything in the view.
+    #[serde(default)]
+    panel: bool,
     /// The view to use instead when there is less room than `small_under`.
     small: Option<String>,
     small_under: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-enum Content {
-    Pane(Pane),
-    View(String),
-}
-
 /// Cells an area covers, as half-open ranges.
 #[derive(Clone, Debug)]
 struct Area {
-    content: Content,
+    name: String,
+    /// What the name means; `None` for a view.
+    pane: Option<Pane>,
     columns: (usize, usize),
     rows: (usize, usize),
 }
@@ -92,8 +87,28 @@ struct Grid {
     columns: Vec<Constraint>,
     rows: Vec<Height>,
     gap: u16,
+    gap_rows: u16,
+    panel: bool,
     areas: Vec<Area>,
     small: Option<((u16, u16), String)>,
+}
+
+/// Names of the views and panes that are switched off, each together with its
+/// other forms: `sidebar` stands for `sidebar-lists` too.
+pub type Hidden = BTreeSet<String>;
+
+/// Whether a view is another form of the one with this name.
+pub fn is_form(view: &str, of: &str) -> bool {
+    view.strip_prefix(of).is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Where everything on a screen goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// Left to right and top to bottom.
+    pub panes: Vec<(Pane, Rect)>,
+    /// Views with a ground of their own, the outer before the inner.
+    pub panels: Vec<Rect>,
 }
 
 /// All views of the settings, checked against each other.
@@ -162,13 +177,11 @@ impl Grid {
         for (y, row) in cells.iter().enumerate() {
             for (x, &name) in row.iter().enumerate().filter(|(_, n)| **n != ".") {
                 // A tab may share a pane's name; inside a drawing the pane is meant.
-                let content = match Pane::from_name(name) {
-                    Some(pane) => Content::Pane(pane),
-                    None if known(name) => Content::View(name.to_string()),
-                    None => bail!("{name:?} is neither a pane nor a view"),
-                };
+                let pane = Pane::named(name);
+                ensure!(pane.is_some() || known(name), "{name:?} is neither a pane nor a view");
                 let area = spans.entry(name).or_insert(Area {
-                    content,
+                    name: name.to_string(),
+                    pane,
                     columns: (x, x + 1),
                     rows: (y, y + 1),
                 });
@@ -199,16 +212,16 @@ impl Grid {
             columns: sizes(drawing.columns.as_deref(), parse_size, width, "columns")?,
             rows,
             gap: drawing.gap,
+            gap_rows: drawing.gap_rows,
+            panel: drawing.panel,
             areas: spans.into_values().collect(),
             small,
         })
     }
 
     fn inner(&self) -> impl Iterator<Item = &str> {
-        let nested = self.areas.iter().filter_map(|a| match &a.content {
-            Content::View(name) => Some(name.as_str()),
-            Content::Pane(_) => None,
-        });
+        let nested = self.areas.iter().filter(|a| a.pane.is_none());
+        let nested = nested.map(|a| a.name.as_str());
         nested.chain(self.small.iter().map(|(_, name)| name.as_str()))
     }
 }
@@ -242,53 +255,139 @@ impl Views {
         self.0.contains_key(name)
     }
 
-    /// Where each pane of a view goes, left to right and top to bottom. `cell` is
-    /// the width and height of a cell, for what has to come out square.
-    pub fn place(&self, name: &str, area: Rect, cell: Size) -> Vec<(Pane, Rect)> {
-        let mut out = Vec::new();
-        self.place_into(name, area, cell, &mut out);
-        out.sort_by_key(|(_, r)| (r.y, r.x));
-        out
+    /// The name of every pane and view that is drawn inside another.
+    pub fn parts(&self) -> BTreeSet<&str> {
+        let areas = self.0.values().flat_map(|grid| &grid.areas);
+        areas.map(|a| a.name.as_str()).collect()
     }
 
-    fn place_into(&self, name: &str, area: Rect, cell: Size, out: &mut Vec<(Pane, Rect)>) {
+    /// Where everything of a view goes, but for what is hidden. `cell` is the
+    /// width and height of a cell, for what has to come out square.
+    pub fn place(&self, name: &str, area: Rect, cell: Size, hidden: &Hidden) -> Placed {
+        let mut hidden = hidden.clone();
+        loop {
+            let (mut out, mut empty) = (Placed::default(), Vec::new());
+            self.place_into(name, area, cell, &hidden, &mut out, &mut empty);
+            // A view with nothing left in it goes too, which moves the others.
+            if empty.iter().all(|view| *view == name) {
+                out.panes.sort_by_key(|(_, r)| (r.y, r.x));
+                return out;
+            }
+            hidden.extend(empty);
+        }
+    }
+
+    fn place_into(
+        &self,
+        name: &str,
+        area: Rect,
+        cell: Size,
+        hidden: &Hidden,
+        out: &mut Placed,
+        empty: &mut Vec<String>,
+    ) {
         let Some(grid) = self.0.get(name) else { return };
         if let Some(((width, height), small)) = &grid.small
             && (area.width < *width || area.height < *height)
         {
-            return self.place_into(small, area, cell, out);
+            // Empty by either name, it is the one that is drawn that goes.
+            let before = empty.len();
+            self.place_into(small, area, cell, hidden, out, empty);
+            for view in empty[before..].iter_mut().filter(|view| *view == small) {
+                *view = name.to_string();
+            }
+            return;
         }
-        let columns = Layout::horizontal(&grid.columns).spacing(grid.gap).split(area);
+        let (gone, shown): (Vec<&Area>, Vec<&Area>) = grid
+            .areas
+            .iter()
+            .partition(|a| hidden.contains(&a.name) || hidden.iter().any(|name| is_form(&a.name, name)));
+        if shown.is_empty() {
+            return empty.push(name.to_string());
+        }
+        if grid.panel {
+            out.panels.push(area);
+        }
+        let spans = |areas: &[&Area], of: fn(&Area) -> (usize, usize)| areas.iter().map(|a| of(a)).collect::<Vec<_>>();
+        let gives: Vec<bool> = grid.columns.iter().map(is_flexible).collect();
+        let columns = open(&gives, &spans(&gone, |a| a.columns), &spans(&shown, |a| a.columns));
+        let gives = grid.rows.iter().map(|height| match height {
+            Height::Of(size) => is_flexible(size),
+            Height::Square => false,
+        });
+        let gives: Vec<bool> = gives.collect();
+        let rows = open(&gives, &spans(&gone, |a| a.rows), &spans(&shown, |a| a.rows));
+
+        let widths = columns.iter().map(|i| grid.columns[*i]);
+        let across = Layout::horizontal(widths).spacing(grid.gap).split(area);
         let across = |a: &Area| {
-            let (left, right) = (columns[a.columns.0], columns[a.columns.1 - 1]);
-            (left.x, right.right().saturating_sub(left.x))
+            let (first, last) = ends(a.columns, &columns, &across)?;
+            Some((first.x, last.right().saturating_sub(first.x)))
         };
-        let height = |(y, height): (usize, &Height)| match height {
-            Height::Of(size) => *size,
+        let height = |y: &usize| match grid.rows[*y] {
+            Height::Of(size) => size,
             Height::Square => {
-                let alone = grid.areas.iter().filter(|a| a.rows == (y, y + 1));
-                let wide = u32::from(alone.map(|a| across(a).1).max().unwrap_or(0));
+                let alone = shown.iter().filter(|a| a.rows == (*y, y + 1));
+                let wide = u32::from(alone.filter_map(|a| across(a)).map(|(_, w)| w).max().unwrap_or(0));
                 let tall = (wide * u32::from(cell.width)).div_ceil(u32::from(cell.height.max(1)));
                 Constraint::Length((tall as u16).min(area.height / 2))
             }
         };
-        let rows = Layout::vertical(grid.rows.iter().enumerate().map(height)).split(area);
-        for a in &grid.areas {
-            let (x, width) = across(a);
-            let (top, bottom) = (rows[a.rows.0], rows[a.rows.1 - 1]);
+        let down = Layout::vertical(rows.iter().map(height))
+            .spacing(grid.gap_rows)
+            .split(area);
+        for a in &shown {
+            let (Some((x, width)), Some((top, bottom))) = (across(a), ends(a.rows, &rows, &down)) else {
+                continue;
+            };
             let rect = Rect {
                 x,
                 y: top.y,
                 width,
                 height: bottom.bottom().saturating_sub(top.y),
             };
-            match &a.content {
+            match a.pane {
                 _ if rect.is_empty() => {}
-                Content::Pane(pane) => out.push((*pane, rect)),
-                Content::View(inner) => self.place_into(inner, rect, cell, out),
+                Some(pane) => out.panes.push((pane, rect)),
+                None => self.place_into(&a.name, rect, cell, hidden, out, empty),
             }
         }
     }
+}
+
+/// Takes what room is left, rather than a number of cells.
+fn is_flexible(size: &Constraint) -> bool {
+    !matches!(size, Constraint::Length(_))
+}
+
+/// The columns or rows that stay once some areas are gone. Each goes with what
+/// was in it, unless something else stands there and nowhere else. `gives` tells
+/// which of them take what room is left.
+fn open(gives: &[bool], gone: &[(usize, usize)], shown: &[(usize, usize)]) -> Vec<usize> {
+    let within = |i: usize| move |span: &(usize, usize)| (span.0..span.1).contains(&i);
+    let mut open: Vec<bool> = (0..gives.len())
+        .map(|i| !gone.iter().any(within(i)) || shown.contains(&(i, i + 1)))
+        .collect();
+    // What is shown needs a place, and something has to take the room.
+    for (from, to) in shown {
+        if !open[*from..*to].contains(&true) {
+            open[(*from..*to).find(|i| gives[*i]).unwrap_or(*from)] = true;
+        }
+    }
+    if !(0..gives.len()).any(|i| open[i] && gives[i])
+        && let Some(i) = (0..gives.len()).find(|i| gives[*i] && shown.iter().any(within(*i)))
+    {
+        open[i] = true;
+    }
+    (0..gives.len()).filter(|i| open[*i]).collect()
+}
+
+/// The first and the last of the open tracks that an area covers.
+fn ends(span: (usize, usize), open: &[usize], places: &[Rect]) -> Option<(Rect, Rect)> {
+    let from = open.partition_point(|i| *i < span.0);
+    let to = open.partition_point(|i| *i < span.1);
+    let own = places.get(from..to)?;
+    Some((*own.first()?, *own.last()?))
 }
 
 #[cfg(test)]
@@ -315,19 +414,22 @@ mod tests {
             cover   deck
             """
             [deck]
+            panel = true
             draw = """
             title
-            progress
+            clock
             wave
             """
             "#,
         )
         .unwrap();
-        let placed = v.place("main", Rect::new(0, 0, 50, 20), Size::new(1, 2));
+        let Placed { panes: placed, panels } =
+            v.place("main", Rect::new(0, 0, 50, 20), Size::new(1, 2), &Hidden::new());
+        assert_eq!(panels, [Rect::new(10, 17, 40, 3)]);
         assert_eq!(placed[0], (Pane::Artists, Rect::new(0, 0, 10, 17)));
         assert_eq!(placed[1], (Pane::Songs, Rect::new(10, 0, 40, 17)));
         assert_eq!(placed[2], (Pane::Cover, Rect::new(0, 17, 10, 3)));
-        assert_eq!(placed[4], (Pane::Progress, Rect::new(10, 18, 40, 1)));
+        assert_eq!(placed[4], (Pane::Clock, Rect::new(10, 18, 40, 1)));
     }
 
     #[test]
@@ -335,12 +437,52 @@ mod tests {
         let v =
             views("[a]\ncolumns = \"20 1fr\"\nrows = \"1fr square\"\ndraw = \"\"\"\nartists songs\ncover songs\"\"\"")
                 .unwrap();
-        let cover = |rows| v.place("a", Rect::new(0, 0, 50, rows), Size::new(1, 2))[2];
+        let cover = |rows| {
+            v.place("a", Rect::new(0, 0, 50, rows), Size::new(1, 2), &Hidden::new())
+                .panes[2]
+        };
         assert_eq!(cover(40), (Pane::Cover, Rect::new(0, 30, 20, 10)));
         // The lists keep at least half.
         assert_eq!(cover(12), (Pane::Cover, Rect::new(0, 6, 20, 6)));
         let error = error("[a]\nrows = \"1 square\"\ndraw = \"\"\"\nsongs\nsongs\"\"\"");
         assert!(error.contains("a square row needs something"), "{error}");
+    }
+
+    #[test]
+    fn what_is_hidden_leaves_its_room_to_the_rest() {
+        let v = views(
+            r#"
+            [main]
+            columns = "10 1fr"
+            rows = "5 1fr 1"
+            gap = 2
+            gap_rows = 1
+            draw = """
+            side title
+            side songs
+            line line
+            """
+            [side]
+            rows = "1fr 1fr"
+            draw = """
+            places
+            artists
+            """
+            "#,
+        )
+        .unwrap();
+        let place = |names: &[&str]| {
+            let hidden = names.iter().map(|n| n.to_string()).collect();
+            v.place("main", Rect::new(0, 0, 50, 20), Size::new(1, 2), &hidden).panes
+        };
+        let songs = |names: &[&str]| place(names).into_iter().find(|(p, _)| *p == Pane::Songs).unwrap().1;
+        assert_eq!(songs(&[]), Rect::new(12, 6, 38, 12));
+        assert_eq!(songs(&["side"]), Rect::new(0, 6, 50, 12));
+        // A view without anything in it goes too.
+        assert_eq!(songs(&["places", "artists"]), Rect::new(0, 6, 50, 12));
+        assert_eq!(songs(&["title"]), Rect::new(12, 0, 38, 18));
+        assert_eq!(place(&["places"])[0], (Pane::Artists, Rect::new(0, 0, 10, 18)));
+        assert!(place(&["side", "title", "songs", "line"]).is_empty());
     }
 
     #[test]
@@ -359,7 +501,8 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (3, 2), (200, 1)] {
             let area = Rect::new(0, 0, w, h);
             assert!(
-                v.place("a", area, Size::new(1, 2))
+                v.place("a", area, Size::new(1, 2), &Hidden::new())
+                    .panes
                     .iter()
                     .all(|(_, r)| area.intersection(*r) == *r),
                 "{w}x{h}"

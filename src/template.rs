@@ -57,19 +57,31 @@ impl Template {
         })
     }
 
-    /// Both sides filled in. Text after an empty field goes with it.
+    /// Both sides filled in. Text between two fields shows only while there is
+    /// something on both sides of it.
     pub fn fill(&self, value: impl Fn(Slot) -> String) -> (Filled, Filled) {
         let fill = |side: &Side| {
             let mut out = Filled::new();
-            let mut dropped = false;
+            let mut between = Filled::new();
+            let mut after_empty = false;
             for (look, piece) in side {
-                let text = match piece {
-                    Piece::Text(_) if dropped => String::new(),
-                    Piece::Text(text) => text.clone(),
-                    Piece::Field(slot) => value(*slot),
-                };
-                dropped = text.is_empty();
-                out.push((*look, text));
+                match piece {
+                    Piece::Text(_) if after_empty => {}
+                    Piece::Text(text) => between.push((*look, text.clone())),
+                    Piece::Field(slot) => {
+                        let text = value(*slot);
+                        after_empty = text.is_empty();
+                        if !after_empty {
+                            out.append(&mut between);
+                            out.push((*look, text));
+                        } else if out.is_empty() {
+                            between.clear();
+                        }
+                    }
+                }
+            }
+            if !after_empty {
+                out.append(&mut between);
             }
             out
         };
@@ -114,20 +126,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_fields_take_their_blanks_along() {
-        let t = Template::parse("*{title}*  ~{album}  {year}~ | {volume}").unwrap();
-        let text = |album: &'static str| {
-            let (left, right) = t.fill(|slot| match slot {
-                Slot::Title => "Time".into(),
+    fn empty_fields_take_the_text_beside_them_along() {
+        let filled = |line: &str, album: &str, year: &str| {
+            let (left, right) = Template::parse(line).unwrap().fill(|slot| match slot {
                 Slot::Album => album.into(),
-                Slot::Year => "1973".into(),
-                _ => "80%".into(),
+                Slot::Year => year.into(),
+                _ => "80".into(),
             });
-            let join = |side: Filled| side.into_iter().map(|(_, s)| s).collect::<String>();
-            (join(left), join(right))
+            left.into_iter().chain(right).map(|(_, s)| s).collect::<String>()
         };
-        assert_eq!(text("Dark Side"), ("Time  Dark Side  1973".into(), "80%".into()));
-        assert_eq!(text(""), ("Time  1973".into(), "80%".into()));
+        let line = "~{album}, {year}~";
+        assert_eq!(filled(line, "Ten", "1991"), "Ten, 1991");
+        assert_eq!(filled(line, "", "1991"), "1991");
+        assert_eq!(filled(line, "Ten", ""), "Ten");
+        assert_eq!(filled(line, "", ""), "");
+        assert_eq!(filled("{album}, {year}; {volume}", "Ten", ""), "Ten, 80");
+        assert_eq!(filled("at {volume}% | from {year}", "", ""), "at 80%");
+        assert_eq!(filled("by itself", "", ""), "by itself");
     }
 
     #[test]

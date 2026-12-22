@@ -116,9 +116,13 @@ impl Browser {
     }
 
     /// Choose from other places, and stay in the open one if it is still there.
+    /// A single place was all there is, and all there is stays open.
     pub fn set_places(&mut self, places: Vec<Place>) {
+        let all = (self.places.len() == 1).then_some(Place::Everywhere);
         let open = self.open_place_row().map(|row| row.place.clone());
-        self.place.at = places.iter().position(|p| Some(p) == open.as_ref()).unwrap_or(0);
+        let mut wanted = all.into_iter().chain(open);
+        let at = wanted.find_map(|place| places.iter().position(|p| *p == place));
+        self.place.at = at.unwrap_or(0);
         self.places = place_rows(places);
     }
 
@@ -132,16 +136,30 @@ impl Browser {
 
     /// The folders that the open place stands for.
     pub fn open_folders(&self) -> impl Iterator<Item = &Path> {
-        let all = self.place.at == 0;
-        let open = self
-            .places
-            .iter()
-            .enumerate()
-            .filter(move |(i, _)| all || *i == self.place.at);
-        open.filter_map(|(_, row)| match &row.place {
-            Place::Folder(folder) => Some(folder.as_path()),
-            Place::Everywhere => None,
+        let open = self.open_place_row().map(|row| &row.place);
+        self.places.iter().filter_map(move |row| match &row.place {
+            Place::Folder(folder) if open == Some(&Place::Everywhere) || open == Some(&row.place) => {
+                Some(folder.as_path())
+            }
+            _ => None,
         })
+    }
+
+    /// The row of the place a song comes from: of folders inside each other the
+    /// innermost.
+    pub fn place_of(&self, song: &Song) -> Option<usize> {
+        let depth = |place: &Place| match place {
+            Place::Folder(folder) if place.holds(song) => Some(folder.as_os_str().len()),
+            _ => None,
+        };
+        let rows = self.places.iter().enumerate();
+        let deepest = rows.filter_map(|(i, row)| Some((depth(&row.place)?, i))).max();
+        deepest.map(|(_, i)| i)
+    }
+
+    /// What is searched for, word by word and folded.
+    pub fn words(&self) -> Vec<String> {
+        self.search.split_whitespace().map(fold).collect()
     }
 
     pub fn search(&self) -> &str {
@@ -182,7 +200,7 @@ impl Browser {
     }
 
     fn narrow(&mut self) {
-        let words: Vec<String> = self.search.split_whitespace().map(fold).collect();
+        let words = self.words();
         let place = self.open_place_row().map_or(&Place::Everywhere, |row| &row.place);
         let wanted = |l: &Listed| place.holds(&l.song) && l.matches(&words);
         self.shown = (0..self.library.0.len())
@@ -276,6 +294,25 @@ impl Browser {
         self.open_place_row().map_or(0, |row| row.songs)
     }
 
+    /// How many songs a row of the artist list stands for.
+    pub fn artist_songs(&self, at: usize) -> usize {
+        Self::pick(&self.artists, at).len()
+    }
+
+    /// The songs of the list by their albums, counted from its first song.
+    pub fn song_albums(&self) -> impl Iterator<Item = Range<usize>> {
+        let all = self.song_stretch();
+        let start = all.start;
+        let own = self.albums.iter().filter(move |r| all.contains(&r.start));
+        own.map(move |r| r.start - start..r.end - start)
+    }
+
+    /// Which artist of the list a song is by, counted from its first.
+    pub fn artist_of(&self, song: usize) -> usize {
+        let place = self.song_stretch().start + song;
+        self.artists.partition_point(|r| r.end <= place)
+    }
+
     pub fn song_rows(&self) -> usize {
         self.song_stretch().len()
     }
@@ -285,13 +322,18 @@ impl Browser {
         self.shown[self.song_stretch()].iter().map(|&i| &self.library.0[i].song)
     }
 
-    pub fn selected(&self) -> Option<&Arc<Song>> {
-        self.songs().nth(self.song.at)
+    pub fn song(&self, at: usize) -> Option<&Arc<Song>> {
+        let place = self.shown[self.song_stretch()].get(at)?;
+        Some(&self.library.0[*place].song)
     }
 
-    /// Put the cursors on a song, inside its own album.
-    pub fn locate(&mut self, path: &Path) -> bool {
-        self.go_to(path, false, false)
+    pub fn selected(&self) -> Option<&Arc<Song>> {
+        self.song(self.song.at)
+    }
+
+    /// Put the cursors on a song, inside its own album or among all of them.
+    pub fn locate(&mut self, path: &Path, among_all: bool) -> bool {
+        self.go_to(path, among_all, among_all)
     }
 
     fn go_to(&mut self, path: &Path, whole_artists: bool, whole_albums: bool) -> bool {
@@ -314,19 +356,43 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::by_place;
+
+    #[test]
+    fn a_second_folder_opens_both() {
+        let [a, b] = ["/a", "/b"].map(|f| Place::Folder(f.into()));
+        let mut browser = Browser::new(vec![a.clone()], &a);
+        browser.set_places(vec![Place::Everywhere, a.clone(), b.clone()]);
+        assert_eq!(browser.place.at, 0);
+        browser.place.at = 2;
+        browser.set_places(vec![Place::Everywhere, b.clone()]);
+        assert_eq!(browser.place.at, 1);
+        browser.set_places(vec![a]);
+        assert_eq!(browser.place.at, 0);
+    }
+
+    #[test]
+    fn a_song_belongs_to_the_innermost_folder() {
+        let folder = |f: &str| Place::Folder(f.into());
+        let browser = Browser::new(
+            vec![Place::Everywhere, folder("/a"), folder("/a/b")],
+            &Place::Everywhere,
+        );
+        let place_of = |path: &str| browser.place_of(&by_place(Path::new(path), Path::new("/")));
+        assert_eq!(place_of("/a/b/c.mp3"), Some(2));
+        assert_eq!(place_of("/a/bc.mp3"), Some(1));
+        assert_eq!(place_of("/d/c.mp3"), None);
+    }
 
     fn browser(songs: &[(&str, &str, &str)]) -> Browser {
         let song = |(i, (folder, artist, album)): (usize, &(&str, &str, &str))| {
             Arc::new(Song {
-                path: format!("/{folder}/{i}.mp3").into(),
                 title: format!("t{i}"),
                 artist: artist.to_string(),
                 album_artist: artist.to_string(),
                 album: album.to_string(),
-                year: None,
-                disc: 1,
                 no: i as u16,
-                secs: 1.0,
+                ..by_place(Path::new(&format!("/{folder}/{i}.mp3")), Path::new("/"))
             })
         };
         let places = vec![Place::Everywhere, Place::Folder("/a".into())];
@@ -343,12 +409,15 @@ mod tests {
     fn cursors_narrow_what_is_below_them() {
         let mut b = browser(&[("a", "x", "one"), ("a", "x", "two"), ("b", "y", "three")]);
         assert_eq!((b.artist_rows(), b.album_rows(), b.song_rows()), (3, 4, 3));
+        assert_eq!((0..3).map(|i| b.artist_songs(i)).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!(b.song_albums().collect::<Vec<_>>(), [0..1, 1..2, 2..3]);
         b.artist.at = 1;
         b.open_artist();
         assert_eq!((b.album_rows(), titles(&b)), (3, vec!["t0", "t1"]));
         b.album.at = 2;
         b.open_album();
         assert_eq!(titles(&b), ["t1"]);
+        assert!(b.song_albums().eq(std::iter::once(0..1)));
         b.place.at = 1;
         b.open_place();
         // One artist needs no row for all of them.
@@ -371,7 +440,7 @@ mod tests {
     #[test]
     fn a_new_library_keeps_the_cursor_on_its_song() {
         let mut b = browser(&[("a", "m", "one"), ("a", "n", "two")]);
-        assert!(b.locate(Path::new("/a/1.mp3")));
+        assert!(b.locate(Path::new("/a/1.mp3"), false));
         let songs = b.library.0.iter().map(|l| l.song.clone());
         let mut more: Vec<_> = songs.collect();
         more.push(Arc::new(Song {

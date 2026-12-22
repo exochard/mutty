@@ -7,9 +7,11 @@ mod command;
 mod config;
 mod cover;
 mod engine;
+mod lanes;
 mod layout;
 mod library;
 mod mpv;
+mod outlines;
 mod queue;
 mod template;
 mod term;
@@ -28,11 +30,12 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Size;
 use ratatui::style::Color;
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
+use ratatui_image::picker::{Capability, Picker};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use app::{App, Msg, Next};
+use app::{App, Display, Msg, Next};
 use config::Source;
 use engine::Engine;
 use library::Song;
@@ -114,9 +117,22 @@ fn check(source: &Source) -> Result<()> {
     let output = settings.audio.output.as_str();
     engine::check_output(output)?;
     println!("sound     {}", if output.is_empty() { "chosen by mpv" } else { output });
-    let covers = Picker::from_query_stdio().map(|p| format!("{:?}", p.protocol_type()).to_lowercase());
-    println!("covers    {}", covers.unwrap_or_else(|_| "halfblocks".into()));
+    let picker = ask_terminal().unwrap_or_else(|_| Picker::halfblocks());
+    println!("covers    {}", format!("{:?}", picker.protocol_type()).to_lowercase());
+    println!("large     {}", if has_large_text(&picker) { "yes" } else { "no" });
     Ok(())
+}
+
+/// What the terminal can show, in its own words.
+fn ask_terminal() -> Result<Picker, ratatui_image::errors::Errors> {
+    Picker::from_query_stdio_with_options(QueryStdioOptions {
+        text_sizing_protocol: true,
+        ..QueryStdioOptions::default()
+    })
+}
+
+fn has_large_text(picker: &Picker) -> bool {
+    picker.capabilities().contains(&Capability::TextSizingProtocol)
 }
 
 /// What to open first: a folder, or files to play.
@@ -164,14 +180,17 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     watch_signals(tx.clone())?;
 
     // The terminal answers this at once, or is one that shows no pictures.
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    let cell = Size::new(picker.font_size().width, picker.font_size().height);
+    let picker = ask_terminal().unwrap_or_else(|_| Picker::halfblocks());
+    let display = Display {
+        cell: Size::new(picker.font_size().width, picker.font_size().height),
+        large_text: has_large_text(&picker),
+    };
     let covers = cover::start(picker, tx.clone())?;
     let session = term::Session::enter(settings.mouse)?;
     read_input(tx.clone())?;
     watch_settings(source.path.clone(), tx.clone())?;
 
-    let mut app = App::new(settings, source, start.here, engine, covers, cell, tx);
+    let mut app = App::new(settings, source, start.here, engine, covers, display, tx);
     if !start.files.is_empty() {
         app.play_songs(start.files.iter().map(|f| song(f).into()).collect(), 0);
     }

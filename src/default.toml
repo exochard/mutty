@@ -4,180 +4,215 @@
 # Folders with music. Empty means your Music folder.
 folders = []
 
-# cover, terminal, or one of the palettes that `mutty --themes` lists.
-theme = "cover"
+# evening, cover, terminal, or another palette that `mutty --themes` lists.
+theme = "evening"
 
 mouse = true
 
 # The tabs, in order. Keys 1 to 9 open them.
-views = ["library", "playing"]
+views = ["library", "notes", "lanes"]
 
-# How list panes are framed: none, rule, line, rounded, heavy or double.
-frame = "rule"
+# Views and panes that are switched off when mutty starts, each with all of its
+# forms: sidebar means sidebar-lists too. A key bound to `toggle NAME` brings one
+# back; `b` does that for the sidebar.
+hide = []
+
+# How list panes are framed: panel, none, rule, line, rounded, heavy or double.
+frame = "panel"
 
 # ── Screens ────────────────────────────────────────────────────────────────
 # Draw a view with words, one per cell. A name repeated over neighbouring cells
 # makes one larger area, and a dot leaves a cell empty. A name is a pane or
 # another view.
 #
-# Panes: tabs places artists albums songs queue cover title spectrum wave progress line
+# Panes: places artists albums songs lanes queue info title clock wave output
+#        notes spectrum cover tabs line
 #
 # rows and columns: 12 is cells, 30% a share of the screen, 1fr a share of what
 # is left. A row can also be `square`: as tall as what is drawn there is wide, up
-# to half of the view. With less room than `small_under`, columns x rows, the view
-# named by `small` takes over.
+# to half of the view. gap leaves cells between columns, gap_rows lines between
+# rows. panel = true puts the whole view on a ground of its own. With less room
+# than `small_under`, columns x rows, the view named by `small` takes over.
 
 [view.library]
-columns = "88 1fr 2fr"
-rows = "1 1 1fr 1 1 3 1 1"
-gap = 3
+columns = "36 4fr 3fr"
+rows = "18 1fr 1"
+gap = 2
+gap_rows = 1
 draw = """
-tabs  tabs   tabs
-.     .      .
-front albums songs
-.     .      .
-title title  title
-wave  wave   wave
-.     .      .
-line  line   line
+sidebar deck  deck
+sidebar songs notes
+foot    foot  foot
 """
 small_under = "240x44"
 small = "library-half"
 
-[view.front]
-rows = "square 1 1fr"
-draw = """
-cover
-.
-sources
-"""
-
-[view.sources]
-gap = 3
-draw = "places artists"
-
 [view.library-half]
-columns = "9fr 11fr"
-rows = "1 1 1fr 1 1 3 1 1"
-gap = 3
+columns = "36 1fr"
+rows = "18 1fr 1"
+gap = 2
+gap_rows = 1
 draw = """
-tabs  tabs
-.     .
-shelf songs
-.     .
-title title
-wave  wave
-.     .
-line  line
+sidebar deck
+sidebar songs
+foot    foot
 """
 small_under = "110x40"
 small = "library-small"
 
-[view.shelf]
-columns = "1fr 2fr"
-rows = "square 1 1fr 1 2fr"
-gap = 2
-draw = """
-cover   cover
-.       .
-places  albums
-.       albums
-artists albums
-"""
-
-[view.pickers]
-columns = "4fr 5fr 8fr"
-gap = 2
-draw = "places artists albums"
-
 [view.library-small]
-rows = "1 1 1fr 1 2fr 1 1 1 1"
+columns = "22 1fr"
+rows = "5 1fr 1"
+gap = 2
+gap_rows = 1
 draw = """
-tabs
-.
-pickers
-.
-songs
-.
-title
-progress
-line
+strip   strip
+sidebar songs
+foot    foot
 """
 
-[view.playing]
-columns = "1fr 1fr"
-rows = "1 1 1fr 1 1 3 1 1"
-gap = 3
+# The places and the queue are together as high as what plays beside them.
+[view.sidebar]
+rows = "7 10 2fr 3fr 16"
+gap_rows = 1
 draw = """
-tabs  tabs
-.     .
-cover next
-.     .
-title title
-wave  wave
-.     .
-line  line
-"""
-small_under = "240x44"
-small = "playing-half"
-
-[view.next]
-rows = "3fr 1 1fr"
-draw = """
+places
 queue
-.
-spectrum
+artists
+albums
+info
+"""
+small_under = "28x56"
+small = "sidebar-short"
+
+# For views in which the queue has a place of its own.
+[view.sidebar-lists]
+rows = "7 10 1fr 16"
+gap_rows = 1
+draw = """
+places
+artists
+albums
+info
+"""
+small_under = "28x56"
+small = "sidebar-short"
+
+# Beside what plays, for views that need the room below it.
+[view.sidebar-top]
+rows = "7 10"
+gap_rows = 1
+draw = """
+places
+queue
 """
 
-[view.playing-half]
-columns = "9fr 11fr"
-rows = "1 1 1fr 1 1 3 1 1"
-gap = 3
+[view.sidebar-short]
+rows = "6 1fr"
+gap_rows = 1
 draw = """
-tabs  tabs
-.     .
-stage queue
-.     .
-title title
-wave  wave
-.     .
-line  line
+places
+artists
+"""
+
+# What plays: a strip of it is left in small windows.
+[view.deck]
+panel = true
+columns = "7 1fr 24 19 1"
+rows = "1 6 1 9 1"
+draw = """
+.    .     .     .      .
+.    title clock clock  .
+.    .     .     .      .
+wave wave  wave  output .
+.    .     .     .      .
+"""
+
+[view.strip]
+panel = true
+columns = "1 1fr 10 14 1"
+rows = "1 1 3"
+draw = """
+.    title clock clock  .
+.    title .     output .
+wave wave  wave wave wave
+"""
+
+[view.notes]
+columns = "36 1fr"
+rows = "18 3fr 1fr 1"
+gap = 2
+gap_rows = 1
+draw = """
+sidebar-lists deck
+sidebar-lists notes
+sidebar-lists queue
+foot          foot
 """
 small_under = "110x40"
-small = "playing-small"
+small = "notes-small"
 
-[view.stage]
-rows = "square 1 1fr"
+[view.notes-small]
+rows = "5 1fr 1fr 1"
+gap_rows = 1
 draw = """
-cover
-.
-spectrum
-"""
-
-[view.playing-small]
-rows = "1 1 3fr 1 1fr 1 1 1 1"
-draw = """
-tabs
-.
-cover
-.
+strip
+notes
 queue
-.
-title
-progress
-line
+foot
 """
+
+# Songs side by side, as wide as they are long. h and l go from song to song.
+# How loud each is from start to end is measured once, when it first shows.
+[view.lanes]
+columns = "36 1fr"
+rows = "18 1fr 1"
+gap = 2
+gap_rows = 1
+draw = """
+sidebar-top deck
+lanes       lanes
+foot        foot
+"""
+small_under = "110x40"
+small = "lanes-small"
+
+[view.lanes-small]
+rows = "5 1fr 1"
+gap_rows = 1
+draw = """
+strip
+lanes
+foot
+"""
+
+[view.foot]
+columns = "1 44 1fr 1"
+draw = ". tabs line ."
+small_under = "150x1"
+small = "foot-small"
+
+[view.foot-small]
+columns = "1 36 1fr 1"
+draw = ". tabs line ."
 
 # ── Panes ──────────────────────────────────────────────────────────────────
-# title: the heading. frame: overrides the one above.
-# columns: no title artist album year time, with a size as in a view. Room that a
-#   column does not need goes to one that does. artist, album and year step aside
-#   while they say the same on every row, and no shows inside one album.
-# text: *bold*, ~quiet~, ^accent^. What follows a | goes to the right, and text
-#   after an empty field goes with it.
-#   Fields: title artist album year format state elapsed length left volume
-#   shuffle repeat number
-# bar, gap: cells of each bar, and between bars.
+# title: the heading. Without one the names of the columns stand there.
+# frame: overrides the one above.
+# columns: no title artist album year date genre format kbps khz size time file,
+#   with a size as in a view. Room that a column does not need goes to one that
+#   does, and in a narrow list those that matter least step aside.
+# albums: true sets the songs of an album below a line of its own.
+# text: *bold*, ~quiet~, ^accent^, and a line that starts with "# " is twice as
+#   large, without marks. What follows a | goes to the right. Text between two fields shows
+#   while both have something to tell. Fields: title artist album year format state elapsed length left
+#   volume shuffle repeat number
+# facts: what the info pane tells about the song under the cursor, in order. The
+#   names are those of the columns.
+# bar, gap: cells of each bar, and between bars. lead: cells before and after the
+#   wave. side: cells for the names of albums beside their lanes. minute: cells
+#   for each minute on a lane. wire: whether a line runs from the place a song is
+#   from through the wave to the meters.
 
 [pane.places]
 title = "Places"
@@ -187,26 +222,45 @@ title = "Artists"
 
 [pane.albums]
 title = "Albums"
-columns = "album:3fr artist:2fr year:4"
+columns = "album:1fr year:4"
 
 [pane.songs]
-title = "Songs"
-columns = "no:2 title:3fr artist:2fr album:2fr time:5"
+columns = "no:3 title:3fr artist:2fr album:2fr year:4 format:6 kbps:4 size:5 time:7"
+albums = true
+
+[pane.lanes]
+title = "Albums"
+side = 45
+minute = 5
 
 [pane.queue]
 title = "Queue"
-columns = "title:3fr artist:2fr album:2fr time:5"
+columns = "no:3 title:3fr artist:2fr album:2fr time:7"
+
+[pane.info]
+title = "Song"
+facts = "title artist album no date time format kbps khz size file"
 
 [pane.title]
-text = "*{title}*  {artist}  ~{album}  {year}~ | ~{state}  {shuffle}  {repeat}~  *{elapsed}* ~/ {length}~"
+text = ["# {title}", "^{artist}^", "~{album}, {year}~"]
 
-[pane.progress]
-# Beside the bar, for example "{elapsed} | -{left}".
-text = ""
+# Below the large digits.
+[pane.clock]
+text = "~{state}~ | ~{length}~"
 
 [pane.wave]
 bar = 1
-gap = 1
+gap = 0
+lead = 7
+wire = true
+
+# Above and below the meters.
+[pane.output]
+title = "Volume"
+text = ["{shuffle}", "{repeat}"]
+
+[pane.notes]
+title = "Notes"
 
 [pane.spectrum]
 bar = 1
@@ -216,19 +270,26 @@ gap = 1
 # Written over the theme, for example accent = "#ff8800". A colour is #rrggbb, a
 # terminal colour (red, bright-blue, ...) or "terminal" for the one your
 # terminal uses by itself. quiet = "dim" is the text colour, dimmed, and
-# accent = "cover" comes from the album cover.
-# Names: text quiet line accent ink error background
+# "cover" for accent or glow comes from the album cover.
+#
+# text bright quiet     words, those read first, those that stand back
+# accent glow line      what plays, the far ends of the wave, what is to come
+# heading               albums among their songs
+# cursor panel band     grounds: the cursor's row, a pane, a heading
+# background error
 
 [colors]
 
 [symbols]
 playing = "▶"
 paused = "‖"
-progress = "━━─"
 bars = "▁▂▃▄▅▆▇█"
 shuffle = "shuffle"
-repeat = "repeat"
+repeat = "repeat all"
 repeat_one = "repeat one"
+digits = "█"
+# Lying, standing, the corners, and where a line parts: ─│┌┐└┘┤ or ━┃┏┓┗┛┫.
+lines = "━┃┏┓┗┛┫"
 
 [audio]
 volume = 80
@@ -291,6 +352,7 @@ r = "repeat"
 "9" = "view 9"
 "[" = "view previous"
 "]" = "view next"
+b = "toggle sidebar"
 "/" = "search"
 ":" = "command"
 "?" = "help"
