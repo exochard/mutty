@@ -1,0 +1,301 @@
+# mutty's settings. This file is the built-in copy: put what you want to change
+# in ~/.config/mutty/config.toml, and the running player follows when you save.
+
+# Folders with music. Empty means your Music folder.
+folders = []
+
+# cover, terminal, or one of the palettes that `mutty --themes` lists.
+theme = "cover"
+
+mouse = true
+
+# The tabs, in order. Keys 1 to 9 open them.
+views = ["library", "playing"]
+
+# How list panes are framed: none, rule, line, rounded, heavy or double.
+frame = "rule"
+
+# ── Screens ────────────────────────────────────────────────────────────────
+# Draw a view with words, one per cell. A name repeated over neighbouring cells
+# makes one larger area, and a dot leaves a cell empty. A name is a pane or
+# another view.
+#
+# Panes: tabs places artists albums songs queue cover title spectrum wave progress line
+#
+# rows and columns: 12 is cells, 30% a share of the screen, 1fr a share of what
+# is left. A row can also be `square`: as tall as what is drawn there is wide, up
+# to half of the view. With less room than `small_under`, columns x rows, the view
+# named by `small` takes over.
+
+[view.library]
+columns = "88 1fr 2fr"
+rows = "1 1 1fr 1 1 3 1 1"
+gap = 3
+draw = """
+tabs  tabs   tabs
+.     .      .
+front albums songs
+.     .      .
+title title  title
+wave  wave   wave
+.     .      .
+line  line   line
+"""
+small_under = "240x44"
+small = "library-half"
+
+[view.front]
+rows = "square 1 1fr"
+draw = """
+cover
+.
+sources
+"""
+
+[view.sources]
+gap = 3
+draw = "places artists"
+
+[view.library-half]
+columns = "9fr 11fr"
+rows = "1 1 1fr 1 1 3 1 1"
+gap = 3
+draw = """
+tabs  tabs
+.     .
+shelf songs
+.     .
+title title
+wave  wave
+.     .
+line  line
+"""
+small_under = "110x40"
+small = "library-small"
+
+[view.shelf]
+columns = "1fr 2fr"
+rows = "square 1 1fr 1 2fr"
+gap = 2
+draw = """
+cover   cover
+.       .
+places  albums
+.       albums
+artists albums
+"""
+
+[view.pickers]
+columns = "4fr 5fr 8fr"
+gap = 2
+draw = "places artists albums"
+
+[view.library-small]
+rows = "1 1 1fr 1 2fr 1 1 1 1"
+draw = """
+tabs
+.
+pickers
+.
+songs
+.
+title
+progress
+line
+"""
+
+[view.playing]
+columns = "1fr 1fr"
+rows = "1 1 1fr 1 1 3 1 1"
+gap = 3
+draw = """
+tabs  tabs
+.     .
+cover next
+.     .
+title title
+wave  wave
+.     .
+line  line
+"""
+small_under = "240x44"
+small = "playing-half"
+
+[view.next]
+rows = "3fr 1 1fr"
+draw = """
+queue
+.
+spectrum
+"""
+
+[view.playing-half]
+columns = "9fr 11fr"
+rows = "1 1 1fr 1 1 3 1 1"
+gap = 3
+draw = """
+tabs  tabs
+.     .
+stage queue
+.     .
+title title
+wave  wave
+.     .
+line  line
+"""
+small_under = "110x40"
+small = "playing-small"
+
+[view.stage]
+rows = "square 1 1fr"
+draw = """
+cover
+.
+spectrum
+"""
+
+[view.playing-small]
+rows = "1 1 3fr 1 1fr 1 1 1 1"
+draw = """
+tabs
+.
+cover
+.
+queue
+.
+title
+progress
+line
+"""
+
+# ── Panes ──────────────────────────────────────────────────────────────────
+# title: the heading. frame: overrides the one above.
+# columns: no title artist album year time, with a size as in a view. Room that a
+#   column does not need goes to one that does. artist, album and year step aside
+#   while they say the same on every row, and no shows inside one album.
+# text: *bold*, ~quiet~, ^accent^. What follows a | goes to the right, and text
+#   after an empty field goes with it.
+#   Fields: title artist album year format state elapsed length left volume
+#   shuffle repeat number
+# bar, gap: cells of each bar, and between bars.
+
+[pane.places]
+title = "Places"
+
+[pane.artists]
+title = "Artists"
+
+[pane.albums]
+title = "Albums"
+columns = "album:3fr artist:2fr year:4"
+
+[pane.songs]
+title = "Songs"
+columns = "no:2 title:3fr artist:2fr album:2fr time:5"
+
+[pane.queue]
+title = "Queue"
+columns = "title:3fr artist:2fr album:2fr time:5"
+
+[pane.title]
+text = "*{title}*  {artist}  ~{album}  {year}~ | ~{state}  {shuffle}  {repeat}~  *{elapsed}* ~/ {length}~"
+
+[pane.progress]
+# Beside the bar, for example "{elapsed} | -{left}".
+text = ""
+
+[pane.wave]
+bar = 1
+gap = 1
+
+[pane.spectrum]
+bar = 1
+gap = 1
+
+# ── Colours ────────────────────────────────────────────────────────────────
+# Written over the theme, for example accent = "#ff8800". A colour is #rrggbb, a
+# terminal colour (red, bright-blue, ...) or "terminal" for the one your
+# terminal uses by itself. quiet = "dim" is the text colour, dimmed, and
+# accent = "cover" comes from the album cover.
+# Names: text quiet line accent ink error background
+
+[colors]
+
+[symbols]
+playing = "▶"
+paused = "‖"
+progress = "━━─"
+bars = "▁▂▃▄▅▆▇█"
+shuffle = "shuffle"
+repeat = "repeat"
+repeat_one = "repeat one"
+
+[audio]
+volume = 80
+# Even out loudness by the songs' own tags: no, track or album.
+replaygain = "no"
+# pipewire, pulse, alsa, jack, ... Empty picks the one that works.
+output = ""
+
+# ── Keys ───────────────────────────────────────────────────────────────────
+# Any key can run any command, the same ones you type after a colon.
+# An empty command switches a key off.
+
+[keys]
+j = "down"
+k = "up"
+down = "down"
+up = "up"
+h = "pane left"
+l = "pane right"
+tab = "pane next"
+shift-tab = "pane previous"
+g = "top"
+G = "bottom"
+ctrl-d = "page down"
+ctrl-u = "page up"
+pagedown = "page down"
+pageup = "page up"
+enter = "play"
+a = "add"
+A = "add next"
+d = "remove"
+C = "clear"
+J = "move down"
+K = "move up"
+o = "locate"
+
+space = "pause"
+n = "next"
+p = "previous"
+left = "seek -5"
+right = "seek +5"
+shift-left = "seek -60"
+shift-right = "seek +60"
+"0" = "seek 0"
+"-" = "volume -5"
+"=" = "volume +5"
+"+" = "volume +5"
+m = "mute"
+s = "shuffle"
+r = "repeat"
+
+"1" = "view 1"
+"2" = "view 2"
+"3" = "view 3"
+"4" = "view 4"
+"5" = "view 5"
+"6" = "view 6"
+"7" = "view 7"
+"8" = "view 8"
+"9" = "view 9"
+"[" = "view previous"
+"]" = "view next"
+"/" = "search"
+":" = "command"
+"?" = "help"
+esc = "back"
+R = "rescan"
+ctrl-z = "suspend"
+ctrl-c = "quit"
+q = "quit"

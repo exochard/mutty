@@ -1,0 +1,73 @@
+# Bundled palettes. `cover` and `terminal` keep the terminal's own colours.
+
+[cover]
+text = "terminal"
+quiet = "dim"
+line = "bright-black"
+accent = "cover"
+ink = "#0b0d11"
+error = "red"
+background = "terminal"
+
+[terminal]
+text = "terminal"
+quiet = "dim"
+line = "bright-black"
+accent = "blue"
+ink = "black"
+error = "red"
+background = "terminal"
+
+[catppuccin]
+text = "#cdd6f4"
+quiet = "#7f849c"
+line = "#45475a"
+accent = "#cba6f7"
+ink = "#1e1e2e"
+error = "#f38ba8"
+background = "#1e1e2e"
+
+[gruvbox]
+text = "#ebdbb2"
+quiet = "#a89984"
+line = "#504945"
+accent = "#fabd2f"
+ink = "#282828"
+error = "#fb4934"
+background = "#282828"
+
+[nord]
+text = "#eceff4"
+quiet = "#7b88a1"
+line = "#434c5e"
+accent = "#88c0d0"
+ink = "#2e3440"
+error = "#bf616a"
+background = "#2e3440"
+
+[rose-pine]
+text = "#e0def4"
+quiet = "#908caa"
+line = "#403d52"
+accent = "#ebbcba"
+ink = "#191724"
+error = "#eb6f92"
+background = "#191724"
+
+[tokyo-night]
+text = "#c0caf5"
+quiet = "#737aa2"
+line = "#3b4261"
+accent = "#7aa2f7"
+ink = "#1a1b26"
+error = "#f7768e"
+background = "#1a1b26"
+
+[paper]
+text = "#2b2a27"
+quiet = "#6f6b62"
+line = "#a89f88"
+accent = "#a5371b"
+ink = "#f6f1e4"
+error = "#a5371b"
+background = "#f6f1e4"
