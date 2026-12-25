@@ -133,14 +133,12 @@ pub struct Scene {
     pub grain: bool,
 }
 
-/// Where the sleeve is: its left and upper edge, its side, and how much of it
-/// there is room for.
+/// Where the sleeve is: its left and upper edge, and its side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Corner {
     pub x: u32,
     pub y: u32,
     pub side: u32,
-    pub height: u32,
 }
 
 /// The cover of a record, decoded.
@@ -239,14 +237,15 @@ impl Cover {
         let mean = sum as f32 / (3.0 * side * side).max(1.0);
         // A bright cover would outshine the title.
         let light = 0.94 * (135.0 / mean.max(1.0)).min(1.0);
-        // It is gone before its room ends.
-        let end = (side * 0.93).min(corner.height as f32);
+        // How much of it is left at an edge that sinks into the ground. Names
+        // are often printed right there.
+        let sunk = |place: f32| 0.5 + 0.5 * ease(place);
         for (x, y, pixel) in sleeve.enumerate_pixels() {
             let (to_x, to_y) = (corner.x + x, corner.y + y);
-            if y >= corner.height || to_x >= image.width() || to_y >= image.height() {
+            if to_x >= image.width() || to_y >= image.height() {
                 continue;
             }
-            let fade = ease(x as f32 / (side * 0.24)) * ease((end - y as f32) / (side * 0.38)) * light;
+            let fade = sunk(x as f32 / (side * 0.12)) * sunk((side - y as f32) / (side * 0.16)) * light;
             let below = image.get_pixel_mut(to_x, to_y);
             let covers = f32::from(below.0[3]) / 255.0;
             // Where there is no ground the sleeve itself becomes clear.
@@ -396,7 +395,6 @@ mod tests {
             x: 200,
             y: 0,
             side: 100,
-            height: 90,
         };
         let scene = |shaded| {
             red.scene(&Scene {
@@ -411,10 +409,12 @@ mod tests {
         let sum = |x, y| lit.get_pixel(x, y).0[..3].iter().map(|c| u32::from(*c)).sum::<u32>();
         // Dark at the left, warmer to the right, bright only where the sleeve is.
         assert!(sum(0, 100) < 20 && sum(199, 100) > sum(0, 100) + 20);
-        assert!(sum(280, 10) > 150 && sum(202, 10) < 120 && sum(280, 95) < 120);
+        assert!(sum(280, 10) > 230 && sum(200, 10) < 190 && sum(280, 99) < 190);
+        // It is all there, up to its edges.
+        assert!(sum(201, 98) > sum(199, 98) + 10);
         // Without the shade there is nothing but the sleeve.
         let open = scene(false);
-        assert_eq!((open.get_pixel(10, 10).0[3], open.get_pixel(280, 95).0[3]), (0, 0));
+        assert_eq!((open.get_pixel(10, 10).0[3], open.get_pixel(280, 101).0[3]), (0, 0));
         assert!(open.get_pixel(280, 10).0[3] > 200);
         assert_eq!(open.get_pixel(280, 10).0[0], 200);
     }

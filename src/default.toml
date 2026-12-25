@@ -57,7 +57,7 @@ show = []
 # `small_under`, columns x rows, the view named by `small` takes over.
 
 [view.player]
-columns = "3 1fr 4 102"
+columns = "3 1fr 5 93"
 rows = "1fr 1"
 draw = """
 . page .    aside
@@ -87,15 +87,17 @@ title-by . notes
 """
 
 [view.aside]
-rows = "43 1fr"
+columns = "1 1fr"
+rows = "43 2 1fr"
 draw = """
-cover
-next
+.    cover
+.    .
+next next
 """
 
 [view.next]
-columns = "4 1fr 3"
-draw = ". queue ."
+columns = "1fr 3"
+draw = "queue ."
 
 [view.half]
 columns = "3 1fr 3"
@@ -109,14 +111,15 @@ small_under = "140x56"
 small = "small"
 
 [view.head-half]
-columns = "3 1fr 3 43"
-rows = "2 5 7 5 1fr"
+columns = "3 1fr 3 41"
+rows = "2 5 7 5 1fr 1"
 draw = """
 . .          . cover
 . title-half . cover
 . by         . cover
 . wave       . cover
 . .          . cover
+. .          . .
 """
 
 [view.lists-half]
@@ -139,14 +142,15 @@ lists-small lists-small lists-small
 """
 
 [view.head-small]
-columns = "2 1fr 3 18"
-rows = "1 2 3 1 1fr"
+columns = "2 1fr 3 15"
+rows = "1 2 3 1 1fr 1"
 draw = """
 . .           . cover
 . title-small . cover
 . by-small    . cover
 . wave-small  . cover
 . .           . cover
+. .           . .
 """
 
 [view.by-small]

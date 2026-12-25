@@ -405,11 +405,14 @@ impl Screen {
     fn scene(&self, app: &App, window: Rect) -> Scene {
         let cell = self.pictures.cell();
         let [wide, high] = [cell.width, cell.height].map(u32::from);
-        let corner = |area: Rect| Corner {
-            x: u32::from(area.x) * wide,
-            y: u32::from(area.y) * high,
-            side: u32::from(area.width) * wide,
-            height: u32::from(area.height) * high,
+        // The whole sleeve, whatever the shape of a cell, at the right.
+        let corner = |area: Rect| {
+            let side = (u32::from(area.width) * wide).min(u32::from(area.height) * high);
+            Corner {
+                x: u32::from(area.right()) * wide - side,
+                y: u32::from(area.y) * high,
+                side,
+            }
         };
         Scene {
             width: u32::from(window.width) * wide,
