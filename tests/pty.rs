@@ -144,12 +144,20 @@ impl Term {
         let shown = screen.clone();
         std::thread::spawn(move || {
             let mut bytes = [0u8; 1 << 16];
+            let mut held = Vec::new();
             while let Ok(count @ 1..) = reads.read(&mut bytes) {
                 // The question every terminal answers, asked after those about pictures.
                 if bytes[..count].windows(4).any(|w| w == b"\x1b[5n") {
                     let _ = answers.write_all(b"\x1b[?62c\x1b[0n");
                 }
-                shown.lock().unwrap().process(&bytes[..count]);
+                // A drawing shows once all of it is there.
+                held.extend(&bytes[..count]);
+                let last = |mark: &[u8]| held.windows(mark.len()).rposition(|w| w == mark);
+                let (begun, ended) = (last(b"\x1b[?2026h"), last(b"\x1b[?2026l"));
+                let whole = begun.filter(|begun| ended.is_none_or(|ended| ended < *begun));
+                let whole = whole.unwrap_or(held.len());
+                shown.lock().unwrap().process(&held[..whole]);
+                held.drain(..whole);
             }
         });
         Term {
@@ -379,15 +387,15 @@ fn a_search_narrows_as_it_is_typed() {
     };
     t.see("Orchard");
     t.keys("/ott");
-    let text = found(&t, "ott", " 2");
+    let text = found(&t, "ott", "  2 songs");
     assert!(!text.contains("Lantern") && text.contains("Fields"), "{text}");
     t.keys("o orchzzz");
-    found(&t, "otto orchzzz", " 0");
+    found(&t, "otto orchzzz", "  0 songs");
     // Back to where it began.
     t.keys("\x1b");
     t.see("Lantern");
     t.keys("/orch");
-    found(&t, "orch", " 1");
+    found(&t, "orch", "  1 song");
     // The first Enter goes to the song, the next one plays it.
     t.keys("\r");
     t.until("the records again", |text| !text.contains("/ orch"));
@@ -431,12 +439,14 @@ fn a_click_beside_what_was_found_ends_the_search() {
     t.keys("/orch");
     t.see("/ orch");
     // The wheel turns the list below it, and a search has only one.
-    let queued = t.find("+1    ");
+    let queued = t.find("+1       Harbour ");
     t.keys(&format!("\x1b[<65;{};{}M", queued.0 + 1, queued.1 + 1));
     t.see("/ orch");
     t.click(queued);
     t.until("the records again", |text| !text.contains("/ orch"));
-    // One click more, long after the first, plays nothing.
+    // The records are shorter than what was found. One click more, long after
+    // the first, plays nothing.
+    let queued = t.find("+1       Harbour ");
     std::thread::sleep(Duration::from_millis(450));
     t.click(queued);
     std::thread::sleep(Duration::from_millis(450));
@@ -608,6 +618,43 @@ fn the_menu_does_what_its_rows_say() {
 }
 
 #[test]
+fn the_menu_moves_what_is_in_the_queue() {
+    let mut t = Term::start("menu-queue", &[music()]);
+    t.see("Orchard");
+    t.keys("gaaa\tgx");
+    let text = t.see("Move down");
+    // It plays next already, and there is nothing above it.
+    let song = text.split("Move down").next().unwrap();
+    assert!(song.contains("Move behind added"), "{text}");
+    assert!(!song.contains("Move up") && !song.contains("Play next") && !song.contains("Add to queue"));
+    t.keys("a");
+    t.see("Harbour moved, +3");
+    let queue = next(&t.text());
+    for (row, name) in queue.iter().zip(["+1 Lantern", "+2 Orchard", "+3 Harbour"]) {
+        assert!(row.starts_with(name), "{queue:?}");
+    }
+}
+
+#[test]
+fn a_long_record_keeps_its_name_in_sight() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("long");
+    fs::create_dir_all(&folder).unwrap();
+    for i in 10..70 {
+        fs::copy(music().join("3.m4a"), folder.join(format!("{i}.m4a"))).unwrap();
+    }
+    let mut t = Term::start("long", &[&folder]);
+    t.see("60 songs");
+    let name = t.find("Fields");
+    t.keys("G");
+    // The last of them stands at the end of the list, under the same name.
+    t.until("the last song", |text| {
+        let songs = text.lines().filter(|line| line.contains("Orchard")).count();
+        songs < 60 && text.contains("60 songs")
+    });
+    assert_eq!(t.find("Fields"), name);
+}
+
+#[test]
 fn marked_songs_go_together() {
     let mut t = Term::start("marks", &[music()]);
     t.see("Orchard");
@@ -742,6 +789,9 @@ fn the_index_opens_beside_the_records_and_can_be_put_away() {
     assert!(t.find("1     Harbour").0 > alone);
     t.keys("j");
     t.see("2 / 2");
+    // It says how many songs of a record were added, not which.
+    t.keys("lGakah");
+    t.see("Fields               2 next");
     t.keys("l");
     t.until("the records alone", |text| !text.contains("Places"));
     // Only what the screen has can be switched, and only that is offered.

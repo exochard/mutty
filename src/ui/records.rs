@@ -54,6 +54,13 @@ impl Shape {
         }
     }
 
+    /// Rows that stay in sight at the top while a long list goes by below them:
+    /// none where they would leave too little of it.
+    fn held(&self, room: i32) -> i32 {
+        let head = i32::from(self.pad + self.songs);
+        if room > head + 2 * AROUND { head } else { 0 }
+    }
+
     /// Rows for a record with so many songs.
     fn height(&self, songs: usize) -> i32 {
         let list = i32::from(self.songs) + songs as i32;
@@ -111,7 +118,14 @@ impl Page {
             self.top = tops[open];
         }
         let place = (tops[open], shape.height(records[open].len()));
-        self.top = scroll(self.top, area.height.into(), place, cursor, tops[records.len()] - 1);
+        let room = i32::from(area.height);
+        self.top = scroll(
+            self.top,
+            room,
+            place,
+            (cursor, shape.held(room)),
+            tops[records.len()] - 1,
+        );
         let (first, last) = (i32::from(area.y), i32::from(area.bottom()));
         let notes = Notes::of(app);
         for (i, songs) in records.iter().enumerate() {
@@ -133,14 +147,14 @@ impl Page {
 }
 
 /// The first row to show: as near to the one before as the open record and its
-/// cursor allow.
-fn scroll(before: i32, room: i32, (top, height): (i32, i32), cursor: i32, end: i32) -> i32 {
+/// cursor allow. Some rows at the top are taken by what stays there.
+fn scroll(before: i32, room: i32, (top, height): (i32, i32), (cursor, held): (i32, i32), end: i32) -> i32 {
     let scrolled = if height > room {
         // It does not fit: as much of it as possible, around the cursor.
         let around = AROUND.min((room - 1) / 2).max(0);
         let lowest = top + cursor + around + 1 - room;
-        let held = before.clamp(top, top + height - room);
-        held.clamp(lowest, (top + cursor - around).max(lowest))
+        let highest = (top + cursor - around - held).max(top).max(lowest);
+        before.clamp(top, top + height - room).clamp(lowest, highest)
     } else if height * 2 > room {
         // No other would show as a whole.
         top
@@ -174,21 +188,25 @@ impl Record<'_> {
         }
         let accent = c.accent(first);
         let top = y + i32::from(shape.pad);
+        let edge = i32::from(c.clip.y);
+        let held = shape.held(c.clip.height.into());
         let mut text = at.within(shape.side, shape.side);
         let wide = c.sleeve_width(shape.sleeve);
         // Beside a sleeve there has to be room for a title.
         if shape.sleeve > 0 && text.width > wide * 2 {
             // It stays in sight while a long list goes by.
             let lowest = y + height - i32::from(shape.pad + shape.sleeve);
-            let held = top.max(i32::from(c.clip.y + shape.pad)).min(lowest);
-            c.sleeve(first, text.x, held, shape.sleeve, !is_open);
+            let stays = top.max(edge + i32::from(shape.pad)).min(lowest);
+            c.sleeve(first, text.x, stays, shape.sleeve, !is_open);
             text = text.within(wide + shape.gap, 0);
         }
+        let scrolled = if is_open && held > 0 { (edge - y).max(0) } else { 0 };
+        let head = top + scrolled;
         let name = if is_open { c.colors.bright } else { c.colors.text };
-        c.large(text, top, title(&first.album), shape.name, bold(name));
+        c.large(text, head, title(&first.album), shape.name, bold(name));
 
         let columns = columns(&self.style.columns, text);
-        let below = top + i32::from(shape.name);
+        let below = head + i32::from(shape.name);
         let free = self.facts(c, &columns, text, below);
         // Records that are not open lie a little further back.
         let artist = if is_open {
@@ -198,13 +216,14 @@ impl Record<'_> {
         };
         c.text(free, below, &first.album_artist, artist);
         self.line(c, text, below + 1, accent);
-        let rows = top + i32::from(shape.songs);
+        let rows = head + i32::from(shape.songs);
         if is_open {
             for (field, column) in &columns {
-                tell(c, *field, *column, rows - 1, field.heading(), c.colors.quiet);
+                c.told(*column, rows - 1, *field, field.heading(), c.colors.quiet);
             }
         }
-        for (y, song) in (rows..c.clip.bottom().into()).zip(self.songs.clone()) {
+        let songs = self.songs.clone().skip(scrolled as usize);
+        for (y, song) in (rows..c.clip.bottom().into()).zip(songs) {
             self.song(c, &columns, song, text, y, accent);
         }
         // What is left of it leads to its first song.
@@ -297,17 +316,9 @@ impl Record<'_> {
                 Field::Mark => note.clone().unwrap_or_default(),
                 field => fact(*field, song),
             };
-            tell(c, *field, *column, y, &told, style);
+            c.told(*column, y, *field, &told, style);
         }
         c.hit(ground, y, 1, Hit::Song(at));
-    }
-}
-
-fn tell(c: &mut Canvas, field: Field, column: Cells, y: i32, text: &str, style: Style) {
-    if field.is_number() {
-        c.at_right(column, y, text, style);
-    } else {
-        c.text(column, y, text, style);
     }
 }
 
@@ -330,7 +341,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         let x = text.x + 2 + width(shown) as u16;
         c.f.set_cursor_position((x.min(area.right().saturating_sub(1)), area.y));
     }
-    c.at_right(text, top, &search.found.len().to_string(), c.colors.quiet);
+    c.at_right(text, top, &counted(search.found.len(), "song"), c.colors.quiet);
 
     let room = usize::from(area.height).saturating_sub(2);
     let first = (search.at + 1 + AROUND as usize).saturating_sub(room);
@@ -354,7 +365,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             };
             let told = fact(*field, song);
             if field.is_number() {
-                tell(c, *field, *column, y, &told, style);
+                c.told(*column, y, *field, &told, style);
             } else {
                 let mark = match is_here {
                     true => style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -400,19 +411,22 @@ mod tests {
     #[test]
     fn the_page_moves_only_as_far_as_it_has_to() {
         // Records of 20 rows on a page of 60, the last of them ending at 200.
-        let page = |before, top| scroll(before, 60, (top, 20), 7, 200);
+        let page = |before, top| scroll(before, 60, (top, 20), (7, 0), 200);
         assert_eq!([page(0, 0), page(0, 40), page(0, 60), page(80, 60)], [0, 0, 20, 60]);
         assert_eq!(page(0, 180), 140);
         // With less room the open one stands at the top.
-        assert_eq!(scroll(0, 30, (60, 20), 7, 200), 60);
+        assert_eq!(scroll(0, 30, (60, 20), (7, 0), 200), 60);
         // One that is too long follows the cursor.
-        let long = |before, cursor| scroll(before, 30, (60, 80), cursor, 200);
+        let long = |before, cursor| scroll(before, 30, (60, 80), (cursor, 0), 200);
         assert_eq!(
             [long(0, 7), long(60, 40), long(110, 40), long(0, 79)],
             [60, 74, 97, 113]
         );
+        // What stays at the top covers no row around the cursor.
+        let below = |before, cursor| scroll(before, 30, (60, 80), (cursor, 6), 200);
+        assert_eq!([below(60, 6), below(110, 40), below(110, 7)], [60, 91, 60]);
         // However little room there is.
-        assert_eq!(scroll(0, 1, (0, 80), 40, 200), 40);
-        assert_eq!(scroll(0, 0, (0, 80), 40, 200), 41);
+        assert_eq!(scroll(0, 1, (0, 80), (40, 0), 200), 40);
+        assert_eq!(scroll(0, 0, (0, 80), (40, 0), 200), 41);
     }
 }

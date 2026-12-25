@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 
 use super::{Colors, blend};
 use crate::app::Hit;
+use crate::config::Field;
 use crate::cover::Tint;
 use crate::gallery::{Cut, Gallery, Want};
 use crate::library::Song;
@@ -108,6 +109,14 @@ impl Canvas<'_, '_> {
         self.text(place, y, text, style);
     }
 
+    /// A fact about a song in its column: numbers end together, names begin so.
+    pub fn told(&mut self, at: Cells, y: i32, field: Field, text: &str, style: impl Into<Style>) {
+        match field.is_number() {
+            true => self.at_right(at, y, text, style),
+            false => self.text(at, y, text, style),
+        }
+    }
+
     /// A ground for what is drawn after it.
     pub fn fill(&mut self, at: Cells, y: i32, height: u16, style: impl Into<Style>) {
         let place = self.seen(at, y, height);
@@ -184,12 +193,14 @@ impl Canvas<'_, '_> {
         let window = self.f.area();
         let buffer = self.f.buffer_mut();
         for place in areas.flat_map(|area| area.intersection(window).positions()) {
-            if but.is_some_and(|row| row.contains(place)) {
-                continue;
-            }
+            let is_kept = but.is_some_and(|row| row.contains(place));
             let cell = &mut buffer[place];
-            if but.is_none() && cursor.bg == Some(cell.bg) {
-                cell.set_style(resting.fg(self.colors.text));
+            if cursor.bg == Some(cell.bg) || cell.modifier.contains(Modifier::REVERSED) {
+                let text = if is_kept { self.colors.bright } else { self.colors.text };
+                cell.set_style(resting.fg(text).remove_modifier(Modifier::REVERSED));
+            }
+            if is_kept {
+                continue;
             }
             let below = if cell.bg == Color::Reset { ground } else { cell.bg };
             match (cell.fg, below) {

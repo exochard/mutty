@@ -18,7 +18,7 @@ use crate::browser::{self, Browser, Place, PlaceRow};
 use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume, specs};
 use crate::config::{self, Settings, Source};
 use crate::engine::{self, Engine, EngineEvent};
-use crate::layout::{Hidden, Pane, Placed, Room, is_form};
+use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
 use crate::mpv::EntryId;
 use crate::notes::Notes;
@@ -815,12 +815,14 @@ impl App {
         self.remember(&what, Sound::Same);
         let moves = scope == Scope::Chosen && self.focus == Pane::Queue && self.marked.is_empty();
         let part = self.coming_at().filter(|_| moves);
+        let is_added = part.as_ref().is_some_and(|part| part.is_added);
         let which = self.reorder(|queue| match part {
             Some(part) => queue.bring(part, first),
             None => queue.add(songs, first, is_one),
         });
         self.say(match first {
             true => format!("{what} plays next"),
+            false if is_added => format!("{what} moved, +{which}"),
             false => format!("{what} added, +{which}"),
         });
         if scope == Scope::Chosen {
@@ -950,11 +952,32 @@ impl App {
             return;
         }
         let is_queued = |song: &Arc<Song>| self.queue.added().any(|added| added.path == song.path);
-        let mut chosen = vec![
-            ("Play", Command::Play(Scope::Chosen)),
-            ("Play next", Command::AddNext(Scope::Chosen)),
-            ("Add to queue", Command::Add(Scope::Chosen)),
-        ];
+        let mut chosen = vec![("Play", Command::Play(Scope::Chosen))];
+        let part = self.coming_at();
+        match part.filter(|_| self.focus == Pane::Queue && self.marked.is_empty()) {
+            // What is in the queue only changes its place.
+            Some(part) => {
+                let parts = self.queue.coming();
+                let (is_first, is_last) = (parts.first() == Some(&part), parts.last() == Some(&part));
+                let added = parts.iter().rfind(|part| part.is_added);
+                let moves = [
+                    (!is_first, "Play next", Command::AddNext(Scope::Chosen)),
+                    (
+                        added.is_some_and(|last| *last != part),
+                        "Move behind added",
+                        Command::Add(Scope::Chosen),
+                    ),
+                    (!is_first, "Move up", Command::Move(-1)),
+                    (!is_last, "Move down", Command::Move(1)),
+                ];
+                let moves = moves.into_iter().filter(|(is_of_use, ..)| *is_of_use);
+                chosen.extend(moves.map(|(_, label, command)| (label, command)));
+            }
+            None => chosen.extend([
+                ("Play next", Command::AddNext(Scope::Chosen)),
+                ("Add to queue", Command::Add(Scope::Chosen)),
+            ]),
+        }
         if !self.marked.is_empty() {
             chosen.push(("Let go", Command::Back));
         } else if !(self.focus == Pane::Index && self.at_places) {
@@ -1379,13 +1402,12 @@ impl App {
             "view" => self.settings.tabs.clone(),
             "theme" => config::theme_names(),
             "toggle" => {
-                let parts = self.settings.views.parts();
-                // One name does for all forms of a view.
-                let is_first = |name: &str| !parts.iter().any(|of| is_form(name, of));
-                let names = parts
-                    .iter()
-                    .filter(|name| is_first(name) && self.toggled(name).is_some());
-                names.map(|name| name.to_string()).collect()
+                // The views they stand in go by names of their own, which mean
+                // little to anyone who has not read the settings.
+                let names = Pane::ALL.iter().map(|pane| pane.name());
+                let mut names: Vec<_> = names.filter(|name| self.toggled(name).is_some()).collect();
+                names.sort_unstable();
+                names.into_iter().map(String::from).collect()
             }
             _ => spec.takes.iter().map(|t| t.to_string()).collect(),
         }

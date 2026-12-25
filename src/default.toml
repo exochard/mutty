@@ -123,10 +123,11 @@ draw = """
 
 [view.small]
 columns = "2 1fr 2"
-rows = "8 1fr 1"
+rows = "8 1fr 1 1"
 draw = """
 head-small  head-small  head-small
 lists-small lists-small lists-small
+.           .           .
 .           line        .
 """
 
@@ -174,7 +175,7 @@ draw = ". index ."
 # columns: no mark title artist album year date genre format kbps khz size time
 #   file, with a size as in a view. mark shows what plays, what was added to the
 #   queue and what is marked. While a title has too little room, those that
-#   matter least step aside.
+#   matter least step aside. In the queue they are for the songs that were added.
 # found: the same for what a search finds.
 # sleeve: rows of a sleeve. name: how many times as large the name of a record is.
 # speed: cells that the notes move by in a second.
@@ -224,6 +225,7 @@ name = 1
 
 [pane.queue]
 title = "Next"
+columns = "title:3fr artist:2fr"
 
 # ── Colours ────────────────────────────────────────────────────────────────
 # Written over the theme, for example accent = "#ff8800". A colour is #rrggbb, a

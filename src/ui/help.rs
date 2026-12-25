@@ -114,7 +114,7 @@ fn lines(groups: Vec<Group>, page: usize, colors: &Colors) -> Vec<Line<'static>>
     let room = lefts.max().unwrap_or(0) + 3;
     let mut lines = Vec::new();
     for (name, entries) in groups {
-        lines.push(Line::styled(name, bold(colors.bright)));
+        lines.push(Line::from(Span::styled(name, bold(colors.bright))));
         for (mut left, right) in entries {
             for words in wrap(&right, "  ", page.saturating_sub(room + 2)) {
                 let blank = " ".repeat(room - width(&left));

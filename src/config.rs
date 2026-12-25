@@ -375,7 +375,7 @@ fn takes(pane: Pane) -> &'static [&'static str] {
         Pane::Notes => &["speed"],
         Pane::Index => &["title", "places"],
         Pane::Records => &["columns", "found", "sleeve", "name"],
-        Pane::Queue => &["title"],
+        Pane::Queue => &["title", "columns"],
         Pane::Tabs | Pane::Cover | Pane::Line => &[],
     }
 }
@@ -770,7 +770,9 @@ mod tests {
         assert!(error("[symbols]\nbars = \"12\"").contains("needs 8 characters"));
         assert!(error("[pane.records]\ncolumns = \"mood:3\"").contains("pane.records: \"mood\" is not a column"));
         assert!(error("[pane.records]\ncolour = 1").contains("pane.records has no \"colour\"; it has columns, found"));
-        assert!(error("[pane.queue]\ncolumns = \"no\"").contains("pane.queue has no \"columns\"; it has title"));
+        assert!(
+            error("[pane.index]\ncolumns = \"no\"").contains("pane.index has no \"columns\"; it has title, places")
+        );
         assert!(error("[pane.recrods]\nname = 2").contains("pane.recrods: there is no such pane"));
         assert!(error("[pane.records-smal]\nname = 2").contains("pane.records-smal is not part of any view"));
         assert!(error("[pane.title]\ntext = \"8x {title}\"").contains("pane.title: text can be 1x to 7x"));

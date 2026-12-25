@@ -233,12 +233,12 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("bottom", &[], |c| matches!(c, Command::Bottom)),
             spec("pane", PANES, |c| matches!(c, Command::Pane(_))),
             spec("view", &["next", "previous"], |c| matches!(c, Command::View(_))),
-            spec("toggle", &["index"], |c| matches!(c, Command::Toggle(_))),
         ],
     ),
     (
         "General",
         &[
+            spec("toggle", &["index"], |c| matches!(c, Command::Toggle(_))),
             spec("theme", &["terminal"], |c| matches!(c, Command::Theme(_))),
             spec("command", &[], |c| matches!(c, Command::Prompt)),
             spec("help", &[], |c| matches!(c, Command::Help)),

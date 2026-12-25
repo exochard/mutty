@@ -428,6 +428,8 @@ impl Views {
                 let queue = shown.iter().find(|a| a.pane == Some(Pane::Queue));
                 let queue = queue.map_or(0, |a| (room.rows)(Pane::Queue, &a.name, left / 2).min(left / 2));
                 let needs = |a: &&Area| match a.pane? {
+                    // Nobody else wants what the records would leave.
+                    Pane::Records if queue == 0 => Some(left),
                     Pane::Records => Some((room.rows)(Pane::Records, &a.name, left - queue).min(left - queue)),
                     _ => Some(queue),
                 };
@@ -577,13 +579,13 @@ mod tests {
         assert_eq!(place(&v, (50, 11), &[], Pane::Records)[1].1, Rect::new(0, 7, 50, 4));
         // The records leave it what it needs, as long as it is there.
         let v = views("[main]\nrows = \"fit 1fr\"\ndraw = \"\"\"\nrecords\nqueue\"\"\"").unwrap();
-        for (hidden, rows) in [(&[][..], 14), (&["queue"], 20)] {
+        for (hidden, needs, rows) in [(&[][..], 6, 10), (&["queue"], 6, 20), (&[], 0, 20)] {
             let room = Room {
                 area: Rect::new(0, 0, 80, 20),
                 cell: Size::new(1, 2),
                 hidden: &hidden.iter().map(|name| name.to_string()).collect(),
                 cursor: None,
-                rows: &|pane, _, room| if pane == Pane::Queue { 6 } else { room },
+                rows: &|pane, _, _| if pane == Pane::Queue { needs } else { 10 },
                 columns: &|_| 0,
             };
             assert_eq!(v.place("main", &room).area(Pane::Records).unwrap().height, rows);

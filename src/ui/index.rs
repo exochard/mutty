@@ -6,11 +6,12 @@ use std::ops::Range;
 
 use ratatui::layout::Rect;
 
+use super::bold;
 use super::canvas::{Canvas, Cells};
-use super::{bold, which_added};
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
 use crate::layout::Pane;
+use crate::text::width;
 
 /// Cells before a name, and before the name of a record, which has its mark
 /// there.
@@ -52,17 +53,19 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
 
     y += 2;
     let records = app.browser.records();
-    let open = app.browser.open_record();
+    // During a search the one that what is under the cursor belongs to.
+    let found = app.browser.search.as_ref().and_then(|search| search.hit());
+    let open = found.map_or(app.browser.open_record(), |song| app.browser.record_of(song));
     c.text(at, y, &style.title, bold(c.colors.bright));
     if !records.is_empty() {
         let count = format!("{} / {}", open + 1, records.len());
         c.at_right(at.within(0, 1), y, &count, c.colors.quiet);
     }
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
-    // Which of the added songs is the first of its record.
+    // How many of the added songs each has.
     let mut added = HashMap::new();
-    for (which, song) in (1..).zip(app.queue.added()) {
-        added.entry(song.record()).or_insert(which);
+    for song in app.queue.added() {
+        *added.entry(song.record()).or_insert(0) += 1;
     }
     let rows = rows(app, height);
     let shown = window(&rows, open, height);
@@ -77,19 +80,18 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             }
             Row::Record(i) => {
                 let song = app.browser.song(records[*i].start);
-                let which = song.and_then(|song| added.get(&song.record()).copied());
-                record(c, app, *i, at, y, which);
+                let next = song.and_then(|song| added.get(&song.record()).copied());
+                record(c, app, *i, *i == open, at, y, next);
             }
         }
     }
 }
 
-fn record(c: &mut Canvas, app: &App, i: usize, at: Cells, y: i32, which: Option<usize>) {
+fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32, next: Option<usize>) {
     let focused = app.focus == Pane::Index && !app.at_places;
     let Some(song) = app.browser.song(app.browser.records()[i].start) else {
         return;
     };
-    let is_open = i == app.browser.open_record();
     let plays = app.queue.current().is_some_and(|now| now.shares_record(song));
     let accent = c.accent(song);
     let cursor = c.colors.cursor();
@@ -107,17 +109,18 @@ fn record(c: &mut Canvas, app: &App, i: usize, at: Cells, y: i32, which: Option<
     let symbols = &app.settings.symbols;
     c.text(at.within(INDENT, 0), y, &symbols.record.to_string(), mark);
     let name = if is_open || plays { bold(name) } else { name };
-    c.text(at.within(MARKED, COUNT - 2), y, title(&song.album), name);
-    if plays {
-        c.at_right(at.within(0, 1), y, app.sign(), mark);
-    } else if let Some(which) = which {
-        let look = if is_open && focused {
-            cursor
-        } else {
-            bold(c.colors.bright)
-        };
-        c.at_right(at.within(0, 1), y, &which_added(which), look);
-    }
+    let sign = match next {
+        _ if plays => app.sign().to_string(),
+        Some(next) => format!("{next} next"),
+        None => String::new(),
+    };
+    let taken = width(&sign) as u16 + 1;
+    c.text(at.within(MARKED, taken + 1), y, title(&song.album), name);
+    let look = match plays || is_open && focused {
+        true => mark,
+        false => bold(c.colors.bright),
+    };
+    c.at_right(at.within(0, 1), y, &sign, look);
     c.hit(at, y, 1, Hit::Record(i));
 }
 

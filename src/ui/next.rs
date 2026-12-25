@@ -5,9 +5,10 @@ use ratatui::layout::Rect;
 
 use super::canvas::{Canvas, Cells, Stretch};
 use super::index::title;
+use super::table::{columns, fact};
 use super::{Notes, bold, counted, which_added};
 use crate::app::{App, Hit};
-use crate::config::PaneStyle;
+use crate::config::{Field, PaneStyle};
 use crate::layout::Pane;
 use crate::queue::{Coming, Queue};
 use crate::text::{clock, width};
@@ -177,6 +178,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         }
         let entry = Entry {
             app,
+            style,
             part,
             which: added,
             notes: &notes,
@@ -191,6 +193,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
 
 struct Entry<'a> {
     app: &'a App,
+    style: &'a PaneStyle,
     part: &'a Coming,
     /// Which of the added songs its first one is.
     which: Option<usize>,
@@ -225,10 +228,13 @@ impl Entry<'_> {
             c.text(names.within(width(sign) as u16, 0), y + 2, &told, look);
         } else {
             c.text(at, y, sign, name);
-            c.text(names, y, &song.title, name);
             if self.which.is_some() {
-                let artist = names.within(width(&song.title) as u16 + 2, 0);
-                c.text(artist, y, &song.artist, quiet);
+                for (field, column) in columns(&self.style.columns, names) {
+                    let look = if field == Field::Title { name } else { quiet };
+                    c.told(column, y, field, &fact(field, song), look);
+                }
+            } else {
+                c.text(names, y, &song.title, name);
             }
         }
         let songs = || part.songs.clone().filter_map(|i| app.queue.song(i));
