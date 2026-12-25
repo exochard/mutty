@@ -246,7 +246,7 @@ impl Entry<'_> {
                 x: names.x.saturating_sub(2),
                 width: 1,
             };
-            let look = if self.is_here { name } else { bold(c.colors.bright) };
+            let look = if self.is_here { name } else { c.colors.bright.into() };
             c.text(place, y, self.marks.sign, look);
         }
         let long: f64 = songs().map(|song| song.secs).sum();

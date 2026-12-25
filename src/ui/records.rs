@@ -299,6 +299,7 @@ impl Record<'_> {
         let is_chosen = is_here && self.app.focus == Pane::Records && self.app.browser.search.is_none();
         let plays = self.app.plays(song);
         let note = self.marks.beside(song);
+        let is_added = self.marks.is_added(song);
         let cursor = c.colors.cursor();
         let name = columns.iter().find(|(field, _)| *field == Field::Title);
         match is_here {
@@ -320,7 +321,8 @@ impl Record<'_> {
                 Field::Time if self.cursor.is_some() => plain.into(),
                 _ => c.colors.quiet,
             };
-            let is_loud = matches!(field, Field::Mark | Field::Title) && (is_here || plays || note.is_some());
+            // Bold is for what is going to play.
+            let is_loud = matches!(field, Field::Mark | Field::Title) && (is_here || plays || is_added);
             let style = if is_loud { bold(style) } else { style };
             let told = match field {
                 // Marks are for what is done next, so they go before the rest.

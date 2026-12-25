@@ -879,14 +879,14 @@ fn marked_songs_go_together() {
     t.see("Orchard");
     t.keys("vjv");
     let text = t.see("2 songs marked  0:02");
-    assert!(text.contains(" 1    0:01   ✓ Orchard"), "{text}");
+    assert!(text.contains(" 1    0:01   ● Orchard"), "{text}");
     t.keys("a");
     t.see("2 songs added, +1");
-    t.until("no marks", |text| !text.contains('✓'));
+    t.until("no marks", |text| !text.contains('●'));
     t.keys("gV");
     t.see("2 songs marked");
     t.keys("\x1b");
-    t.until("no marks", |text| !text.contains("marked") && !text.contains('✓'));
+    t.until("no marks", |text| !text.contains("marked") && !text.contains('●'));
     t.keys("G:mark artist\r\r");
     t.until("the marked songs", |text| text.contains("1/3") || text.contains("2/3"));
 }

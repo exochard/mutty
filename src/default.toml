@@ -257,7 +257,7 @@ columns = "title:3fr artist:2fr"
 [symbols]
 playing = "▶"
 paused = "⏸"
-marked = "✓"
+marked = "●"
 record = "■"
 line = "━"
 # From lowest to full, for the song's line in terminals without pictures.
