@@ -7,11 +7,11 @@ mod command;
 mod config;
 mod cover;
 mod engine;
-mod lanes;
+mod gallery;
 mod layout;
 mod library;
 mod mpv;
-mod outlines;
+mod pictures;
 mod queue;
 mod template;
 mod term;
@@ -31,14 +31,16 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Size;
 use ratatui::style::Color;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
-use ratatui_image::picker::{Capability, Picker};
+use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use app::{App, Display, Msg, Next};
-use config::Source;
+use app::{App, Msg, Next};
+use config::{Paint, Source};
 use engine::Engine;
+use gallery::Gallery;
 use library::Song;
+use pictures::Pictures;
 
 const HELP: &str = "\
 mutty plays music in the terminal.
@@ -118,7 +120,10 @@ fn check(source: &Source) -> Result<()> {
     engine::check_output(output)?;
     println!("sound     {}", if output.is_empty() { "chosen by mpv" } else { output });
     let picker = ask_terminal().unwrap_or_else(|_| Picker::halfblocks());
-    println!("covers    {}", format!("{:?}", picker.protocol_type()).to_lowercase());
+    let mut pictures = pictures(&picker);
+    pictures.set_way(settings.pictures);
+    let way = if pictures.are_placed() { "kitty" } else { "blocks" };
+    println!("covers    {way}");
     println!("large     {}", if has_large_text(&picker) { "yes" } else { "no" });
     Ok(())
 }
@@ -133,6 +138,11 @@ fn ask_terminal() -> Result<Picker, ratatui_image::errors::Errors> {
 
 fn has_large_text(picker: &Picker) -> bool {
     picker.capabilities().contains(&Capability::TextSizingProtocol)
+}
+
+fn pictures(picker: &Picker) -> Pictures {
+    let cell = Size::new(picker.font_size().width, picker.font_size().height);
+    Pictures::new(picker.protocol_type() == ProtocolType::Kitty, cell)
 }
 
 /// What to open first: a folder, or files to play.
@@ -181,20 +191,19 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
 
     // The terminal answers this at once, or is one that shows no pictures.
     let picker = ask_terminal().unwrap_or_else(|_| Picker::halfblocks());
-    let display = Display {
-        cell: Size::new(picker.font_size().width, picker.font_size().height),
-        large_text: has_large_text(&picker),
-    };
-    let covers = cover::start(picker, tx.clone())?;
+    let news = tx.clone();
+    // Without a main loop there is no screen to draw them on.
+    let gallery = Gallery::open(move || drop(news.send(Msg::Covers)));
+    let screen = ui::Screen::new(pictures(&picker), gallery);
     let session = term::Session::enter(settings.mouse)?;
     read_input(tx.clone())?;
     watch_settings(source.path.clone(), tx.clone())?;
 
-    let mut app = App::new(settings, source, start.here, engine, covers, display, tx);
+    let mut app = App::new(settings, source, start.here, engine, has_large_text(&picker), tx);
     if !start.files.is_empty() {
         app.play_songs(start.files.iter().map(|f| song(f).into()).collect(), 0);
     }
-    show(&mut app, &session, &rx)
+    show(&mut app, screen, &session, &rx)
 }
 
 /// A file named on the command line, which stands for itself when unreadable.
@@ -204,18 +213,22 @@ fn song(file: &Path) -> Song {
 }
 
 /// Draw, wait for something to happen, repeat.
-fn show(app: &mut App, session: &term::Session, rx: &Receiver<Msg>) -> Result<()> {
+fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Receiver<Msg>) -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut screen = ui::Screen::default();
     let mut background = Color::Reset;
     loop {
-        if app.settings.theme.background != background {
-            background = app.settings.theme.background;
+        let wanted = match app.settings.theme.background {
+            Paint::Fixed(color) => color,
+            // The shade of a record comes out of the dark.
+            Paint::Cover => Color::Rgb(0, 0, 0),
+        };
+        if std::mem::replace(&mut background, wanted) != wanted {
             session.paint(background)?;
         }
         session.mouse(app.settings.mouse)?;
         execute!(stdout(), BeginSynchronizedUpdate)?;
         terminal.draw(|frame| screen.draw(frame, app))?;
+        screen.hang(&mut stdout())?;
         execute!(stdout(), EndSynchronizedUpdate)?;
 
         let until = screen.next_change(app).map(|wait| Instant::now() + wait);
@@ -232,6 +245,7 @@ fn show(app: &mut App, session: &term::Session, rx: &Receiver<Msg>) -> Result<()
         for msg in first.into_iter().chain(rx.try_iter()) {
             match app.update(msg) {
                 Next::Go => {}
+                Next::ReadCovers => screen.read_covers(),
                 Next::Quit => return Ok(()),
                 Next::Suspend => {
                     session.suspend()?;
@@ -240,7 +254,7 @@ fn show(app: &mut App, session: &term::Session, rx: &Receiver<Msg>) -> Result<()
                     // would ask the terminal a question that the input thread
                     // takes the answer to.
                     terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-                    app.forget_cover();
+                    screen.forget();
                 }
             }
         }

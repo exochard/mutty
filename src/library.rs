@@ -48,6 +48,26 @@ impl Song {
     pub fn year(&self) -> Option<u16> {
         self.date.map(|d| d.year)
     }
+
+    /// What all songs of its record have in common.
+    pub fn record(&self) -> String {
+        record_name(&self.owner(), &fold(&self.album))
+    }
+
+    /// Whose record it is, without case, accents or a leading "the".
+    pub fn owner(&self) -> String {
+        let name = fold(&self.album_artist);
+        name.strip_prefix("the ").unwrap_or(&name).to_string()
+    }
+
+    pub fn shares_record(&self, other: &Song) -> bool {
+        let is_written_alike = self.album == other.album && self.album_artist == other.album_artist;
+        is_written_alike || self.record() == other.record()
+    }
+}
+
+fn record_name(owner: &str, album: &str) -> String {
+    format!("{owner}\n{album}")
 }
 
 /// When a song came out. A month or day that is not known is 0.
@@ -113,20 +133,18 @@ pub struct Listed {
     pub song: Arc<Song>,
     /// Title, artists and album, folded.
     haystack: String,
-    /// Record owner, without case, accents or a leading "the".
     owner: String,
     record: String,
 }
 
 impl Listed {
     fn new(song: Arc<Song>) -> Self {
-        let owner = fold(&song.album_artist);
         Listed {
             haystack: fold(&format!(
                 "{} {} {} {}",
                 song.title, song.artist, song.album_artist, song.album
             )),
-            owner: owner.strip_prefix("the ").unwrap_or(&owner).to_string(),
+            owner: song.owner(),
             record: fold(&song.album),
             song,
         }
@@ -151,6 +169,18 @@ impl Listed {
 pub struct Library(pub Vec<Listed>);
 
 impl Library {
+    /// The first song of every record, by what `Song::record` calls it.
+    pub fn first_songs(&self) -> HashMap<String, PathBuf> {
+        let records = self.0.chunk_by(Listed::same_record);
+        let first = |songs: &[Listed]| {
+            (
+                record_name(&songs[0].owner, &songs[0].record),
+                songs[0].song.path.clone(),
+            )
+        };
+        records.map(first).collect()
+    }
+
     pub fn new(songs: impl IntoIterator<Item = Arc<Song>>) -> Self {
         fn place(song: &Song) -> (u16, u16, &Path) {
             (song.disc, song.no, &song.path)
@@ -650,6 +680,11 @@ mod tests {
             .map(|l| format!("{} {}", l.song.album, l.song.no))
             .collect();
         assert_eq!(order, ["A 1", "First 1", "Second 1", "Second 2", "Z 1"]);
+        let second = song("The Beta Band", 1999, "Second", 2);
+        assert_eq!(
+            library.first_songs().get(&second.record()),
+            Some(&library.0[2].song.path)
+        );
     }
 
     #[test]

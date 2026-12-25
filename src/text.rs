@@ -44,6 +44,26 @@ pub fn fit(s: &str, max: usize) -> String {
     out
 }
 
+/// A text letter by letter, each with the signs that belong to it.
+pub fn letters(s: &str) -> impl Iterator<Item = &str> {
+    const JOINER: char = '\u{200d}';
+    let mut rest = s;
+    std::iter::from_fn(move || {
+        let mut chars = rest.char_indices();
+        let (_, mut last) = chars.next()?;
+        let end = chars.find(|(at, c)| {
+            // A sign takes no room of its own, or changes the letter before it.
+            let goes_on =
+                last == JOINER || width(&rest[..*at]) == width(&rest[..at + c.len_utf8()]) || *c == '\u{fe0f}';
+            last = *c;
+            !goes_on
+        });
+        let (letter, after) = rest.split_at(end.map_or(rest.len(), |(at, _)| at));
+        rest = after;
+        Some(letter)
+    })
+}
+
 /// 75 -> "1:15", 3725 -> "1:02:05".
 pub fn clock(secs: f64) -> String {
     let t = secs.max(0.0).floor() as u64;
@@ -52,16 +72,6 @@ pub fn clock(secs: f64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
-    }
-}
-
-/// A length to go by: "28 h", "6 h 2 min", "12 min".
-pub fn rough(secs: f64) -> String {
-    let minutes = (secs / 60.0).max(1.0) as u64;
-    match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} min"),
-        (h, m) if h >= 10 || m == 0 => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
     }
 }
 
@@ -166,19 +176,19 @@ mod tests {
     }
 
     #[test]
+    fn letters_keep_their_signs() {
+        let all = |s| letters(s).collect::<Vec<_>>();
+        assert_eq!(all("ab"), ["a", "b"]);
+        assert_eq!(all("e\u{301}デ"), ["e\u{301}", "デ"]);
+        assert_eq!(all("\u{2764}\u{fe0f}!"), ["\u{2764}\u{fe0f}", "!"]);
+        assert!(all("").is_empty());
+    }
+
+    #[test]
     fn times_read_back() {
         for (text, secs) in [("0:07", 7.0), ("4:15", 255.0), ("1:02:05", 3725.0)] {
             assert_eq!(clock(secs), text);
             assert_eq!(parse_clock(text), Some(secs));
-        }
-        for (told, minutes) in [
-            ("1 min", 0.2),
-            ("59 min", 59.9),
-            ("2 h", 120.5),
-            ("6 h 2 min", 362.0),
-            ("28 h", 1688.0),
-        ] {
-            assert_eq!(rough(minutes * 60.0), told);
         }
         for bad in ["", "1:", "1:60", "1.5:00", "1:2:3:4", "-1"] {
             assert_eq!(parse_clock(bad), None, "{bad}");

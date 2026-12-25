@@ -68,12 +68,13 @@ fn home(test: &str) -> PathBuf {
     dir
 }
 
-/// The time in words, where the screen has it in large digits.
-const TITLE: &str = "[pane.title]\ntext = \"{title}  {artist} | {state}  {repeat}  {elapsed} / {length}\"\n";
+/// All there is to say in one line, for a window of this size.
+const TITLE: &str =
+    "[pane.title-small]\ntext = \"{title}  {artist} | {state}  {repeat}  {number}  {elapsed} / {length}\"\n";
 
 fn settings(home: &Path, more: &str) {
     let folder = home.join("empty");
-    let title = if more.contains("[pane.title]") { "" } else { TITLE };
+    let title = if more.contains("[pane.title-small]") { "" } else { TITLE };
     let text = format!("folders = [{folder:?}]\ntheme = \"terminal\"\n{more}\n{title}[audio]\noutput = \"null\"\n");
     // As editors save: a new file put in the place of the old one.
     let part = home.join("part");
@@ -187,19 +188,6 @@ impl Term {
         self.until(wanted, |text| text.contains(wanted))
     }
 
-    /// The heading of the queue says this, and after it at most how long is left.
-    #[track_caller]
-    fn queue(&self, count: &str) -> String {
-        let says = |line: &str| {
-            let said = line.trim_end();
-            let said = said
-                .strip_suffix(" min left")
-                .map_or(said, |s| s.trim_end_matches(char::is_numeric));
-            line.contains("Queue") && said.trim_end().ends_with(&format!(" {count}"))
-        };
-        self.until(&format!("a queue of {count}"), |text| text.lines().any(says))
-    }
-
     /// Where a text is on screen: column and row, from 0.
     fn find(&self, wanted: &str) -> (u16, u16) {
         let screen = self.screen.lock().unwrap();
@@ -219,7 +207,12 @@ impl Term {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        self.screen.lock().unwrap().screen_mut().set_size(rows, columns);
+        // It only grows: what is still on its way was drawn for the size before.
+        {
+            let mut screen = self.screen.lock().unwrap();
+            let (high, wide) = screen.screen().size();
+            screen.screen_mut().set_size(rows.max(high), columns.max(wide));
+        }
         // SAFETY: the descriptor is open and the size outlives the call. The
         // kernel tells the program itself.
         assert_eq!(
@@ -271,23 +264,19 @@ impl Drop for Term {
 #[test]
 fn a_folder_is_listed_played_and_left() {
     let mut t = Term::start("listed", &[music()]);
-    t.see("Orchard");
-    let text = t.see("4 songs   2 albums   1 min");
-    // Each album stands above its songs, in the same columns. What a title
+    let text = t.see("Orchard");
+    // Each record stands above its songs, all in the same columns. What a title
     // brings along is text and never an order to the terminal.
-    let rows: Vec<&str> = text.lines().skip_while(|l| !l.contains("Tides")).collect();
-    assert!(
-        rows[0].contains("Mina") && rows[0].trim_end().ends_with("0:02"),
-        "{text}"
-    );
-    assert!(rows[1].contains("1  Harbour") && rows[1].contains("MP3"), "{text}");
-    assert!(rows[4].contains("Fields") && rows[5].contains("Orchard"), "{text}");
-    assert!(text.contains("Long[31m Way"), "{text}");
-    // From the place of the song into its wave.
-    let place = text.lines().find(|l| l.trim_start().starts_with("music ")).unwrap();
-    assert!(place.contains("4 ━┓") && text.contains("┗━"), "{text}");
+    let rows: Vec<&str> = text.lines().skip_while(|l| !l.contains("  Tides")).collect();
+    let says = |row: &str, words: &[&str]| assert!(words.iter().all(|w| row.contains(w)), "{words:?} in\n{text}");
+    says(rows[1], &["Mina", "2 songs", "0:02"]);
+    says(rows[3], &["kbps", "length"]);
+    says(rows[4], &[" 1     Harbour", "0:01"]);
+    let rest: Vec<&&str> = rows.iter().skip_while(|l| !l.contains("  Fields")).collect();
+    says(rest[1], &["Otto", "2 songs", "1:01"]);
+    says(rest[5], &[" 2     Long[31m Way", "1:00"]);
     t.keys("G\r");
-    t.see("/ 1:00");
+    t.see("4/4");
     t.see("0:01 / 1:00");
     t.keys(" ");
     t.see("paused");
@@ -310,8 +299,8 @@ fn a_folder_is_listed_played_and_left() {
 #[test]
 fn songs_of_every_kind_follow_each_other() {
     let mut t = Term::start("follow", &[music()]);
-    settings(&t.home, "[pane.title]\ntext = \"{format}\"");
-    t.see("4 songs");
+    settings(&t.home, "[pane.title-small]\ntext = \"{format}\"");
+    t.see("Orchard");
     t.keys("g\r");
     for (_, codec, _, _) in SONGS {
         t.see(&format!("{codec} 4"));
@@ -352,8 +341,8 @@ fn an_output_that_does_not_work_is_not_the_songs_fault() {
     let text = format!("folders = [{:?}]\n{TITLE}[audio]\noutput = \"nonsense\"\n", music());
     fs::write(home.join("config/mutty/config.toml"), text).unwrap();
     let mut t = Term::run(home, Command::new(BIN));
-    t.see("4 songs");
-    t.keys("g\r2");
+    t.see("Orchard");
+    t.keys("g\r");
     t.see("audio.output: \"nonsense\" does not work");
     let text = t.see("0:00 / 0:01");
     assert!(text.contains("Harbour  "), "{text}");
@@ -361,7 +350,7 @@ fn an_output_that_does_not_work_is_not_the_songs_fault() {
     settings(&t.home, "");
     t.see("Settings loaded");
     t.keys(" ");
-    t.queue("1 of 4");
+    t.see("2/4");
 }
 
 #[test]
@@ -384,54 +373,74 @@ fn a_queue_of_broken_files_stops() {
 #[test]
 fn a_search_narrows_as_it_is_typed() {
     let mut t = Term::start("search", &[music()]);
-    t.see("4 songs");
+    let found = |t: &Term, typed: &str, count: &str| {
+        let says = |line: &str| line.contains(&format!("/ {typed}")) && line.trim_end().ends_with(count);
+        t.until(&format!("{count} for {typed}"), |text| text.lines().any(says))
+    };
+    t.see("Orchard");
     t.keys("/ott");
-    let text = t.see("2 of 4 songs");
-    assert!(!text.contains("Harbour"), "{text}");
-    t.keys("o orch");
-    t.see("1 of 4 songs");
-    t.keys("zzz");
-    t.see("Nothing matches otto orchzzz");
+    let text = found(&t, "ott", " 2");
+    assert!(!text.contains("Lantern") && text.contains("Fields"), "{text}");
+    t.keys("o orchzzz");
+    found(&t, "otto orchzzz", " 0");
+    // Back to where it began.
     t.keys("\x1b");
-    t.see("4 songs");
+    t.see("Lantern");
+    t.keys("/orch");
+    found(&t, "orch", " 1");
+    // The first Enter goes to the song, the next one plays it.
+    t.keys("\r");
+    t.until("the records again", |text| !text.contains("/ orch"));
+    t.keys("\r");
+    t.see("3/4");
 }
 
 #[test]
 fn the_mouse_chooses_plays_and_seeks() {
     let mut t = Term::start("mouse", &[music()]);
-    t.see("4 songs");
+    t.see("Orchard");
     let row = t.find("Long[31m Way");
+    // The record comes up to the top between the clicks.
     t.click(row);
     t.click(row);
-    t.see("/ 1:00");
-    // The middle of the wave.
-    t.click((66, 12));
+    t.see("4/4");
+    // The middle of the wave, between the two times.
+    let (end, y) = t.find("  1:00     ");
+    t.click(((8 + end) / 2, y));
     t.until("half a minute", |text| {
         text.contains("0:30 /") || text.contains("0:31 /")
     });
-    let tab = t.find("Notes");
-    t.click(tab);
-    t.queue("4 of 4");
+    t.keys("h");
+    t.see("Places");
+    let record = t.find("■ Tides");
+    t.click(record);
+    t.keys("\r");
+    t.see("1/4");
+    let next = t.find("Lantern");
+    t.click(next);
+    t.click(next);
+    t.until("the second song", |text| text.contains("2/4") || text.contains("3/4"));
 }
 
 #[test]
 fn new_settings_show_at_once_and_mistakes_do_no_harm() {
     let mut t = Term::start("settings", &[music()]);
-    t.see("4 songs");
-    settings(&t.home, "[pane.songs]\ntitle = \"Tracks\"");
-    t.see("Tracks");
-    settings(&t.home, "frame = \"wobbly\"");
+    t.see("Orchard");
+    settings(&t.home, "[pane.records-small]\ncolumns = \"title:1fr album:20\"");
+    t.see("album");
+    settings(&t.home, "mouse = \"wobbly\"");
     t.see("config.toml: ");
-    t.see("Tracks");
-    settings(&t.home, "[keys]\nz = \"view notes\"");
-    t.see("4 songs");
+    t.see("album");
+    settings(&t.home, "[keys]\nz = \"volume 33\"");
+    t.see("length");
     t.keys("z");
-    t.see("Empty");
+    t.see("Volume 33%");
     t.keys(":theme nor\t\r");
     t.keys(":dance\r");
     t.see("dance: no such command");
     let volume = |level: u32| {
-        let text = format!("[pane.title]\ntext = \"at {{volume}}\"\n[audio]\noutput = \"null\"\nvolume = {level}\n");
+        let title = "[pane.title-small]\ntext = \"at {volume}\"";
+        let text = format!("{title}\n[audio]\noutput = \"null\"\nvolume = {level}\n");
         fs::write(t.home.join("config/mutty/config.toml"), text).unwrap();
         t.see(&format!("at {level}%"));
     };
@@ -445,63 +454,69 @@ fn a_new_music_folder_is_read_without_a_restart() {
     t.see("No songs in");
     let text = format!("folders = [{:?}]\n[audio]\noutput = \"null\"\n", music());
     fs::write(t.home.join("config/mutty/config.toml"), text).unwrap();
-    t.see("4 songs");
+    t.see("Orchard");
 }
 
 #[test]
 fn the_queue_can_be_built_and_changed() {
     let mut t = Term::start("queue", &[music()]);
-    t.see("4 songs");
-    t.keys("aaa2");
-    t.queue("3");
-    t.keys("jd");
-    let text = t.queue("2");
-    assert!(text.contains("Harbour") && !text.contains("Lantern"), "{text}");
-    t.keys("gJ");
-    t.until("the first song below the second", |s| {
-        s.find("Orchard") < s.find("Harbour")
+    t.see("Orchard");
+    // Below the records there is what comes next.
+    let next = |t: &Term| {
+        let text = t.text();
+        text.split_once("  Next")
+            .map_or(String::new(), |(_, next)| next.to_string())
+    };
+    t.keys("aaa");
+    t.until("three songs", |_| next(&t).contains("Orchard"));
+    t.keys("ld");
+    t.until("two songs", |_| {
+        let next = next(&t);
+        next.contains("Lantern") && !next.contains("Harbour")
+    });
+    t.keys("J");
+    t.until("the first song below the second", |_| {
+        let next = next(&t);
+        next.find("Orchard").is_some_and(|at| next.find("Lantern") > Some(at))
     });
     t.keys("C");
-    t.see("Empty");
+    t.until("nothing", |text| !text.contains("  Next"));
 }
 
 #[test]
 fn a_queue_plays_from_its_start() {
     let mut t = Term::start("queue-start", &[music()]);
-    t.see("4 songs");
+    t.see("Orchard");
     // The cursor moves on with every song that is added.
-    t.keys("Gaakka2");
-    t.queue("3");
+    t.keys("Gaakka");
+    t.see("Next");
     t.keys(" ");
-    t.queue("1 of 3");
+    t.see("1/3");
     t.see("/ 1:00");
 }
 
 #[test]
-fn removing_the_song_that_plays_keeps_a_pause() {
+fn changing_what_comes_next_keeps_a_pause() {
     let mut t = Term::start("queue-pause", &[music()]);
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("G\r");
-    t.see("/ 1:00");
-    t.keys(" r2");
-    t.queue("4 of 4");
-    t.see("paused");
-    // It was the last one, and on repeat the first comes next.
-    t.keys("d");
-    t.queue("1 of 3");
-    t.see("0:00 / 0:01");
+    t.see("4/4  0:01");
+    t.keys(" gajald");
+    // Of the two songs that were added the first is gone.
+    let text = t.see("paused  4/5");
+    let title = text.lines().find(|line| line.contains("4/5")).unwrap();
     std::thread::sleep(Duration::from_millis(1300));
-    assert!(
-        t.text().contains("1 of 3") && t.text().contains("paused"),
-        "{}",
-        t.text()
-    );
+    t.see(title);
+    // Going on to another song ends the pause.
+    t.keys("n");
+    t.see("5/5  0:00 / 0:01");
+    t.until("music", |text| !text.contains("paused"));
 }
 
 #[test]
 fn a_song_that_is_still_opening_can_be_sought() {
     let mut t = Term::start("early", &[music()]);
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("G\r\x1b[1;2C\x1b[C\x1b[1;2D");
     let text = t.see("0:01 / 1:00");
     assert!(!text.contains("error"), "{text}");
@@ -515,67 +530,26 @@ fn a_song_that_is_still_opening_can_be_sought() {
 #[test]
 fn an_empty_list_has_nothing_to_play() {
     let mut t = Term::start("play-nothing", &[music()]);
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("G\r");
-    t.see("/ 1:00");
-    t.keys("/zzz\r\r");
-    t.see("Nothing matches zzz");
-    t.keys("2");
-    t.queue("4 of 4");
-}
-
-#[test]
-fn lanes_show_every_song_with_its_outline() {
-    let mut t = Term::start("lanes", &[music()]);
-    t.see("4 songs");
-    t.keys("3");
-    // Measured in the background: a wave begins to stand on the flat line.
-    let text = t.until("a scale and outlines", |text| {
-        let below = text.lines().skip_while(|l| !l.contains("0 min"));
-        below.skip(1).any(|l| l.contains('█'))
-    });
-    assert!(text.contains("Tides") && text.contains("Harbour"), "{text}");
-    // Beside a song is the next one, below it one of another album.
-    t.keys("la");
-    t.see("Added Lantern");
-    t.keys("gjl\r");
-    // Enter plays that song of the whole list.
-    t.see("4 of 4");
-    t.keys("q");
-    assert!(t.ended().success());
-    let kept = fs::read(t.home.join("cache/mutty/outlines")).unwrap();
-
-    // They are there the next time, as soon as the lanes are.
-    let home = home("lanes-again");
-    fs::create_dir_all(home.join("cache/mutty")).unwrap();
-    fs::write(home.join("cache/mutty/outlines"), kept).unwrap();
-    let mut command = Command::new(BIN);
-    command.arg(music());
-    let mut t = Term::run(home, command);
-    t.see("4 songs");
-    t.see("██████████");
-    std::thread::sleep(Duration::from_millis(300));
-    t.keys("3");
-    t.until("outlines", |text| {
-        let below = text.lines().skip_while(|l| !l.contains("0 min"));
-        below.skip(1).any(|l| l.contains('█'))
-    });
-    let song = t.find("Or…");
-    t.click(song);
-    t.click(song);
-    t.see("3 of 4");
+    t.see("4/4");
     t.keys("/zzz");
-    t.see("Nothing matches zzz");
+    t.until("no song", |text| !text.contains("Orchard"));
+    t.keys("\r");
+    t.see("Orchard");
+    t.see("4/4");
 }
 
 #[test]
 fn the_page_of_keys_shields_what_it_covers() {
     let mut t = Term::start("help", &[music()]);
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("a?");
     t.see("add last");
-    t.keys("\raaC?2");
-    t.queue("1");
+    t.keys("\raaC?");
+    t.until("the records again", |text| !text.contains("add last"));
+    let text = t.see("  Next");
+    assert!(text.split_once("  Next").unwrap().1.contains("Harbour"), "{text}");
     // A line to type on is worth more than the page.
     t.keys("?");
     t.see("add last");
@@ -589,9 +563,10 @@ fn standing_in_a_folder_opens_it_however_deep_its_songs_are() {
     let album = home.join("Collection/Mina/Tides");
     fs::create_dir_all(&album).unwrap();
     fs::copy(music().join("1.mp3"), album.join("1.mp3")).unwrap();
-    let t = Term::run(home, Command::new(BIN));
-    let text = t.see("Harbour");
-    assert!(text.contains("standing-"), "{text}");
+    let mut t = Term::run(home, Command::new(BIN));
+    t.see("1     Harbour");
+    t.keys("h");
+    t.see("  standing-");
 }
 
 #[test]
@@ -613,73 +588,65 @@ fn songs_show_even_when_they_cannot_be_remembered() {
 }
 
 #[test]
-fn the_sidebar_can_be_put_away() {
-    let mut t = Term::start("sidebar", &[music()]);
-    t.see("4 songs");
-    let (before, _) = t.find("Harbour");
-    t.keys("b");
-    t.until("songs at the left edge", |text| !text.contains("Artists"));
-    assert!(t.find("Harbour").0 < before);
-    t.keys("b");
-    t.see("Artists");
+fn the_index_opens_beside_the_records_and_can_be_put_away() {
+    let mut t = Term::start("index", &[music()]);
+    t.see("Orchard");
+    let (alone, _) = t.find("1     Harbour");
+    // It is a drawer in a window of this size: there while the cursor is in it.
+    t.keys("h");
+    let text = t.see("Places");
+    let place = text.lines().find(|l| l.contains("  music ")).expect(&text);
+    assert!(place.contains("   4 ") && text.contains("1 / 2"), "{text}");
+    assert!(t.find("1     Harbour").0 > alone);
+    t.keys("j");
+    t.see("2 / 2");
+    t.keys("l");
+    t.until("the records alone", |text| !text.contains("Places"));
     // Only what the screen has can be switched, and only that is offered.
-    t.keys(":toggle art\t\r");
-    t.until("no artists", |text| {
-        !text.contains("Artists") && text.contains("Places")
-    });
-    t.keys(":toggle artists\r");
-    t.see("Artists");
-    t.keys(":toggle cover\r");
-    t.see("There is no cover on this screen");
-    settings(&t.home, "hide = [\"sidebar\"]");
-    t.until("no sidebar", |text| !text.contains("Artists"));
+    t.keys(":toggle ind\t\rh");
+    t.see("Orchard");
+    assert!(!t.text().contains("Places"), "{}", t.text());
+    t.keys("bh");
+    t.see("Places");
+    t.keys(":toggle tabs\r");
+    t.see("There is no tabs on this screen");
+    settings(&t.home, "hide = [\"index\"]");
+    t.until("no index", |text| !text.contains("Places"));
 }
 
 #[test]
 fn a_song_that_waits_already_shows_itself() {
     let mut t = Term::start("waits", &[music()]);
-    t.see("4 songs");
     t.see("0:00 / 0:01");
     t.keys("G");
     t.see("0:00 / 1:00");
     // Its wave comes once the cursor rests, and is more than a line then.
-    t.see("██████████");
+    t.until("a wave", |text| {
+        text.lines().any(|line| line.contains("0:00  ") && line.contains('█'))
+    });
 }
 
-/// Every pane there is, in a row of its own.
-const ALL: &str = "views = [\"library\", \"notes\", \"all\"]
-frame = \"rounded\"
+/// Every pane there is, in a row of its own, and with several screens.
+const ALL: &str = "views = [\"player\", \"all\", \"half\", \"small\"]
 [view.all]
 draw = \"\"\"
 tabs
-places
-artists
-albums
-songs
-lanes
-queue
-info
 title
-clock
 wave
-output
-notes
-spectrum
 cover
-line\"\"\"
-[pane.albums]
-frame = \"rule\"
-[pane.info]
-frame = \"none\"";
+index
+records
+queue
+line\"\"\"";
 
 #[test]
 fn no_window_is_too_small() {
     let mut t = Term::start("sizes", &[music()]);
     settings(&t.home, ALL);
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("G\r");
     t.see("/ 1:00");
-    for view in ["1", "2", "3", "?"] {
+    for view in ["1", "2", "3", "4", "/", "?"] {
         t.keys(view);
         for (columns, rows) in [
             (200, 60),
@@ -699,7 +666,7 @@ fn no_window_is_too_small() {
     }
     t.resize(120, 45);
     t.keys("1");
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("q");
     assert!(t.ended().success());
 }
@@ -708,7 +675,7 @@ fn no_window_is_too_small() {
 fn signals_give_the_terminal_back() {
     for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         let mut t = Term::start(&format!("signal-{signal}"), &[music()]);
-        t.see("4 songs");
+        t.see("Orchard");
         t.signal(signal);
         t.ended();
         t.restored();
@@ -727,14 +694,14 @@ fn ctrl_z_goes_to_the_shell_and_fg_comes_back() {
         ])
         .arg(music());
     let mut t = Term::run(home("suspend"), shell);
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("G\r");
     t.see("/ 1:00");
     t.keys("\x1a");
     t.see("stopped");
     t.restored();
     t.keys("\n");
-    t.see("4 songs");
+    t.see("Orchard");
     t.keys("q");
     t.see("left");
     t.ended();

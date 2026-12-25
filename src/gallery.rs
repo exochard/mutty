@@ -1,0 +1,276 @@
+//! The pictures of the records on screen, made in the background from their
+//! covers and kept as long as there is room.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use image::RgbaImage;
+
+use crate::cover::{Cover, Scene, Tint};
+
+/// Bytes of pictures to keep. Those asked for last are kept in any case.
+const ROOM: usize = 96 << 20;
+
+/// What a cover is made into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cut {
+    /// How many pixels wide and high, and whether it lies further back.
+    Sleeve(u32, bool),
+    Scene(Scene),
+}
+
+#[derive(Clone, Debug)]
+pub struct Want {
+    /// The name of the record, the same for all of its songs.
+    pub record: String,
+    /// A song of it, which leads to the cover.
+    pub song: PathBuf,
+    /// Nothing, when only the colour is needed.
+    pub cut: Option<Cut>,
+}
+
+struct Made {
+    image: Arc<RgbaImage>,
+    /// The last time it was asked for.
+    asked: u64,
+}
+
+#[derive(Default)]
+struct State {
+    tints: HashMap<String, Tint>,
+    made: HashMap<String, HashMap<Cut, Made>>,
+    /// What is on screen and not made yet, the last of it first.
+    wanted: Vec<Want>,
+    /// Records whose cover is being read.
+    at_work: HashSet<String>,
+    time: u64,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    /// There is something to make.
+    news: Condvar,
+    /// More is ready.
+    tell: Box<dyn Fn() + Send + Sync>,
+}
+
+pub struct Gallery(Arc<Shared>);
+
+impl Gallery {
+    pub fn open(tell: impl Fn() + Send + Sync + 'static) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::default(),
+            news: Condvar::new(),
+            tell: Box::new(tell),
+        });
+        // Half of the machine stays free for the music and everything else.
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
+        for _ in 0..workers {
+            let ours = shared.clone();
+            let started = std::thread::Builder::new()
+                .name("covers".into())
+                .spawn(move || ours.work());
+            // With fewer of them it takes longer, and without any none shows.
+            if started.is_err() {
+                break;
+            }
+        }
+        Gallery(shared)
+    }
+
+    /// `None` until the cover has been read.
+    pub fn tint(&self, record: &str) -> Option<Tint> {
+        self.0.state().tints.get(record).copied()
+    }
+
+    /// `None` until it has been made.
+    pub fn picture(&self, record: &str, cut: &Cut) -> Option<Arc<RgbaImage>> {
+        Some(self.0.state().made.get(record)?.get(cut)?.image.clone())
+    }
+
+    /// Make these next, the first of them first, and forget what was wanted
+    /// before.
+    pub fn want(&self, wants: Vec<Want>) {
+        let mut state = self.0.state();
+        state.time += 1;
+        let time = state.time;
+        let mut wanted = Vec::new();
+        for want in wants {
+            let known = state.tints.contains_key(&want.record);
+            let made = want.cut.and_then(|cut| state.made.get_mut(&want.record)?.get_mut(&cut));
+            match made {
+                Some(made) => made.asked = time,
+                None if known && want.cut.is_none() => {}
+                None => wanted.push(want),
+            }
+        }
+        wanted.reverse();
+        state.wanted = wanted;
+        if !state.wanted.is_empty() {
+            self.0.news.notify_all();
+        }
+    }
+
+    /// Read every cover again.
+    pub fn forget(&self) {
+        let mut state = self.0.state();
+        state.tints.clear();
+        state.made.clear();
+    }
+}
+
+impl State {
+    /// The next record to work on and all that is wanted of it.
+    fn next(&mut self) -> Option<Vec<Want>> {
+        // It may have been made since it was asked for.
+        let made = |want: &Want, cut: &Cut| self.made.get(&want.record).is_some_and(|cuts| cuts.contains_key(cut));
+        let is_there = |want: &Want| match &want.cut {
+            Some(cut) => made(want, cut),
+            None => self.tints.contains_key(&want.record),
+        };
+        let mut wanted = std::mem::take(&mut self.wanted);
+        wanted.retain(|want| !is_there(want));
+        self.wanted = wanted;
+        let is_free = |want: &Want| !self.at_work.contains(&want.record);
+        let record = self.wanted.iter().rev().find(|want| is_free(want))?.record.clone();
+        let (mut own, rest): (Vec<Want>, Vec<Want>) = self.wanted.drain(..).partition(|want| want.record == record);
+        own.reverse();
+        self.wanted = rest;
+        self.at_work.insert(record);
+        Some(own)
+    }
+
+    /// Let go of what nobody has asked for the longest.
+    fn tidy(&mut self) {
+        let size = |made: &Made| made.image.as_raw().len();
+        let all = self.made.values().flat_map(HashMap::values);
+        let mut ages: Vec<(u64, usize)> = all.map(|made| (made.asked, size(made))).collect();
+        ages.sort_unstable_by_key(|(asked, _)| std::cmp::Reverse(*asked));
+        let mut room = ROOM;
+        let too_old = ages.into_iter().find(|(_, size)| {
+            let fits = room.checked_sub(*size);
+            room = fits.unwrap_or(0);
+            fits.is_none()
+        });
+        if let Some((oldest, _)) = too_old.filter(|(asked, _)| *asked < self.time) {
+            for cuts in self.made.values_mut() {
+                cuts.retain(|_, made| made.asked > oldest);
+            }
+        }
+    }
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn work(&self) {
+        let mut state = self.state();
+        loop {
+            let Some(wants) = state.next() else {
+                state = self.news.wait(state).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            drop(state);
+            let record = &wants[0].record;
+            let cover = Cover::of(&wants[0].song);
+            {
+                let mut state = self.state();
+                state.tints.insert(record.clone(), cover.tint);
+            }
+            for cut in wants.iter().filter_map(|want| want.cut) {
+                let image = match &cut {
+                    Cut::Sleeve(side, far) => cover.sleeve(*side, *far),
+                    Cut::Scene(scene) => cover.scene(scene),
+                };
+                let mut state = self.state();
+                let made = Made {
+                    image: Arc::new(image),
+                    asked: state.time,
+                };
+                state.made.entry(record.clone()).or_default().insert(cut, made);
+                state.tidy();
+            }
+            state = self.state();
+            state.at_work.remove(record);
+            // Something of this record may have been wanted meanwhile.
+            self.news.notify_one();
+            (self.tell)();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use super::*;
+
+    fn want(record: &str, side: Option<u32>) -> Want {
+        Want {
+            record: record.into(),
+            song: "/nowhere/1.mp3".into(),
+            cut: side.map(|side| Cut::Sleeve(side, false)),
+        }
+    }
+
+    #[test]
+    fn a_record_is_read_once_for_all_that_is_wanted_of_it() {
+        let mut state = State {
+            wanted: vec![
+                want("b", Some(1)),
+                want("a", Some(2)),
+                want("b", None),
+                want("a", Some(1)),
+            ],
+            ..State::default()
+        };
+        let sides = |wants: Vec<Want>| wants.iter().map(|w| (w.record.clone(), w.cut)).collect::<Vec<_>>();
+        let cut = |side| Some(Cut::Sleeve(side, false));
+        assert_eq!(
+            sides(state.next().unwrap()),
+            [("a".into(), cut(1)), ("a".into(), cut(2))]
+        );
+        // While it is read nobody else begins on it.
+        state.wanted.push(want("a", Some(3)));
+        assert_eq!(sides(state.next().unwrap()), [("b".into(), None), ("b".into(), cut(1))]);
+        assert!(state.next().is_none());
+    }
+
+    #[test]
+    fn what_is_on_screen_outlasts_what_was() {
+        let made = |asked| Made {
+            image: Arc::new(RgbaImage::new(2048, 2048)),
+            asked,
+        };
+        let mut state = State {
+            time: 9,
+            ..State::default()
+        };
+        let cuts = |times: [u64; 7]| (0..).zip(times).map(|(i, t)| (Cut::Sleeve(i, false), made(t)));
+        state.made.insert("a".into(), cuts([1, 2, 3, 4, 5, 6, 9]).collect());
+        state.tidy();
+        let mut left: Vec<u64> = state.made["a"].values().map(|m| m.asked).collect();
+        left.sort();
+        assert_eq!(left, [2, 3, 4, 5, 6, 9]);
+        // Too much of it at once stays all the same.
+        state.made.insert("a".into(), cuts([9; 7]).collect());
+        state.tidy();
+        assert_eq!(state.made["a"].len(), 7);
+    }
+
+    #[test]
+    fn pictures_come_with_news() {
+        let (tx, news) = channel();
+        let gallery = Gallery::open(move || tx.send(()).unwrap_or_default());
+        assert!(gallery.tint("a").is_none());
+        gallery.want(vec![want("a", Some(4))]);
+        news.recv().unwrap();
+        assert_eq!(gallery.tint("a"), Some(Tint::LAMP));
+        assert_eq!(gallery.picture("a", &Cut::Sleeve(4, false)).unwrap().width(), 4);
+        gallery.forget();
+        assert!(gallery.picture("a", &Cut::Sleeve(4, false)).is_none());
+    }
+}

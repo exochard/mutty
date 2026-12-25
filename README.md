@@ -1,6 +1,6 @@
 # mutty
 
-mutty is a music player for the terminal. It lists your songs with what their files say about them, and draws the sound itself: the wave of the whole song, how loud it is right now, a picture of its notes from bass to treble, and every album as songs side by side, as wide as they are long. Click anywhere on the wave to go there.
+mutty is a music player for the terminal. It has one screen in the colours of the record that plays: its sleeve, its title in large letters and the wave of the whole song. Below are your records, each with its sleeve and its songs. A line under each name shows every song as long as it is. Beside them stands what comes next, and an index of every artist and record.
 
 ```sh
 mutty                 # your Music folder, or this folder when it holds songs
@@ -8,7 +8,7 @@ mutty ~/Downloads/live
 mutty song.flac other.mp3
 ```
 
-It plays what mpv plays, without a gap between songs. The title is written in twice the size where the terminal can do that, as kitty can. mutty is developed on Linux and tested in kitty.
+It plays what mpv plays, without a gap between songs. mutty is developed on Linux for kitty, which can lay pictures under the text and write large letters. In other terminals covers are painted with coloured cells.
 
 ## Install
 
@@ -25,18 +25,18 @@ mutty --check
 
 | Key | |
 | --- | --- |
-| `Enter` | play what the cursor is on: a song, an album, an artist |
+| `Enter` | play from here: a song, a record, a place |
 | `Space` `n` `p` | pause, next, previous |
 | `←` `→` | seek 5 seconds, or 60 with `Shift` |
-| `j` `k` `h` `l` | move in a list and between lists |
-| `/` | search as you type |
+| `j` `k` `h` `l` | move in a list, and between index, records and queue |
+| `/` | search as you type; `Enter` goes to the song |
+| `o` | back to the song that plays |
 | `a` `A` | add to the queue, or right after this song |
 | `s` `r` | shuffle, repeat |
-| `1` `2` `3` | the library, the notes of the song with the queue, the listed albums on lanes of time |
-| `b` | put the sidebar away, or back |
+| `b` | put the index away, or back |
 | `?` | every key and command |
 
-`:` takes the same commands by name, such as `:seek 1:30` or `:theme nord`. The mouse works too: click a row, the waveform or a tab.
+`:` takes the same commands by name, such as `:seek 1:30` or `:theme nord`. The mouse works too: a click chooses a song or a record, a double click plays it, and a click on the wave goes to that moment.
 
 ## Make it yours
 
@@ -46,31 +46,33 @@ You draw the screens yourself. Each word is a pane or another view, and repeatin
 
 ```toml
 theme = "gruvbox"
-views = ["mine", "notes"]
+views = ["mine"]
 
 [view.mine]
-columns = "40 1fr"
-rows = "18 1fr 1"
-gap = 2
-gap_rows = 1
+columns = "2 40 3 1fr 2"
+rows = "1 12 4 1 1fr 1"
 draw = """
-queue deck
-cover songs
-line  line
+. .     . .       .
+. cover . title   .
+. cover . wave    .
+. .     . .       .
+. queue . records .
+. line  line line .
 """
 
-[pane.songs]
-columns = "no:3 title:2fr artist:1fr genre:12 date:11 time:7"
+[pane.records]
+columns = "no:3 title:2fr genre:12 date:11 time:7"
+sleeve = 12
 
 [keys]
 i = "toggle queue"
 ```
 
-`toggle` works for every pane and view, and what is left takes over the room. A name stands for all forms of a view: `sidebar` also switches `sidebar-top`. `mutty --themes` lists the palettes that ship with it, and `[colors]` changes single colours. With `theme = "cover"` the accent comes from the cover of the song.
+`toggle` works for every pane and view, and what is left takes over the room. A name stands for all forms of it: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in one does twice.
+
+`mutty --themes` lists the palettes that ship with it, and `[colors]` changes single colours. Where a colour says `"cover"`, it comes from the covers. That is the built-in look; the other palettes keep to their own.
 
 Dates are those of the release. Files saved from YouTube carry the day of the upload instead; mutty then takes the release from their notes, or shows none.
-
-The built-in views leave the cover out; put `cover` in one of yours to see it. It shows in terminals with pictures, such as kitty, Ghostty, WezTerm or foot. Others get a coarse version made of blocks.
 
 ## Licence
 

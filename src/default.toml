@@ -4,292 +4,199 @@
 # Folders with music. Empty means your Music folder.
 folders = []
 
-# evening, cover, terminal, or another palette that `mutty --themes` lists.
-theme = "evening"
+# cover, evening, terminal, or another palette that `mutty --themes` lists.
+theme = "cover"
 
 mouse = true
 
-# The tabs, in order. Keys 1 to 9 open them.
-views = ["library", "notes", "lanes"]
+# How covers are drawn: kitty lays them under the text, blocks paints them with
+# coloured cells, and auto takes the best the terminal can do.
+pictures = "auto"
+
+# The screens, in order. Keys 1 to 9 open them.
+views = ["player"]
 
 # Views and panes that are switched off when mutty starts, each with all of its
-# forms: sidebar means sidebar-lists too. A key bound to `toggle NAME` brings one
-# back; `b` does that for the sidebar.
+# forms: records means records-small too. A key bound to `toggle NAME` brings one
+# back; `b` does that for the index.
 hide = []
-
-# How list panes are framed: panel, none, rule, line, rounded, heavy or double.
-frame = "panel"
 
 # ── Screens ────────────────────────────────────────────────────────────────
 # Draw a view with words, one per cell. A name repeated over neighbouring cells
 # makes one larger area, and a dot leaves a cell empty. A name is a pane or
 # another view.
 #
-# Panes: places artists albums songs lanes queue info title clock wave output
-#        notes spectrum cover tabs line
+# title    what plays, in the lines of text you give it
+# wave     how loud the song is from start to end, and where it is now
+# cover    the sleeve of what plays, sinking into the ground
+# index    the places songs come from, and every record
+# records  the records one below the other with their songs, or what a search
+#          has found
+# queue    what comes next
+# line     messages, and commands while you type them
+# tabs     the names of the screens, when there are several
+#
+# A pane can have forms of its own: records-small is the records with what
+# [pane.records-small] changes.
 #
 # rows and columns: 12 is cells, 30% a share of the screen, 1fr a share of what
-# is left. A row can also be `square`: as tall as what is drawn there is wide, up
-# to half of the view. gap leaves cells between columns, gap_rows lines between
-# rows. panel = true puts the whole view on a ground of its own. With less room
-# than `small_under`, columns x rows, the view named by `small` takes over.
+# is left. A row can also be `square`, as tall as what is drawn there is wide, up
+# to half of the view, or `fit`, as tall as the records or the queue in it need:
+# the queue up to half of the view, and the records up to what the queue leaves.
+# gap leaves cells between columns, gap_rows lines between rows. The lists named
+# by `drawers` are only there while the cursor is in them. With less room than
+# `small_under`, columns x rows, the view named by `small` takes over.
 
-[view.library]
-columns = "36 4fr 3fr"
-rows = "18 1fr 1"
-gap = 2
-gap_rows = 1
+[view.player]
+columns = "3 48 4 1fr 4 4 95 3"
+rows = "2 13 5 1 22 1fr 1"
 draw = """
-sidebar deck  deck
-sidebar songs notes
-foot    foot  foot
+. .     .     .       .     cover cover cover
+. title title title   .     cover cover cover
+. wave  wave  wave    .     cover cover cover
+. .     .     .       .     cover cover cover
+. index .     records .     cover cover cover
+. index .     records .     .     queue .
+. line  line  line    line  line  line  .
 """
-small_under = "240x44"
-small = "library-half"
+small_under = "241x56"
+small = "half"
 
-[view.library-half]
-columns = "36 1fr"
-rows = "18 1fr 1"
-gap = 2
-gap_rows = 1
+[view.half]
+columns = "3 1fr 3"
+rows = "20 1fr 1"
 draw = """
-sidebar deck
-sidebar songs
-foot    foot
+head-half  head-half  head-half
+lists-half lists-half lists-half
+.          line       .
 """
-small_under = "110x40"
-small = "library-small"
+small_under = "140x56"
+small = "small"
 
-[view.library-small]
-columns = "22 1fr"
-rows = "5 1fr 1"
-gap = 2
-gap_rows = 1
+[view.head-half]
+columns = "3 1fr 3 43"
+rows = "2 12 5 1fr"
 draw = """
-strip   strip
-sidebar songs
-foot    foot
-"""
-
-# The places and the queue are together as high as what plays beside them.
-[view.sidebar]
-rows = "7 10 2fr 3fr 16"
-gap_rows = 1
-draw = """
-places
-queue
-artists
-albums
-info
-"""
-small_under = "28x56"
-small = "sidebar-short"
-
-# For views in which the queue has a place of its own.
-[view.sidebar-lists]
-rows = "7 10 1fr 16"
-gap_rows = 1
-draw = """
-places
-artists
-albums
-info
-"""
-small_under = "28x56"
-small = "sidebar-short"
-
-# Beside what plays, for views that need the room below it.
-[view.sidebar-top]
-rows = "7 10"
-gap_rows = 1
-draw = """
-places
-queue
+. .          . cover
+. title-half . cover
+. wave       . cover
+. .          . cover
 """
 
-[view.sidebar-short]
-rows = "6 1fr"
-gap_rows = 1
+[view.lists-half]
+columns = "3 32 3 3 1fr 3"
+rows = "fit 2 1fr"
 draw = """
-places
-artists
+. index . records-half records-half records-half
+. index . .            .            .
+. index . .            queue        .
 """
 
-# What plays: a strip of it is left in small windows.
-[view.deck]
-panel = true
-columns = "7 1fr 24 19 1"
-rows = "1 6 1 9 1"
+[view.small]
+columns = "2 1fr 2"
+rows = "8 1fr 1"
 draw = """
-.    .     .     .      .
-.    title clock clock  .
-.    .     .     .      .
-wave wave  wave  output .
-.    .     .     .      .
+head-small  head-small  head-small
+lists-small lists-small lists-small
+.           line        .
 """
 
-[view.strip]
-panel = true
-columns = "1 1fr 10 14 1"
-rows = "1 1 3"
+[view.head-small]
+columns = "2 1fr 3 18"
+rows = "1 5 1 1fr"
 draw = """
-.    title clock clock  .
-.    title .     output .
-wave wave  wave wave wave
+. .           . cover
+. title-small . cover
+. wave        . cover
+. .           . cover
 """
 
-[view.notes]
-columns = "36 1fr"
-rows = "18 3fr 1fr 1"
-gap = 2
-gap_rows = 1
+[view.lists-small]
+columns = "36 1 1fr 1"
+rows = "fit 1 1fr"
 draw = """
-sidebar-lists deck
-sidebar-lists notes
-sidebar-lists queue
-foot          foot
-"""
-small_under = "110x40"
-small = "notes-small"
-
-[view.notes-small]
-rows = "5 1fr 1fr 1"
-gap_rows = 1
-draw = """
-strip
-notes
-queue
-foot
+side records-small records-small records-small
+side .             .             .
+side .             queue         .
 """
 
-# Songs side by side, as wide as they are long. h and l go from song to song.
-# How loud each is from start to end is measured once, when it first shows.
-[view.lanes]
-columns = "36 1fr"
-rows = "18 1fr 1"
-gap = 2
-gap_rows = 1
-draw = """
-sidebar-top deck
-lanes       lanes
-foot        foot
-"""
-small_under = "110x40"
-small = "lanes-small"
-
-[view.lanes-small]
-rows = "5 1fr 1"
-gap_rows = 1
-draw = """
-strip
-lanes
-foot
-"""
-
-[view.foot]
-columns = "1 44 1fr 1"
-draw = ". tabs line ."
-small_under = "150x1"
-small = "foot-small"
-
-[view.foot-small]
-columns = "1 36 1fr 1"
-draw = ". tabs line ."
+[view.side]
+columns = "2 1fr 2"
+drawers = "index"
+draw = ". index ."
 
 # ── Panes ──────────────────────────────────────────────────────────────────
-# title: the heading. Without one the names of the columns stand there.
-# frame: overrides the one above.
-# columns: no title artist album year date genre format kbps khz size time file,
-#   with a size as in a view. Room that a column does not need goes to one that
-#   does, and in a narrow list those that matter least step aside.
-# albums: true sets the songs of an album below a line of its own.
-# text: *bold*, ~quiet~, ^accent^, and a line that starts with "# " is twice as
-#   large, without marks. What follows a | goes to the right. Text between two fields shows
-#   while both have something to tell. Fields: title artist album year format state elapsed length left
-#   volume shuffle repeat number
-# facts: what the info pane tells about the song under the cursor, in order. The
-#   names are those of the columns.
-# bar, gap: cells of each bar, and between bars. lead: cells before and after the
-#   wave. side: cells for the names of albums beside their lanes. minute: cells
-#   for each minute on a lane. wire: whether a line runs from the place a song is
-#   from through the wave to the meters.
-
-[pane.places]
-title = "Places"
-
-[pane.artists]
-title = "Artists"
-
-[pane.albums]
-title = "Albums"
-columns = "album:1fr year:4"
-
-[pane.songs]
-columns = "no:3 title:3fr artist:2fr album:2fr year:4 format:6 kbps:4 size:5 time:7"
-albums = true
-
-[pane.lanes]
-title = "Albums"
-side = 45
-minute = 5
-
-[pane.queue]
-title = "Queue"
-columns = "no:3 title:3fr artist:2fr album:2fr time:7"
-
-[pane.info]
-title = "Song"
-facts = "title artist album no date time format kbps khz size file"
+# title: the heading. places: the one above the places in the index.
+# text: *bold*, ~quiet~, ^accent^. A line that starts with "3x " is three times as
+#   large, up to seven, or as large as it fits. What follows a | goes to the
+#   right. Text between two fields shows while both have something to tell.
+#   Fields: title artist album year format state elapsed length left volume
+#   shuffle repeat number
+# columns: no mark title artist album year date genre format kbps khz size time
+#   file, with a size as in a view. mark shows what plays. While a title has too
+#   little room, those that matter least step aside.
+# found: the same for what a search finds.
+# sleeve: rows of a sleeve. name: how many times as large the name of a record is.
 
 [pane.title]
-text = ["# {title}", "^{artist}^", "~{album}, {year}~"]
+text = ["6x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | *{state}*"]
 
-# Below the large digits.
-[pane.clock]
-text = "~{state}~ | ~{length}~"
+[pane.title-half]
+text = ["4x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | *{state}*"]
 
+[pane.title-small]
+text = ["2x *{title}*", "^{artist}^", "{year}  {album} | *{state}*"]
+
+# Above the line, or at both ends of it in a row of its own.
 [pane.wave]
-bar = 1
-gap = 0
-lead = 7
-wire = true
+text = "2x *{elapsed}* | {length}"
 
-# Above and below the meters.
-[pane.output]
-title = "Volume"
-text = ["{shuffle}", "{repeat}"]
+[pane.index]
+places = "Places"
+title = "Records"
 
-[pane.notes]
-title = "Notes"
+[pane.records]
+columns = "no:2 mark:3 title:1fr size:6 kbps:9 time:11"
+found = "title:9fr artist:5fr album:6fr time:9"
+sleeve = 20
+name = 3
 
-[pane.spectrum]
-bar = 1
-gap = 1
+[pane.records-half]
+sleeve = 18
+name = 2
+
+[pane.records-small]
+sleeve = 9
+name = 1
+
+[pane.queue]
+title = "Next"
 
 # ── Colours ────────────────────────────────────────────────────────────────
 # Written over the theme, for example accent = "#ff8800". A colour is #rrggbb, a
 # terminal colour (red, bright-blue, ...) or "terminal" for the one your
-# terminal uses by itself. quiet = "dim" is the text colour, dimmed, and
-# "cover" for accent or glow comes from the album cover.
+# terminal uses by itself. quiet = "dim" is the text colour, dimmed.
 #
-# text bright quiet     words, those read first, those that stand back
-# accent glow line      what plays, the far ends of the wave, what is to come
-# heading               albums among their songs
-# cursor panel band     grounds: the cursor's row, a pane, a heading
-# background error
+# text bright quiet    words, those read first, those that stand back
+# accent               names and marks of records. "cover": each from its own
+# line                 the part of a song that is still to come
+# cursor               the row that the keys act on
+# panel                the page of keys
+# background           below everything. "cover": the shade of what plays
+# error
 
 [colors]
 
 [symbols]
 playing = "▶"
-paused = "‖"
+paused = "⏸"
+record = "■"
+line = "━"
+# From lowest to full, for the song's line in terminals without pictures.
 bars = "▁▂▃▄▅▆▇█"
 shuffle = "shuffle"
 repeat = "repeat all"
 repeat_one = "repeat one"
-digits = "█"
-# Lying, standing, the corners, and where a line parts: ─│┌┐└┘┤ or ━┃┏┓┗┛┫.
-lines = "━┃┏┓┗┛┫"
 
 [audio]
 volume = 80
@@ -352,7 +259,7 @@ r = "repeat"
 "9" = "view 9"
 "[" = "view previous"
 "]" = "view next"
-b = "toggle sidebar"
+b = "toggle index"
 "/" = "search"
 ":" = "command"
 "?" = "help"

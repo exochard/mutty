@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,6 +34,15 @@ struct Entry {
     turn: u32,
 }
 
+/// A part of what comes next: a song, or as many as follow each other on one
+/// record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coming {
+    /// Their places in the queue.
+    pub songs: Range<usize>,
+    pub is_record: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Queue {
     entries: Vec<Entry>,
@@ -55,10 +65,6 @@ impl Queue {
                 entry.song = Arc::clone(song);
             }
         }
-    }
-
-    pub fn songs(&self) -> impl ExactSizeIterator<Item = &Arc<Song>> + Clone {
-        self.entries.iter().map(|e| &e.song)
     }
 
     pub fn len(&self) -> usize {
@@ -112,41 +118,55 @@ impl Queue {
         self.at = None;
     }
 
-    /// True when it was the song that plays; the one after it takes its place.
-    pub fn remove(&mut self, index: usize) -> bool {
-        if index >= self.entries.len() {
-            return false;
-        }
-        self.entries.remove(index);
-        let playing = self.at == Some(index);
-        self.at = match self.at {
-            Some(at) if at > index => Some(at - 1),
-            // The last one went: on repeat, the first comes after it.
-            Some(at) if at >= self.entries.len() => (self.repeat == Repeat::All && at > 0).then_some(0),
-            at => at,
+    /// What comes next: the rest of the record that plays song by song, then
+    /// record by record.
+    pub fn coming(&self) -> Vec<Coming> {
+        let mut parts = Vec::new();
+        let from = self.at.map_or(0, |at| at + 1);
+        let Some(rest) = self.entries.get(from..) else {
+            return parts;
         };
-        playing
+        let mut start = from;
+        for run in rest.chunk_by(|a, b| a.song.shares_record(&b.song)) {
+            let songs = start..start + run.len();
+            start = songs.end;
+            let goes_on = songs.start == from && self.current().is_none_or(|now| now.shares_record(&run[0].song));
+            if goes_on {
+                parts.extend(songs.map(|i| Coming {
+                    songs: i..i + 1,
+                    is_record: false,
+                }));
+            } else {
+                parts.push(Coming { songs, is_record: true });
+            }
+        }
+        parts
     }
 
-    /// Carry an entry along and return where it ended up.
-    pub fn carry(&mut self, index: usize, by: i32) -> usize {
-        let Some(to) = index
-            .checked_add_signed(by as isize)
-            .filter(|to| *to < self.entries.len())
-        else {
-            return index;
-        };
-        self.entries.swap(index, to);
-        self.at = self.at.map(|at| {
-            if at == index {
-                to
-            } else if at == to {
-                index
-            } else {
-                at
-            }
+    /// Take songs out that are still to come.
+    pub fn remove(&mut self, songs: Range<usize>) {
+        if self.at.is_none_or(|at| songs.start > at) && songs.end <= self.entries.len() {
+            self.entries.drain(songs);
+        }
+    }
+
+    /// Let a part of what comes next change places with the one before or after
+    /// it, and return where it begins from then on.
+    pub fn carry(&mut self, from: usize, step: Step) -> usize {
+        let parts = self.coming();
+        let here = parts.iter().position(|part| part.songs.contains(&from));
+        let pair = here.and_then(|here| match step {
+            Step::Next => Some((here, here.checked_add(1).filter(|i| *i < parts.len())?)),
+            Step::Previous => Some((here.checked_sub(1)?, here)),
         });
-        to
+        let Some((first, second)) = pair.map(|(a, b)| (parts[a].songs.clone(), parts[b].songs.clone())) else {
+            return from;
+        };
+        self.entries[first.start..second.end].rotate_left(first.len());
+        match step {
+            Step::Next => first.start + second.len(),
+            Step::Previous => first.start,
+        }
     }
 
     pub fn jump(&mut self, index: usize) {
@@ -229,7 +249,7 @@ mod tests {
     }
 
     fn order(q: &Queue) -> Vec<u16> {
-        q.songs().map(|s| s.no).collect()
+        q.entries.iter().map(|e| e.song.no).collect()
     }
 
     #[test]
@@ -271,18 +291,50 @@ mod tests {
         assert_eq!(all, (0..20).collect::<Vec<_>>());
     }
 
+    /// A song that is on a record of this name.
+    fn on(album: &str, no: u16) -> Arc<Song> {
+        Arc::new(Song {
+            album: album.into(),
+            ..(*song(no)).clone()
+        })
+    }
+
+    fn records() -> Queue {
+        let mut q = Queue::default();
+        let songs = [("a", 1), ("a", 2), ("a", 3), ("b", 4), ("b", 5), ("c", 6)];
+        q.replace(songs.map(|(album, no)| on(album, no)), 0);
+        q
+    }
+
     #[test]
-    fn the_place_follows_its_song() {
-        let mut q = queue(5, 2);
-        assert!(!q.remove(0));
-        assert_eq!((q.at(), q.current().unwrap().no), (Some(1), 2));
-        assert_eq!(q.carry(1, 1), 2);
-        assert_eq!((q.at(), q.current().unwrap().no), (Some(2), 2));
+    fn what_comes_next_is_told_by_song_and_then_by_record() {
+        let q = records();
+        let parts: Vec<_> = q
+            .coming()
+            .into_iter()
+            .map(|part| (part.songs, part.is_record))
+            .collect();
+        assert_eq!(parts, [(1..2, false), (2..3, false), (3..5, true), (5..6, true)]);
+        assert!(queue(1, 0).coming().is_empty());
+        assert!(Queue::default().coming().is_empty());
+    }
+
+    #[test]
+    fn songs_and_records_change_places() {
+        let mut q = records();
+        // The record goes ahead of the last song before it, and back.
+        assert_eq!(q.carry(3, Step::Previous), 2);
+        assert_eq!(order(&q), [1, 2, 4, 5, 3, 6]);
+        assert_eq!(q.carry(2, Step::Next), 3);
+        assert_eq!(order(&q), [1, 2, 3, 4, 5, 6]);
+        assert_eq!((q.carry(1, Step::Previous), q.carry(5, Step::Next)), (1, 5));
+        q.remove(3..5);
+        assert_eq!((order(&q), q.at()), (vec![1, 2, 3, 6], Some(0)));
+        // The song that plays is not to come any more.
+        q.remove(0..1);
+        assert_eq!(q.len(), 4);
         q.push_next([song(9)]);
-        assert_eq!(order(&q), [1, 3, 2, 9, 4]);
-        assert!(q.remove(2));
-        assert_eq!(q.current().unwrap().no, 9);
-        assert_eq!(q.carry(0, -1), 0);
+        assert_eq!(order(&q), [1, 9, 2, 3, 6]);
     }
 
     #[test]
@@ -312,14 +364,5 @@ mod tests {
         assert_eq!(q.upcoming(), Some(0));
         q.repeat = Repeat::One;
         assert_eq!((q.upcoming(), q.beside(Step::Next)), (Some(1), Some(0)));
-        assert!(q.remove(1));
-        assert_eq!(q.at(), None);
-        // On repeat the first comes after the last, unless there is no other.
-        let mut q = queue(2, 1);
-        q.repeat = Repeat::All;
-        assert!(q.remove(1));
-        assert_eq!(q.at(), Some(0));
-        assert!(q.remove(0));
-        assert_eq!(q.at(), None);
     }
 }

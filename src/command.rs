@@ -123,7 +123,7 @@ impl Command {
             Command::Theme(name) => format!("theme {name}"),
             Command::Prompt => "command".into(),
             Command::Help => "keys".into(),
-            Command::Back => "close, end search".into(),
+            Command::Back => "close".into(),
             Command::Suspend => "to the shell".into(),
             Command::Quit => "quit".into(),
         }
@@ -192,7 +192,7 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("bottom", &[], |c| matches!(c, Command::Bottom)),
             spec("pane", PANES, |c| matches!(c, Command::Pane(_))),
             spec("view", &["next", "previous"], |c| matches!(c, Command::View(_))),
-            spec("toggle", &["sidebar"], |c| matches!(c, Command::Toggle(_))),
+            spec("toggle", &["index"], |c| matches!(c, Command::Toggle(_))),
         ],
     ),
     (

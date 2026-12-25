@@ -6,43 +6,57 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use serde::Deserialize;
-use serde::de::IntoDeserializer;
-use serde::de::value::{Error as NoSuchPane, StrDeserializer};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Tabs,
-    Places,
-    Artists,
-    Albums,
-    Songs,
-    Lanes,
-    Queue,
-    Info,
     Title,
-    Clock,
     Wave,
-    Output,
-    Notes,
-    Spectrum,
     Cover,
+    Index,
+    Records,
+    Queue,
     Line,
 }
 
 impl Pane {
+    pub const ALL: [Pane; 8] = [
+        Pane::Tabs,
+        Pane::Title,
+        Pane::Wave,
+        Pane::Cover,
+        Pane::Index,
+        Pane::Records,
+        Pane::Queue,
+        Pane::Line,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Pane::Tabs => "tabs",
+            Pane::Title => "title",
+            Pane::Wave => "wave",
+            Pane::Cover => "cover",
+            Pane::Index => "index",
+            Pane::Records => "records",
+            Pane::Queue => "queue",
+            Pane::Line => "line",
+        }
+    }
+
     pub fn named(name: &str) -> Option<Self> {
-        let name: StrDeserializer<NoSuchPane> = name.into_deserializer();
-        Pane::deserialize(name).ok()
+        Pane::ALL.into_iter().find(|pane| pane.name() == name)
     }
 
     /// Whether the pane is a list the cursor can enter.
     pub fn is_list(self) -> bool {
-        matches!(
-            self,
-            Pane::Places | Pane::Artists | Pane::Albums | Pane::Songs | Pane::Lanes | Pane::Queue
-        )
+        matches!(self, Pane::Index | Pane::Records | Pane::Queue)
     }
+}
+
+/// The pane that a name with a form stands for: `records-small` is the records.
+pub fn form_of(name: &str) -> Option<Pane> {
+    Pane::named(name.split_once('-')?.0)
 }
 
 /// A view as it is written in the settings.
@@ -57,9 +71,9 @@ pub struct Drawing {
     gap: u16,
     #[serde(default)]
     gap_rows: u16,
-    /// One coloured ground below everything in the view.
+    /// Lists that are only there while the cursor is in them.
     #[serde(default)]
-    panel: bool,
+    drawers: String,
     /// The view to use instead when there is less room than `small_under`.
     small: Option<String>,
     small_under: Option<String>,
@@ -80,6 +94,8 @@ enum Height {
     Of(Constraint),
     /// As tall as what is drawn there is wide, up to half of the view.
     Square,
+    /// As tall as the list there has something to show for.
+    Fit,
 }
 
 #[derive(Clone, Debug)]
@@ -88,13 +104,13 @@ struct Grid {
     rows: Vec<Height>,
     gap: u16,
     gap_rows: u16,
-    panel: bool,
+    drawers: Vec<Pane>,
     areas: Vec<Area>,
     small: Option<((u16, u16), String)>,
 }
 
 /// Names of the views and panes that are switched off, each together with its
-/// other forms: `sidebar` stands for `sidebar-lists` too.
+/// other forms: `records` stands for `records-small` too.
 pub type Hidden = BTreeSet<String>;
 
 /// Whether a view is another form of the one with this name.
@@ -102,13 +118,41 @@ pub fn is_form(view: &str, of: &str) -> bool {
     view.strip_prefix(of).is_some_and(|rest| rest.starts_with('-'))
 }
 
-/// Where everything on a screen goes.
+/// The room a view is given, and what decides how it is shared.
+pub struct Room<'a> {
+    pub area: Rect,
+    /// Width and height of a cell, for what has to come out square.
+    pub cell: Size,
+    pub hidden: &'a Hidden,
+    /// The drawer that is open; `None` opens all of them.
+    pub cursor: Option<Pane>,
+    /// How many rows a list needs, by its name in the drawing, where so many are
+    /// left for all that have no height of their own.
+    pub rows: &'a dyn Fn(Pane, &str, u16) -> u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub pane: Pane,
+    /// As it is drawn, which can be another form of the pane.
+    pub name: String,
+    pub area: Rect,
+    /// It has just the rows it needs.
+    pub fits: bool,
+}
+
+/// Where everything on a screen goes, left to right and top to bottom.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Placed {
-    /// Left to right and top to bottom.
-    pub panes: Vec<(Pane, Rect)>,
-    /// Views with a ground of their own, the outer before the inner.
-    pub panels: Vec<Rect>,
+pub struct Placed(pub Vec<Spot>);
+
+impl Placed {
+    pub fn area(&self, pane: Pane) -> Option<Rect> {
+        Some(self.0.iter().find(|spot| spot.pane == pane)?.area)
+    }
+
+    pub fn lists(&self) -> impl Iterator<Item = &Spot> {
+        self.0.iter().filter(|spot| spot.pane.is_list())
+    }
 }
 
 /// All views of the settings, checked against each other.
@@ -133,6 +177,7 @@ pub fn parse_size(word: &str) -> Result<Constraint> {
 fn parse_height(word: &str) -> Result<Height> {
     match word {
         "square" => Ok(Height::Square),
+        "fit" => Ok(Height::Fit),
         size => parse_size(size).map(Height::Of),
     }
 }
@@ -160,7 +205,8 @@ fn room(text: &str) -> Result<(u16, u16)> {
 }
 
 impl Grid {
-    fn parse(drawing: &Drawing, known: impl Fn(&str) -> bool) -> Result<Self> {
+    /// `known` tells the other views, and `forms` the panes with a form.
+    fn parse(drawing: &Drawing, known: impl Fn(&str) -> bool, forms: &BTreeSet<String>) -> Result<Self> {
         let cells: Vec<Vec<&str>> = drawing
             .draw
             .lines()
@@ -177,7 +223,7 @@ impl Grid {
         for (y, row) in cells.iter().enumerate() {
             for (x, &name) in row.iter().enumerate().filter(|(_, n)| **n != ".") {
                 // A tab may share a pane's name; inside a drawing the pane is meant.
-                let pane = Pane::named(name);
+                let pane = Pane::named(name).or_else(|| form_of(name).filter(|_| forms.contains(name)));
                 ensure!(pane.is_some() || known(name), "{name:?} is neither a pane nor a view");
                 let area = spans.entry(name).or_insert(Area {
                     name: name.to_string(),
@@ -204,16 +250,30 @@ impl Grid {
             _ => bail!("small and small_under belong together"),
         };
         let rows = sizes(drawing.rows.as_deref(), parse_height, cells.len(), "rows")?;
-        for (y, _) in rows.iter().enumerate().filter(|(_, h)| matches!(h, Height::Square)) {
-            let alone = spans.values().any(|a| a.rows == (y, y + 1));
-            ensure!(alone, "a square row needs something drawn in that row alone");
+        for (y, height) in rows.iter().enumerate() {
+            let mut alone = spans.values().filter(|a| a.rows == (y, y + 1));
+            match height {
+                Height::Of(_) => {}
+                Height::Square => ensure!(
+                    alone.next().is_some(),
+                    "a square row needs something drawn in that row alone"
+                ),
+                Height::Fit => ensure!(
+                    alone.any(|a| matches!(a.pane, Some(Pane::Queue | Pane::Records))),
+                    "a row can only fit the queue or the records, drawn in that row alone"
+                ),
+            }
         }
+        let drawer = |name: &str| {
+            let pane = Pane::named(name).filter(|pane| pane.is_list());
+            pane.with_context(|| format!("drawers lists {name:?}, which is not a list"))
+        };
         Ok(Grid {
             columns: sizes(drawing.columns.as_deref(), parse_size, width, "columns")?,
             rows,
             gap: drawing.gap,
             gap_rows: drawing.gap_rows,
-            panel: drawing.panel,
+            drawers: drawing.drawers.split_whitespace().map(drawer).collect::<Result<_>>()?,
             areas: spans.into_values().collect(),
             small,
         })
@@ -227,10 +287,11 @@ impl Grid {
 }
 
 impl Views {
-    pub fn parse(drawings: &BTreeMap<String, Drawing>) -> Result<Self> {
+    pub fn parse(drawings: &BTreeMap<String, Drawing>, forms: &BTreeSet<String>) -> Result<Self> {
         let mut views = BTreeMap::new();
         for (name, drawing) in drawings {
-            let grid = Grid::parse(drawing, |n| drawings.contains_key(n)).with_context(|| format!("view.{name}"))?;
+            let grid = Grid::parse(drawing, |n| drawings.contains_key(n), forms);
+            let grid = grid.with_context(|| format!("view.{name}"))?;
             views.insert(name.clone(), grid);
         }
         let views = Views(views);
@@ -261,59 +322,53 @@ impl Views {
         areas.map(|a| a.name.as_str()).collect()
     }
 
-    /// Where everything of a view goes, but for what is hidden. `cell` is the
-    /// width and height of a cell, for what has to come out square.
-    pub fn place(&self, name: &str, area: Rect, cell: Size, hidden: &Hidden) -> Placed {
-        let mut hidden = hidden.clone();
+    /// Where everything of a view goes, but for what is hidden.
+    pub fn place(&self, name: &str, room: &Room) -> Placed {
+        let mut hidden = room.hidden.clone();
         loop {
             let (mut out, mut empty) = (Placed::default(), Vec::new());
-            self.place_into(name, area, cell, &hidden, &mut out, &mut empty);
+            let room = Room {
+                hidden: &hidden,
+                ..*room
+            };
+            self.place_into(name, &room, &mut out, &mut empty);
             // A view with nothing left in it goes too, which moves the others.
             if empty.iter().all(|view| *view == name) {
-                out.panes.sort_by_key(|(_, r)| (r.y, r.x));
+                out.0.sort_by_key(|spot| (spot.area.y, spot.area.x));
                 return out;
             }
             hidden.extend(empty);
         }
     }
 
-    fn place_into(
-        &self,
-        name: &str,
-        area: Rect,
-        cell: Size,
-        hidden: &Hidden,
-        out: &mut Placed,
-        empty: &mut Vec<String>,
-    ) {
+    fn place_into(&self, name: &str, room: &Room, out: &mut Placed, empty: &mut Vec<String>) {
+        let Room { area, cell, hidden, .. } = *room;
         let Some(grid) = self.0.get(name) else { return };
         if let Some(((width, height), small)) = &grid.small
             && (area.width < *width || area.height < *height)
         {
             // Empty by either name, it is the one that is drawn that goes.
             let before = empty.len();
-            self.place_into(small, area, cell, hidden, out, empty);
+            self.place_into(small, room, out, empty);
             for view in empty[before..].iter_mut().filter(|view| *view == small) {
                 *view = name.to_string();
             }
             return;
         }
-        let (gone, shown): (Vec<&Area>, Vec<&Area>) = grid
-            .areas
-            .iter()
-            .partition(|a| hidden.contains(&a.name) || hidden.iter().any(|name| is_form(&a.name, name)));
+        let (gone, shown): (Vec<&Area>, Vec<&Area>) = grid.areas.iter().partition(|a| {
+            let is_shut = |pane: Pane| grid.drawers.contains(&pane) && room.cursor.is_some_and(|open| open != pane);
+            let is_hidden = hidden.contains(&a.name) || hidden.iter().any(|name| is_form(&a.name, name));
+            is_hidden || a.pane.is_some_and(is_shut)
+        });
         if shown.is_empty() {
             return empty.push(name.to_string());
-        }
-        if grid.panel {
-            out.panels.push(area);
         }
         let spans = |areas: &[&Area], of: fn(&Area) -> (usize, usize)| areas.iter().map(|a| of(a)).collect::<Vec<_>>();
         let gives: Vec<bool> = grid.columns.iter().map(is_flexible).collect();
         let columns = open(&gives, &spans(&gone, |a| a.columns), &spans(&shown, |a| a.columns));
         let gives = grid.rows.iter().map(|height| match height {
             Height::Of(size) => is_flexible(size),
-            Height::Square => false,
+            Height::Square | Height::Fit => false,
         });
         let gives: Vec<bool> = gives.collect();
         let rows = open(&gives, &spans(&gone, |a| a.rows), &spans(&shown, |a| a.rows));
@@ -324,6 +379,12 @@ impl Views {
             let (first, last) = ends(a.columns, &columns, &across)?;
             Some((first.x, last.right().saturating_sub(first.x)))
         };
+        let fixed = rows.iter().map(|y| match grid.rows[*y] {
+            Height::Of(Constraint::Length(rows)) => rows,
+            _ => 0,
+        });
+        let spaces = grid.gap_rows.saturating_mul(rows.len().saturating_sub(1) as u16);
+        let left = area.height.saturating_sub(fixed.fold(spaces, u16::saturating_add));
         let height = |y: &usize| match grid.rows[*y] {
             Height::Of(size) => size,
             Height::Square => {
@@ -331,6 +392,11 @@ impl Views {
                 let wide = u32::from(alone.filter_map(|a| across(a)).map(|(_, w)| w).max().unwrap_or(0));
                 let tall = (wide * u32::from(cell.width)).div_ceil(u32::from(cell.height.max(1)));
                 Constraint::Length((tall as u16).min(area.height / 2))
+            }
+            Height::Fit => {
+                let alone = shown.iter().filter(|a| a.rows == (*y, y + 1));
+                let needs = alone.filter_map(|a| Some((room.rows)(a.pane?, &a.name, left)));
+                Constraint::Length(needs.max().unwrap_or(0).min(left))
             }
         };
         let down = Layout::vertical(rows.iter().map(height))
@@ -348,8 +414,13 @@ impl Views {
             };
             match a.pane {
                 _ if rect.is_empty() => {}
-                Some(pane) => out.panes.push((pane, rect)),
-                None => self.place_into(&a.name, rect, cell, hidden, out, empty),
+                Some(pane) => out.0.push(Spot {
+                    pane,
+                    name: a.name.clone(),
+                    area: rect,
+                    fits: a.rows.1 == a.rows.0 + 1 && matches!(grid.rows[a.rows.0], Height::Fit),
+                }),
+                None => self.place_into(&a.name, &Room { area: rect, ..*room }, out, empty),
             }
         }
     }
@@ -365,8 +436,11 @@ fn is_flexible(size: &Constraint) -> bool {
 /// which of them take what room is left.
 fn open(gives: &[bool], gone: &[(usize, usize)], shown: &[(usize, usize)]) -> Vec<usize> {
     let within = |i: usize| move |span: &(usize, usize)| (span.0..span.1).contains(&i);
+    let is_held = |i: usize| shown.contains(&(i, i + 1));
+    // Beside something else that stays, the free ones between them stay too.
+    let takes = |span: &&(usize, usize)| !(span.0..span.1).any(is_held);
     let mut open: Vec<bool> = (0..gives.len())
-        .map(|i| !gone.iter().any(within(i)) || shown.contains(&(i, i + 1)))
+        .map(|i| !gone.iter().filter(takes).any(within(i)))
         .collect();
     // What is shown needs a place, and something has to take the room.
     for (from, to) in shown {
@@ -395,11 +469,24 @@ mod tests {
     use super::*;
 
     fn views(text: &str) -> Result<Views> {
-        Views::parse(&toml::from_str(text)?)
+        Views::parse(&toml::from_str(text)?, &BTreeSet::from(["records-small".to_string()]))
     }
 
     fn error(text: &str) -> String {
         format!("{:#}", views(text).unwrap_err())
+    }
+
+    /// Panes and areas of the view `main`, in cells twice as high as wide.
+    fn place(views: &Views, (width, height): (u16, u16), hidden: &[&str], cursor: Pane) -> Vec<(Pane, Rect)> {
+        let room = Room {
+            area: Rect::new(0, 0, width, height),
+            cell: Size::new(1, 2),
+            hidden: &hidden.iter().map(|n| n.to_string()).collect(),
+            cursor: Some(cursor),
+            rows: &|_, _, view| 6.min(view / 2),
+        };
+        let placed = views.place("main", &room);
+        placed.0.into_iter().map(|spot| (spot.pane, spot.area)).collect()
     }
 
     #[test]
@@ -410,42 +497,64 @@ mod tests {
             rows = "1fr 3"
             columns = "10 1fr"
             draw = """
-            artists songs
-            cover   deck
+            index records-small
+            cover stage
             """
-            [deck]
-            panel = true
+            [stage]
             draw = """
             title
-            clock
+            line
             wave
             """
             "#,
         )
         .unwrap();
-        let Placed { panes: placed, panels } =
-            v.place("main", Rect::new(0, 0, 50, 20), Size::new(1, 2), &Hidden::new());
-        assert_eq!(panels, [Rect::new(10, 17, 40, 3)]);
-        assert_eq!(placed[0], (Pane::Artists, Rect::new(0, 0, 10, 17)));
-        assert_eq!(placed[1], (Pane::Songs, Rect::new(10, 0, 40, 17)));
+        let placed = place(&v, (50, 20), &[], Pane::Records);
+        assert_eq!(placed[0], (Pane::Index, Rect::new(0, 0, 10, 17)));
+        assert_eq!(placed[1], (Pane::Records, Rect::new(10, 0, 40, 17)));
         assert_eq!(placed[2], (Pane::Cover, Rect::new(0, 17, 10, 3)));
-        assert_eq!(placed[4], (Pane::Clock, Rect::new(10, 18, 40, 1)));
+        assert_eq!(placed[4], (Pane::Line, Rect::new(10, 18, 40, 1)));
+        // A form goes by the name of its pane.
+        assert_eq!(place(&v, (50, 20), &["records"], Pane::Records).len(), 5);
     }
 
     #[test]
     fn a_square_row_follows_the_width() {
-        let v =
-            views("[a]\ncolumns = \"20 1fr\"\nrows = \"1fr square\"\ndraw = \"\"\"\nartists songs\ncover songs\"\"\"")
-                .unwrap();
-        let cover = |rows| {
-            v.place("a", Rect::new(0, 0, 50, rows), Size::new(1, 2), &Hidden::new())
-                .panes[2]
-        };
+        let v = views(
+            "[main]\ncolumns = \"20 1fr\"\nrows = \"1fr square\"\ndraw = \"\"\"\nindex records\ncover records\"\"\"",
+        )
+        .unwrap();
+        let cover = |rows| place(&v, (50, rows), &[], Pane::Records)[2];
         assert_eq!(cover(40), (Pane::Cover, Rect::new(0, 30, 20, 10)));
         // The lists keep at least half.
         assert_eq!(cover(12), (Pane::Cover, Rect::new(0, 6, 20, 6)));
-        let error = error("[a]\nrows = \"1 square\"\ndraw = \"\"\"\nsongs\nsongs\"\"\"");
+        let error = error("[a]\nrows = \"1 square\"\ndraw = \"\"\"\nrecords\nrecords\"\"\"");
         assert!(error.contains("a square row needs something"), "{error}");
+    }
+
+    #[test]
+    fn the_queue_takes_the_rows_it_needs() {
+        let v = views("[main]\nrows = \"1fr fit\"\ndraw = \"\"\"\nrecords\nqueue\"\"\"").unwrap();
+        let queue = |rows| place(&v, (50, rows), &[], Pane::Records)[1].1;
+        assert_eq!((queue(20), queue(8)), (Rect::new(0, 14, 50, 6), Rect::new(0, 4, 50, 4)));
+        // Rows of a set height come first.
+        let v = views("[main]\nrows = \"1fr 3 fit\"\ndraw = \"\"\"\nrecords\n.\nqueue\"\"\"").unwrap();
+        assert_eq!(place(&v, (50, 11), &[], Pane::Records)[1].1, Rect::new(0, 7, 50, 4));
+        let error = error("[a]\nrows = \"1fr fit\"\ndraw = \"\"\"\nqueue\nindex\"\"\"");
+        assert!(error.contains("a row can only fit the queue or the records"), "{error}");
+    }
+
+    #[test]
+    fn a_drawer_opens_for_the_cursor() {
+        let v = views("[main]\ncolumns = \"10 1fr\"\ndrawers = \"index\"\ndraw = \"index records\"").unwrap();
+        let records = Rect::new(0, 0, 50, 20);
+        assert_eq!(place(&v, (50, 20), &[], Pane::Records), [(Pane::Records, records)]);
+        assert_eq!(
+            place(&v, (50, 20), &[], Pane::Index)[1],
+            (Pane::Records, Rect::new(10, 0, 40, 20))
+        );
+        let error = error("[a]\ndraw = \"cover\"\ndrawers = \"cover\"");
+        assert!(error.contains("which is not a list"), "{error}");
     }
 
     #[test]
@@ -459,54 +568,49 @@ mod tests {
             gap_rows = 1
             draw = """
             side title
-            side songs
+            side records
             line line
             """
             [side]
             rows = "1fr 1fr"
             draw = """
-            places
-            artists
+            index
+            queue
             """
             "#,
         )
         .unwrap();
-        let place = |names: &[&str]| {
-            let hidden = names.iter().map(|n| n.to_string()).collect();
-            v.place("main", Rect::new(0, 0, 50, 20), Size::new(1, 2), &hidden).panes
-        };
-        let songs = |names: &[&str]| place(names).into_iter().find(|(p, _)| *p == Pane::Songs).unwrap().1;
-        assert_eq!(songs(&[]), Rect::new(12, 6, 38, 12));
-        assert_eq!(songs(&["side"]), Rect::new(0, 6, 50, 12));
+        let place = |names: &[&str]| place(&v, (50, 20), names, Pane::Records);
+        let records = |names: &[&str]| place(names).into_iter().find(|(p, _)| *p == Pane::Records).unwrap().1;
+        assert_eq!(records(&[]), Rect::new(12, 6, 38, 12));
+        assert_eq!(records(&["side"]), Rect::new(0, 6, 50, 12));
         // A view without anything in it goes too.
-        assert_eq!(songs(&["places", "artists"]), Rect::new(0, 6, 50, 12));
-        assert_eq!(songs(&["title"]), Rect::new(12, 0, 38, 18));
-        assert_eq!(place(&["places"])[0], (Pane::Artists, Rect::new(0, 0, 10, 18)));
-        assert!(place(&["side", "title", "songs", "line"]).is_empty());
+        assert_eq!(records(&["index", "queue"]), Rect::new(0, 6, 50, 12));
+        assert_eq!(records(&["title"]), Rect::new(12, 0, 38, 18));
+        assert_eq!(place(&["index"])[0], (Pane::Queue, Rect::new(0, 0, 10, 18)));
+        assert!(place(&["side", "title", "records", "line"]).is_empty());
     }
 
     #[test]
     fn mistakes_are_named() {
-        assert!(error("[a]\ndraw = \"songs sogns\"").contains("\"sogns\" is neither a pane nor a view"));
-        assert!(error("[a]\ndraw = \"\"\"\nsongs queue\nqueue songs\"\"\"").contains("do not form a rectangle"));
-        assert!(error("[a]\nrows = \"1 1\"\ndraw = \"songs\"").contains("rows lists 2 sizes for 1 rows drawn"));
+        assert!(error("[a]\ndraw = \"queue qeueu\"").contains("\"qeueu\" is neither a pane nor a view"));
+        assert!(error("[a]\ndraw = \"records-samll\"").contains("\"records-samll\" is neither"));
+        assert!(error("[a]\ndraw = \"\"\"\nindex queue\nqueue index\"\"\"").contains("do not form a rectangle"));
+        assert!(error("[a]\nrows = \"1 1\"\ndraw = \"queue\"").contains("rows lists 2 sizes for 1 rows drawn"));
         assert!(error("[a]\ndraw = \"b\"\n[b]\ndraw = \"a\"").contains("contains itself"));
-        assert!(error("[a]\ndraw = \"songs\"\nsmall = \"a\"\nsmall_under = \"9x9\"").contains("contains itself"));
+        assert!(error("[a]\ndraw = \"queue\"\nsmall = \"a\"\nsmall_under = \"9x9\"").contains("contains itself"));
     }
 
     #[test]
     fn no_terminal_is_too_small() {
-        let v = views("[a]\nrows = \"1 9 1fr\"\ngap = 3\ndraw = \"\"\"\ntabs tabs\ncover title\nsongs queue\"\"\"")
-            .unwrap();
+        let v = views(
+            "[main]\nrows = \"1 9 1fr fit\"\ngap = 3\ndraw = \"\"\"\ntabs tabs\ncover title\nindex records\nqueue queue\"\"\"",
+        )
+        .unwrap();
         for (w, h) in [(0, 0), (1, 1), (3, 2), (200, 1)] {
             let area = Rect::new(0, 0, w, h);
-            assert!(
-                v.place("a", area, Size::new(1, 2), &Hidden::new())
-                    .panes
-                    .iter()
-                    .all(|(_, r)| area.intersection(*r) == *r),
-                "{w}x{h}"
-            );
+            let placed = place(&v, (w, h), &[], Pane::Records);
+            assert!(placed.iter().all(|(_, r)| area.intersection(*r) == *r), "{w}x{h}");
         }
     }
 }

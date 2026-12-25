@@ -1,0 +1,397 @@
+//! The records one below the other: the sleeve, the name, a line with every
+//! song as long as it is, and the songs. The cursor walks from the last song of
+//! one into the next. In their place stands what a search has found.
+
+use std::ops::Range;
+
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use super::canvas::{Canvas, Cells, Stretch};
+use super::index::title;
+use super::table::{columns, fact};
+use super::{blend, bold, counted, typed};
+use crate::app::{App, Hit};
+use crate::config::{Field, PaneStyle};
+use crate::layout::{Pane, Spot};
+use crate::text::{self, clock, fit, width};
+
+/// Rows of a sleeve from which a record has room around it.
+const AIRY: u16 = 12;
+/// Rows of a record below which it is not worth beginning.
+const SCRAP: i32 = 5;
+/// Rows to keep in sight around the cursor in a long list.
+const AROUND: i32 = 3;
+
+/// The measures of a record, in rows and cells.
+#[derive(Clone, Copy)]
+struct Shape {
+    sleeve: u16,
+    name: u16,
+    /// Free rows above and below, and cells at both sides.
+    pad: u16,
+    side: u16,
+    /// Cells between the sleeve and the songs.
+    gap: u16,
+    /// Rows from the name to the first song.
+    songs: u16,
+}
+
+impl Shape {
+    fn of(style: &PaneStyle, large_text: bool) -> Self {
+        let name = if large_text { style.name } else { 1 };
+        let is_airy = style.sleeve >= AIRY;
+        let (pad, side, gap) = if is_airy { (2, 4, 5) } else { (1, 2, 3) };
+        Shape {
+            sleeve: style.sleeve,
+            name,
+            pad,
+            side,
+            gap,
+            // Below the name are the artist, the line and the headings.
+            songs: name + 3 + u16::from(is_airy),
+        }
+    }
+
+    /// Rows for a record with so many songs.
+    fn height(&self, songs: usize) -> i32 {
+        i32::from(self.sleeve.max(self.songs + songs as u16) + 2 * self.pad)
+    }
+}
+
+/// The rows for the open record and those after it, up to `room` of them. It
+/// ends with a record, unless there is a whole sleeve of the next.
+pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
+    if app.browser.search.is_some() || app.browser.records().is_empty() {
+        return room;
+    }
+    let shape = Shape::of(style, app.large_text);
+    let room = i32::from(room);
+    let mut rows = 0;
+    for songs in app.browser.records().iter().skip(app.browser.open_record()) {
+        let top = if rows > 0 { rows + 1 } else { 0 };
+        rows = match top + shape.height(songs.len()) {
+            end if end <= room => end,
+            _ if top == 0 || room - top >= shape.height(0) => return room as u16,
+            _ => break,
+        };
+    }
+    rows as u16
+}
+
+/// How far the page of records has been scrolled.
+#[derive(Default)]
+pub struct Page {
+    top: i32,
+    open: Option<usize>,
+}
+
+impl Page {
+    pub fn draw(&mut self, c: &mut Canvas, app: &App, style: &PaneStyle, spot: &Spot) {
+        let area = spot.area;
+        let shape = Shape::of(style, c.large_text);
+        let records = app.browser.records();
+        if records.is_empty() {
+            return;
+        }
+        let open = app.browser.open_record();
+        // Rows from the first record to each of them, with a free one between.
+        let mut tops = vec![0];
+        for songs in records {
+            tops.push(tops[tops.len() - 1] + shape.height(songs.len()) + 1);
+        }
+        let row = app.browser.at() - records[open].start;
+        let cursor = i32::from(shape.pad + shape.songs) + row as i32;
+        // One that the cursor did not walk into begins at the top.
+        // So does every one where the page ends with a record.
+        let is_far = self.open.replace(open).is_none_or(|before| before.abs_diff(open) > 1);
+        if is_far || spot.fits {
+            self.top = tops[open];
+        }
+        let place = (tops[open], shape.height(records[open].len()));
+        self.top = scroll(self.top, area.height.into(), place, cursor, tops[records.len()] - 1);
+        let (first, last) = (i32::from(area.y), i32::from(area.bottom()));
+        for (i, songs) in records.iter().enumerate() {
+            let y = first + tops[i] - self.top;
+            let room = if i == open { 1 } else { SCRAP };
+            if y + shape.height(songs.len()) > first && y + room <= last {
+                let record = Record {
+                    app,
+                    style,
+                    shape,
+                    songs: songs.clone(),
+                    is_open: i == open,
+                };
+                record.draw(c, Cells::of(area), y);
+            }
+        }
+    }
+}
+
+/// The first row to show: as near to the one before as the open record and its
+/// cursor allow.
+fn scroll(before: i32, room: i32, (top, height): (i32, i32), cursor: i32, end: i32) -> i32 {
+    let scrolled = if height > room {
+        // It does not fit: as much of it as possible, around the cursor.
+        let around = AROUND.min((room - 1) / 2).max(0);
+        let lowest = top + cursor + around + 1 - room;
+        let held = before.clamp(top, top + height - room);
+        held.clamp(lowest, (top + cursor - around).max(lowest))
+    } else if height * 2 > room {
+        // No other would show as a whole.
+        top
+    } else {
+        before.clamp(top + height - room, top)
+    };
+    scrolled.min(end - room).max(0)
+}
+
+struct Record<'a> {
+    app: &'a App,
+    style: &'a PaneStyle,
+    shape: Shape,
+    songs: Range<usize>,
+    /// The cursor is on it.
+    is_open: bool,
+}
+
+impl Record<'_> {
+    fn draw(&self, c: &mut Canvas, at: Cells, y: i32) {
+        let shape = &self.shape;
+        let Some(first) = self.app.browser.song(self.songs.start) else {
+            return;
+        };
+        let height = shape.height(self.songs.len());
+        if self.is_open {
+            c.fill(at, y, height as u16, Style::new().bg(c.colors.sheet()));
+        }
+        let accent = c.accent(first);
+        let top = y + i32::from(shape.pad);
+        let mut text = at.within(shape.side, shape.side);
+        let wide = c.sleeve_width(shape.sleeve);
+        // Beside a sleeve there has to be room for a title.
+        if shape.sleeve > 0 && text.width > wide * 2 {
+            // It stays in sight while a long list goes by.
+            let lowest = y + height - i32::from(shape.pad + shape.sleeve);
+            let held = top.max(i32::from(c.clip.y + shape.pad)).min(lowest);
+            c.sleeve(first, text.x, held, shape.sleeve, !self.is_open);
+            text = text.within(wide + shape.gap, 0);
+        }
+        let name = if self.is_open { c.colors.bright } else { c.colors.text };
+        c.large(text, top, title(&first.album), shape.name, bold(name));
+
+        let columns = columns(&self.style.columns, text);
+        let below = top + i32::from(shape.name);
+        let free = self.facts(c, &columns, text, below);
+        let artist = if self.is_open { accent.into() } else { c.colors.quiet };
+        c.text(free, below, &first.album_artist, artist);
+        self.line(c, text, below + 1, accent);
+        let rows = top + i32::from(shape.songs);
+        if self.is_open {
+            for (field, column) in &columns {
+                tell(c, *field, *column, rows - 1, field.heading(), c.colors.quiet);
+            }
+        }
+        for (y, song) in (rows..c.clip.bottom().into()).zip(self.songs.clone()) {
+            self.song(c, &columns, song, text, y, accent);
+        }
+        // What is left of it leads to its first song.
+        c.hit(at, y, height as u16, Hit::Song(self.songs.start));
+    }
+
+    /// What there is to say of all songs, each fact where the numbers of the
+    /// songs end. What is left of the row is for the artist.
+    fn facts(&self, c: &mut Canvas, columns: &[(Field, Cells)], text: Cells, y: i32) -> Cells {
+        let songs = || self.songs.clone().filter_map(|i| self.app.browser.song(i));
+        let years = songs().next().and_then(|song| song.year());
+        let facts = [
+            clock(songs().map(|song| song.secs).sum()),
+            counted(self.songs.len(), "song"),
+            years.map(|year| year.to_string()).unwrap_or_default(),
+        ];
+        let numbers = columns
+            .iter()
+            .rev()
+            .filter(|(field, _)| field.is_number() && *field != Field::No);
+        let mut free = text;
+        for (fact, (_, column)) in facts.iter().zip(numbers) {
+            c.at_right(*column, y, fact, c.colors.quiet);
+            let taken = width(fact) as u16 + 2;
+            free.width = (column.end() - text.x).saturating_sub(taken);
+        }
+        free
+    }
+
+    /// Every song as long as it is: lit as far as it has played, and brightest
+    /// where the cursor is.
+    fn line(&self, c: &mut Canvas, at: Cells, y: i32, accent: Color) {
+        let app = self.app;
+        let stretch = |i: usize| {
+            let song = app.browser.song(i)?;
+            let share = app.playback.position() / app.length().max(1.0);
+            Some(Stretch {
+                secs: song.secs,
+                color: if self.has_cursor(i) {
+                    c.colors.bright
+                } else {
+                    c.colors.line
+                },
+                lit: app.plays(song).then_some((share, accent)),
+            })
+        };
+        let stretches: Vec<Stretch> = self.songs.clone().filter_map(stretch).collect();
+        c.stretches(at, y, app.settings.symbols.line, &stretches);
+    }
+
+    fn has_cursor(&self, song: usize) -> bool {
+        self.is_open && song == self.app.browser.at() && self.app.browser.search.is_none()
+    }
+
+    fn song(&self, c: &mut Canvas, columns: &[(Field, Cells)], at: usize, text: Cells, y: i32, accent: Color) {
+        let Some(song) = self.app.browser.song(at) else {
+            return;
+        };
+        let ground = Cells {
+            x: text.x.saturating_sub(1),
+            width: text.width + 2,
+        };
+        let is_here = self.has_cursor(at);
+        let is_chosen = is_here && self.app.focus == Pane::Records;
+        let plays = self.app.plays(song);
+        let cursor = c.colors.cursor();
+        if is_here {
+            c.fill(ground, y, 1, if is_chosen { cursor } else { c.colors.resting() });
+        }
+        // Records that are not open lie a little further back.
+        let plain = match self.is_open {
+            true => c.colors.text,
+            false => blend(c.colors.text, c.colors.ground(), 0.12),
+        };
+        for (field, column) in columns {
+            let style = match field {
+                _ if is_chosen => cursor,
+                Field::Mark | Field::Title if plays => accent.into(),
+                Field::Title if is_here => c.colors.bright.into(),
+                Field::Title => plain.into(),
+                Field::Time if self.is_open => plain.into(),
+                _ => c.colors.quiet,
+            };
+            let is_loud = matches!(field, Field::Mark | Field::Title) && (is_here || plays);
+            let style = if is_loud { bold(style) } else { style };
+            let told = match field {
+                Field::Mark if plays => self.app.mark().to_string(),
+                field => fact(*field, song),
+            };
+            tell(c, *field, *column, y, &told, style);
+        }
+        c.hit(ground, y, 1, Hit::Song(at));
+    }
+}
+
+fn tell(c: &mut Canvas, field: Field, column: Cells, y: i32, text: &str, style: Style) {
+    if field.is_number() {
+        c.at_right(column, y, text, style);
+    } else {
+        c.text(column, y, text, style);
+    }
+}
+
+/// What is looked for, how many songs have it, and those songs. Below them the
+/// record of the one under the cursor, where there is room.
+pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
+    let Some(search) = &app.browser.search else { return };
+    let ground = Cells::of(area).within(1, 1);
+    let text = ground.within(1, 1);
+    let top = i32::from(area.y);
+    let shown = typed(search.text(), usize::from(text.width).saturating_sub(12));
+    c.text(text, top, "/", c.colors.quiet);
+    c.text(text.within(2, 0), top, shown, bold(c.colors.bright));
+    if app.typing.is_some() {
+        let x = text.x + 2 + width(shown) as u16;
+        c.f.set_cursor_position((x.min(area.right().saturating_sub(1)), area.y));
+    }
+    c.at_right(text, top, &search.found.len().to_string(), c.colors.quiet);
+
+    let room = usize::from(area.height).saturating_sub(2);
+    let first = (search.at + 1 + AROUND as usize).saturating_sub(room);
+    let first = first.min(search.found.len().saturating_sub(room));
+    let columns = columns(&style.found, text);
+    let words = search.words();
+    let rows = search.found.iter().enumerate().skip(first).take(room);
+    let mut y = top + 2;
+    for (row, song) in rows {
+        let Some(song) = app.browser.song(*song) else { continue };
+        let is_here = row == search.at;
+        let cursor = c.colors.cursor();
+        if is_here {
+            c.fill(ground, y, 1, cursor);
+        }
+        for (field, column) in &columns {
+            let style = match field {
+                _ if is_here => cursor,
+                Field::Title => c.colors.text.into(),
+                _ => c.colors.quiet,
+            };
+            let told = fact(*field, song);
+            if field.is_number() || is_here {
+                tell(c, *field, *column, y, &told, style);
+            } else {
+                let mark = style.fg(c.colors.accent(c.colors.now)).add_modifier(Modifier::BOLD);
+                let told = fit(&told, column.width.into());
+                c.line(*column, y, marked(&told, &words, style, mark));
+            }
+        }
+        c.hit(ground, y, 1, Hit::Found(row));
+        y += 1;
+    }
+
+    let shape = Shape::of(style, c.large_text);
+    let record = search
+        .hit()
+        .and_then(|song| app.browser.records().get(app.browser.record_of(song)));
+    let Some(songs) = record.cloned() else { return };
+    let place = i32::from(area.bottom()) - shape.height(songs.len());
+    if place > y {
+        let record = Record {
+            app,
+            style,
+            shape,
+            songs,
+            is_open: true,
+        };
+        record.draw(c, Cells::of(area), place);
+    }
+}
+
+/// Text with what a search finds of it picked out.
+fn marked<'a>(text: &'a str, words: &[String], style: Style, mark: Style) -> Line<'a> {
+    let letters = text::found(text, words).into_iter();
+    letters
+        .map(|(letter, is_hit)| Span::styled(letter, if is_hit { mark } else { style }))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_moves_only_as_far_as_it_has_to() {
+        // Records of 20 rows on a page of 60, the last of them ending at 200.
+        let page = |before, top| scroll(before, 60, (top, 20), 7, 200);
+        assert_eq!([page(0, 0), page(0, 40), page(0, 60), page(80, 60)], [0, 0, 20, 60]);
+        assert_eq!(page(0, 180), 140);
+        // With less room the open one stands at the top.
+        assert_eq!(scroll(0, 30, (60, 20), 7, 200), 60);
+        // One that is too long follows the cursor.
+        let long = |before, cursor| scroll(before, 30, (60, 80), cursor, 200);
+        assert_eq!(
+            [long(0, 7), long(60, 40), long(110, 40), long(0, 79)],
+            [60, 74, 97, 113]
+        );
+        // However little room there is.
+        assert_eq!(scroll(0, 1, (0, 80), 40, 200), 40);
+        assert_eq!(scroll(0, 0, (0, 80), 40, 200), 41);
+    }
+}

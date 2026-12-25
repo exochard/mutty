@@ -1,93 +1,115 @@
 //! Drawing. Each pane draws itself into the area the view gives it, and notes
 //! what a click there would mean.
 
-mod deck;
+mod canvas;
 mod help;
-mod lanes;
-mod list;
-mod sound;
+mod index;
+mod next;
+mod records;
+mod stage;
+mod table;
 
+use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
+use image::RgbaImage;
 use ratatui::Frame;
-use ratatui::layout::{Margin, Rect, Size};
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear};
-use ratatui_image::Image;
+use ratatui::widgets::Clear;
 
 use crate::app::{App, Hit, Typing};
-use crate::command::{Command, PaneMove, Side, Test};
-use crate::config::Accent;
+use crate::config::{self, Paint};
+use crate::cover::{Corner, Scene, Tint};
+use crate::gallery::{Cut, Gallery, Want};
 use crate::layout::Pane;
-use crate::library::Song;
-use crate::queue::Repeat;
-use crate::template::{Filled, Look, Slot};
-use crate::text::{clock, fit, found, rough, width};
+use crate::pictures::{Layer, Part, Pictures};
+use crate::text::width;
+use canvas::{Canvas, Cells};
 
-/// The theme with the colours of the cover worked out.
+/// The theme with the colours of the record that plays worked out.
 #[derive(Clone, Copy)]
 struct Colors {
     text: Color,
     bright: Color,
     quiet: Style,
     line: Color,
-    accent: Color,
-    glow: Color,
-    heading: Color,
+    accent: Paint,
     cursor: Color,
     panel: Color,
-    band: Color,
     error: Color,
-    background: Color,
+    background: Paint,
+    /// Of the record that plays.
+    now: Tint,
 }
 
 impl Colors {
-    fn of(app: &App) -> Self {
+    fn of(app: &App, now: Tint) -> Self {
         let t = &app.settings.theme;
-        let on_light = matches!(t.background, Color::Rgb(r, g, b) if u32::from(r) + u32::from(g) + u32::from(b) > 384);
-        let accent = |accent: Accent| match (accent, app.tint) {
-            (Accent::Fixed(color), _) => color,
-            (Accent::Cover, Some(tint)) => tint.color(on_light),
-            (Accent::Cover, None) => t.text,
-        };
         Colors {
             text: t.text,
             bright: t.bright,
-            quiet: t.quiet,
+            quiet: Style::new().fg(t.text).patch(t.quiet),
             line: t.line,
-            accent: accent(t.accent),
-            glow: accent(t.glow),
-            heading: t.heading,
+            accent: t.accent,
             cursor: t.cursor,
             panel: t.panel,
-            band: t.band,
             error: t.error,
             background: t.background,
+            now,
         }
+    }
+
+    /// What stands for a record: its name, its mark and its line.
+    fn accent(&self, record: Tint) -> Color {
+        match self.accent {
+            Paint::Fixed(color) => color,
+            Paint::Cover => record.accent(),
+        }
+    }
+
+    /// Around what plays, for colours that lean on it.
+    fn ground(&self) -> Color {
+        match self.background {
+            Paint::Fixed(color) => color,
+            Paint::Cover => self.now.ground(),
+        }
+    }
+
+    /// Below the record that is open.
+    fn sheet(&self) -> Color {
+        match self.background {
+            Paint::Fixed(color) => blend(color, self.text, 0.05),
+            Paint::Cover => self.now.sheet(),
+        }
+    }
+
+    /// Below the row that a list without the cursor stays on.
+    fn resting(&self) -> Style {
+        let raised = match self.background {
+            Paint::Fixed(color) => blend(color, self.text, 0.08),
+            Paint::Cover => self.now.raised(),
+        };
+        Style::new().bg(blend(raised, self.text, 0.08))
     }
 
     /// The row the keys act on. Without a colour to paint with, the terminal's
     /// own two change places.
     fn cursor(&self) -> Style {
+        let is_light = |r, g, b| u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 1280;
         match self.cursor {
+            Color::Rgb(r, g, b) if is_light(r, g, b) => Style::new().fg(Color::Black).bg(self.cursor),
             Color::Reset => Style::new().add_modifier(Modifier::REVERSED),
-            color => Style::new().bg(color),
-        }
-    }
-
-    /// The row that a list the cursor is not in stays on.
-    fn waiting(&self) -> Style {
-        match self.band {
-            Color::Reset => Style::new().fg(self.accent),
-            color => Style::new().bg(color),
+            _ => Style::new().fg(self.bright).bg(self.cursor),
         }
     }
 }
 
 /// A colour between two, 0 to 1 from the first to the second. The terminal's own
 /// colours are not known, so there it is the nearer one.
-fn blend(from: Color, to: Color, place: f32) -> Color {
+pub fn blend(from: Color, to: Color, place: f32) -> Color {
     match (from, to) {
         (Color::Rgb(r, g, b), Color::Rgb(r2, g2, b2)) => {
             let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * place).round() as u8;
@@ -98,22 +120,17 @@ fn blend(from: Color, to: Color, place: f32) -> Color {
     }
 }
 
-/// Text with what a search finds of it picked out.
-fn marked<'a>(colors: &Colors, text: &'a str, words: &[String], style: Style) -> Line<'a> {
-    let letters = found(text, words).into_iter();
-    let hit_style = style.fg(colors.bright).add_modifier(Modifier::UNDERLINED);
-    let span = |(letter, hit)| Span::styled(letter, if hit { hit_style } else { style });
-    letters.map(span).collect()
-}
-
 fn bold(style: impl Into<Style>) -> Style {
     style.into().add_modifier(Modifier::BOLD)
 }
 
-/// Against the right edge. Styled as words: the style of a line would also change
-/// what stands before it.
-fn at_right(f: &mut Frame, text: impl Into<Span<'static>>, area: Rect) {
-    f.render_widget(Line::from(text.into()).right_aligned(), area);
+/// How many rows a list needs where the lists have so many to share.
+pub fn rows(app: &App, pane: Pane, name: &str, room: u16) -> u16 {
+    let queue = next::rows(&app.queue).min(room / 2);
+    match pane {
+        Pane::Records => records::rows(app, app.settings.pane(name), room - queue),
+        _ => queue,
+    }
 }
 
 fn row(area: Rect, y: u16) -> Rect {
@@ -122,29 +139,39 @@ fn row(area: Rect, y: u16) -> Rect {
 }
 
 /// What stays between drawings.
-#[derive(Default)]
 pub struct Screen {
-    meters: sound::Falling,
-    spectrum: sound::Falling,
-    notes: sound::Notes,
-    lanes: lanes::Scroll,
-    /// When the cursor will have rested long enough on a song to draw its wave.
+    pictures: Pictures,
+    gallery: Gallery,
+    wave: stage::Wave,
+    records: records::Page,
+    /// The scene that shows, which stays until the next one has been made.
+    scene: Option<(Scene, Arc<RgbaImage>)>,
+    now: Tint,
+    area: Rect,
+    /// When the cursor will have rested long enough on a song to hear it out.
     rest: Option<Duration>,
 }
 
 impl Screen {
+    pub fn new(pictures: Pictures, gallery: Gallery) -> Self {
+        Screen {
+            pictures,
+            gallery,
+            wave: stage::Wave::default(),
+            records: records::Page::default(),
+            scene: None,
+            now: Tint::LAMP,
+            area: Rect::ZERO,
+            rest: None,
+        }
+    }
+
     /// How long the picture stays true by itself; `None` until told otherwise.
     pub fn next_change(&self, app: &App) -> Option<Duration> {
-        let running = app.playback.is_running();
-        let second = running.then(|| Duration::from_secs_f64(1.0 - app.playback.position().fract() + 0.01));
-        // A wave that is still being measured grows.
-        let measuring = app.analysis.as_ref().is_some_and(|a| !a.is_done());
+        let second = || Duration::from_secs_f64(1.0 - app.playback.position().fract() + 0.01);
         [
-            self.meters.next_change(running),
-            self.spectrum.next_change(running),
-            self.notes.now.next_change(running),
-            second,
-            measuring.then_some(sound::GROWTH),
+            app.playback.is_running().then(second),
+            self.wave.next_change(app),
             self.rest,
             app.message_left(),
         ]
@@ -153,396 +180,263 @@ impl Screen {
         .min()
     }
 
+    /// Bring the pictures to where the last drawing wants them.
+    pub fn hang(&mut self, out: &mut impl io::Write) -> io::Result<()> {
+        self.pictures.hang(out)
+    }
+
+    /// The terminal has dropped its pictures.
+    pub fn forget(&mut self) {
+        self.pictures.forget();
+    }
+
+    /// Read every cover again.
+    pub fn read_covers(&mut self) {
+        self.gallery.forget();
+    }
+
     pub fn draw(&mut self, f: &mut Frame, app: &mut App) {
         // Between readings the clock is ours; once a second it is set right.
         if app.playback.is_running() && app.position_age().is_some_and(|age| age.as_secs() >= 1) {
             app.read_position();
         }
         let area = f.area();
+        if std::mem::replace(&mut self.area, area) != area {
+            // A window that changes its size is cleared, pictures and all.
+            self.pictures.forget();
+        }
+        self.pictures.set_way(app.settings.pictures);
+        app.cell = self.pictures.cell();
         app.screen = area;
-        app.placed = app.place(app.tab, &app.hidden);
-        app.hits.clear();
+        app.placed = app.place(app.tab, &app.hidden, Some(app.focus));
         app.settle_focus();
         self.rest = app.tend_wave();
-        // The accent can come from a cover that this view does not show.
-        let cover_area = (app.placed.panes.iter())
-            .find(|(p, _)| *p == Pane::Cover)
-            .map(|(_, r)| r.as_size());
-        let theme = &app.settings.theme;
-        if cover_area.is_some() || [theme.accent, theme.glow].contains(&Accent::Cover) {
-            app.want_cover(cover_area.unwrap_or(Size::ZERO));
-        }
 
-        let colors = Colors::of(app);
-        f.buffer_mut()
-            .set_style(area, Style::new().fg(colors.text).bg(colors.background));
-        for moving in [&mut self.meters, &mut self.spectrum, &mut self.notes.now] {
-            moving.shows = false;
+        let subject = app.subject().cloned();
+        let mut wants = Vec::new();
+        if let Some(song) = &subject {
+            self.now = self.gallery.tint(&song.record()).unwrap_or(self.now);
         }
-        // Without any song there is one thing to say, and nothing to list.
-        let nothing = app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty();
-        for panel in app.placed.panels.iter().filter(|_| !nothing) {
-            f.buffer_mut().set_style(*panel, Style::new().bg(colors.panel));
-        }
-        let help = app.help.is_some().then(|| help::Page::new(app, &colors, area));
-        let mut spare = Rect::ZERO;
-        for (pane, area) in app.placed.panes.clone() {
-            match pane {
-                Pane::Tabs => tabs(f, app, &colors, area),
-                Pane::Line => line(f, app, &colors, area),
-                _ if nothing => spare = if spare.is_empty() { area } else { spare.union(area) },
-                Pane::Places | Pane::Artists | Pane::Albums | Pane::Songs | Pane::Queue => {
-                    list::draw(f, app, &colors, pane, area);
-                }
-                Pane::Lanes => self.lanes.draw(f, app, &colors, area),
-                Pane::Info => list::info(f, app, &colors, area),
-                Pane::Title => deck::title(f, app, &colors, area),
-                Pane::Clock => deck::clock(f, app, &colors, area),
-                Pane::Wave => sound::wave(f, app, &colors, area),
-                Pane::Output => sound::output(f, app, &mut self.meters, &colors, area),
-                Pane::Notes => self.notes.draw(f, app, &colors, area),
-                Pane::Spectrum => sound::spectrum(f, app, &mut self.spectrum, &colors, area),
-                Pane::Cover => cover(f, app, &colors, area),
+        let colors = Colors::of(app, self.now);
+        // Pictures only show below cells without a ground of their own.
+        let ground = match colors.background {
+            Paint::Fixed(color) if !self.pictures.are_placed() => color,
+            _ => Color::Reset,
+        };
+        f.buffer_mut().set_style(area, Style::new().fg(colors.text).bg(ground));
+        if let Some(song) = &subject {
+            let scene = self.scene(app, area);
+            let record = song.record();
+            let made = self.gallery.picture(&record, &Cut::Scene(scene));
+            wants.push(Want {
+                record,
+                song: song.path.clone(),
+                cut: Some(Cut::Scene(scene)),
+            });
+            if let Some(made) = made {
+                self.scene = Some((scene, made));
+            }
+            if let Some((_, picture)) = self.scene.as_ref().filter(|(shown, _)| *shown == scene) {
+                let whole = Part {
+                    width: scene.width,
+                    height: scene.height,
+                    ..Part::default()
+                };
+                self.pictures.lay(f.buffer_mut(), picture, (0, 0), whole, Layer::Ground);
             }
         }
-        if nothing {
-            list::nothing(f, app, &colors, spare);
-        } else {
-            deck::wire(f, app, &colors);
+
+        let mut hits = Vec::new();
+        let mut canvas = Canvas {
+            f,
+            pictures: &mut self.pictures,
+            gallery: &self.gallery,
+            wants: &mut wants,
+            hits: &mut hits,
+            colors,
+            large_text: app.large_text,
+            clip: area,
+        };
+        // Without any song there is one thing to say, and nothing to list.
+        let nothing = app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty();
+        let search = app.browser.search.is_some();
+        for spot in &app.placed.0.clone() {
+            let style = app.settings.pane(&spot.name).clone();
+            canvas.clip = spot.area;
+            match spot.pane {
+                Pane::Tabs => tabs(&mut canvas, app, spot.area),
+                Pane::Line => line(&mut canvas, app, spot.area),
+                Pane::Records if nothing => no_music(&mut canvas, app, spot.area),
+                Pane::Cover => {}
+                _ if nothing => {}
+                Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
+                Pane::Wave => self.wave.draw(&mut canvas, app, &style, spot.area),
+                Pane::Index => index::draw(&mut canvas, app, &style, spot.area),
+                Pane::Records if search => records::found(&mut canvas, app, &style, spot.area),
+                Pane::Records => self.records.draw(&mut canvas, app, &style, spot),
+                Pane::Queue => next::draw(&mut canvas, app, &style, spot.area),
+            }
         }
-        if let Some(page) = help {
-            page.draw(f, app, &colors);
-        }
+        canvas.clip = area;
         // Typing must show even in a view that leaves no room for it.
-        let has_line = app.placed.panes.iter().any(|(p, _)| *p == Pane::Line);
-        if !has_line && (app.typing.is_some() || app.message.is_some()) && area.height > 0 {
+        let has_line = app.placed.area(Pane::Line).is_some();
+        if !has_line && area.height > 0 && (is_typing_below(app) || app.message.is_some()) {
             let last = row(area, area.height - 1);
-            f.render_widget(Clear, last);
-            line(f, app, &colors, last);
+            canvas.f.render_widget(Clear, last);
+            line(&mut canvas, app, last);
+        }
+        if app.help.is_some() {
+            help::draw(&mut canvas, app, area);
+        }
+        // Where the next record will be, before it plays.
+        let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
+        if let (Some(song), Some(scene)) = (next, subject.map(|_| self.scene(app, area))) {
+            wants.push(Want {
+                record: song.record(),
+                song: song.path.clone(),
+                cut: Some(Cut::Scene(scene)),
+            });
+        }
+        // Songs of one record can carry different covers. Which of them is the
+        // first is not known before the songs are.
+        if !app.browser.is_empty() || app.reading.is_empty() {
+            for want in &mut wants {
+                if let Some(first) = app.browser.first_song(&want.record) {
+                    want.song = first.to_path_buf();
+                }
+            }
+            self.gallery.want(wants);
+        }
+        app.hits = hits;
+    }
+
+    /// The window with the sleeve where the view has a place for it.
+    fn scene(&self, app: &App, window: Rect) -> Scene {
+        let cell = self.pictures.cell();
+        let [wide, high] = [cell.width, cell.height].map(u32::from);
+        let corner = |area: Rect| Corner {
+            x: u32::from(area.x) * wide,
+            y: u32::from(area.y) * high,
+            side: u32::from(area.width) * wide,
+            height: u32::from(area.height) * high,
+        };
+        Scene {
+            width: u32::from(window.width) * wide,
+            height: u32::from(window.height) * high,
+            shaded: app.settings.theme.background == Paint::Cover,
+            sleeve: app.placed.area(Pane::Cover).map(corner),
+            grain: self.pictures.are_placed(),
         }
     }
 }
 
-fn tabs(f: &mut Frame, app: &mut App, colors: &Colors, area: Rect) {
-    let mut x = area.x;
+/// Whether something is typed that belongs into the last line. A search has its
+/// own above what it finds, as long as that shows.
+fn is_typing_below(app: &App) -> bool {
+    match app.typing {
+        Some((Typing::Search, _)) => app.placed.area(Pane::Records).is_none(),
+        Some((Typing::Command, _)) => true,
+        None => false,
+    }
+}
+
+fn tabs(c: &mut Canvas, app: &App, area: Rect) {
+    let mut at = Cells::of(area);
     for (i, name) in app.settings.tabs.iter().enumerate() {
         let style = if i == app.tab {
-            bold(colors.bright)
+            bold(c.colors.bright)
         } else {
-            colors.quiet
+            c.colors.quiet
         };
         let mut letters = name.chars();
-        let name: String = letters
-            .next()
-            .map(|c| c.to_uppercase().chain(letters).collect())
-            .unwrap_or_default();
-        let label = Line::styled(format!("{} {name}", i + 1), style);
-        let place = Rect {
-            x,
-            width: label.width() as u16,
-            ..row(area, 0)
-        }
-        .intersection(area);
-        x = x.saturating_add(label.width() as u16 + 3);
-        app.hits.push((place, Hit::Tab(i)));
-        f.render_widget(label, place);
+        let first = letters.next().map(|c| c.to_uppercase().chain(letters).collect());
+        let label = format!("{} {}", i + 1, first.unwrap_or_else(String::new));
+        let wide = width(&label) as u16;
+        let place = Cells {
+            width: wide.min(at.width),
+            ..at
+        };
+        c.text(place, area.y.into(), &label, style);
+        c.hit(place, area.y.into(), 1, Hit::Tab(i));
+        at = at.within(wide + 3, 0);
     }
-}
-
-fn songs(count: usize) -> String {
-    counted(count, "song")
 }
 
 fn counted(count: usize, of: &str) -> String {
     format!("{count} {of}{}", if count == 1 { "" } else { "s" })
 }
 
-fn cover(f: &mut Frame, app: &App, colors: &Colors, area: Rect) {
-    let middle = |size: Size| {
-        let place = Rect {
-            x: area.x + area.width.saturating_sub(size.width) / 2,
-            y: area.y + area.height.saturating_sub(size.height) / 2,
-            width: size.width,
-            height: size.height,
-        };
-        place.intersection(area)
-    };
-    if let Some(picture) = &app.cover {
-        return f.render_widget(Image::new(picture), middle(picture.size()));
-    }
-    let Some(song) = app.subject().filter(|_| app.coverless) else {
-        return;
-    };
-    // A plain sleeve: as large as a square cover, with what would be on it.
-    let (wide, tall) = (
-        u32::from(app.display.cell.width.max(1)),
-        u32::from(app.display.cell.height.max(1)),
-    );
-    let width = area.width.min((u32::from(area.height) * tall).div_ceil(wide) as u16);
-    let height = area.height.min((u32::from(width) * wide).div_ceil(tall) as u16);
-    let sleeve = middle(Size::new(width, height));
-    f.render_widget(Block::bordered().border_style(colors.line), sleeve);
-    let inside = sleeve.inner(Margin::new(2, 1));
-    let room = usize::from(inside.width);
-    let album = Line::styled(fit(&song.album, room), bold(colors.text));
-    f.render_widget(album, row(inside, 0));
-    let artist = Line::styled(fit(&song.album_artist, room), colors.quiet);
-    f.render_widget(artist, row(inside, 1));
-}
-
-fn slot(app: &App, slot: Slot) -> String {
-    let Some(song) = app.subject() else {
-        return if slot == Slot::Volume {
-            format!("{:.0}%", app.volume)
-        } else {
-            String::new()
-        };
-    };
-    let p = &app.playback;
-    match slot {
-        Slot::Title => song.title.clone(),
-        Slot::Artist => song.artist.clone(),
-        Slot::Album => song.album.clone(),
-        Slot::Year => year(song),
-        // As mpv decodes it, which a file's name does not always tell.
-        Slot::Format if p.is_playing() && p.sample_rate > 0.0 => {
-            let codec = p.codec.split('_').next().unwrap_or_default().to_uppercase();
-            format!("{codec} {} kHz", p.sample_rate / 1000.0)
-        }
-        Slot::Format => song.format.clone(),
-        Slot::State => {
-            let playing = p.is_playing();
-            let states = [
-                (!playing, "stopped"),
-                (playing && p.paused, "paused"),
-                (app.muted, "muted"),
-            ];
-            let on: Vec<&str> = states.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
-            on.join("  ")
-        }
-        Slot::Elapsed => clock(p.position()),
-        Slot::Length => clock(app.length()),
-        Slot::Left => clock(app.length() - p.position()),
-        Slot::Volume => format!("{:.0}%", app.volume),
-        Slot::Shuffle if app.queue.shuffled => app.settings.symbols.shuffle.clone(),
-        Slot::Shuffle => String::new(),
-        Slot::Repeat => match app.queue.repeat {
-            Repeat::Off => String::new(),
-            Repeat::All => app.settings.symbols.repeat.clone(),
-            Repeat::One => app.settings.symbols.repeat_one.clone(),
-        },
-        Slot::Number => app
-            .queue
-            .at()
-            .map(|at| format!("{}/{}", at + 1, app.queue.len()))
-            .unwrap_or_default(),
-    }
-}
-
-fn year(song: &Song) -> String {
-    song.year().map(|y| y.to_string()).unwrap_or_default()
-}
-
-fn styled(colors: &Colors, text: Filled) -> Line<'static> {
-    let style = |look: Look| {
-        let base = match look {
-            Look { accent: true, .. } => colors.accent.into(),
-            Look { quiet: true, .. } => colors.quiet,
-            Look { bold: true, .. } => colors.bright.into(),
-            _ => colors.text.into(),
-        };
-        if look.bold { bold(base) } else { base }
-    };
-    text.into_iter()
-        .map(|(look, text)| Span::styled(text, style(look)))
-        .collect()
-}
-
-/// The left side gives way when both do not fit.
-fn two_sided(f: &mut Frame, left: Line, right: Line, area: Rect) {
-    let taken = (right.width() as u16).min(area.width);
-    let gap = if taken > 0 { 2 } else { 0 };
-    let width = area.width.saturating_sub(taken + gap);
-    f.render_widget(left, Rect { width, ..area });
-    let x = area.right() - taken;
-    f.render_widget(
-        right,
-        Rect {
-            x,
-            width: taken,
-            ..area
-        },
-    );
-}
-
-/// The last line: what is being typed, else news, else what is listed and the
-/// keys to know.
-fn line(f: &mut Frame, app: &App, colors: &Colors, area: Rect) {
-    let area = row(area, 0);
-    if let Some((kind, text)) = &app.typing {
-        return typing(f, app, colors, *kind, text, area);
+/// The last line: what is being typed, else news, else how far reading has come.
+fn line(c: &mut Canvas, app: &App, area: Rect) {
+    let (at, y) = (Cells::of(area), area.y.into());
+    if let Some((kind, text)) = app.typing.as_ref().filter(|_| is_typing_below(app)) {
+        return typing(c, app, *kind, text, area);
     }
     if let Some(message) = &app.message {
-        let color = if message.is_error { colors.error } else { colors.text };
-        return f.render_widget(Line::styled(fit(&message.text, area.width.into()), color), area);
+        let color = if message.is_error {
+            c.colors.error
+        } else {
+            c.colors.bright
+        };
+        return c.text(at, y, &message.text, color);
     }
-    let (left, mut right) = (listed(app, colors), Vec::new());
-    // The last hints matter most, so the first give way.
-    let mut room = usize::from(area.width).saturating_sub(left.width());
-    for (commands, label) in hints(app).iter().rev() {
-        let key = |wanted: &Test| Some(app.settings.keys.bound(wanted).into_iter().next()?.0);
-        let keys: Vec<String> = commands.iter().filter_map(key).collect();
-        let keys = keys.join(" ");
-        let used = width(&keys) + 1 + width(label) + 3;
-        if keys.is_empty() {
-            continue;
-        }
-        if used > room {
-            break;
-        }
-        room -= used;
-        right.insert(0, Span::styled(format!(" {label}"), colors.quiet));
-        right.insert(0, Span::styled(format!("   {keys}"), colors.text));
-    }
-    f.render_widget(left, area);
-    f.render_widget(Line::from(right).right_aligned(), area);
-}
-
-fn matches(app: &App) -> String {
-    format!("{} of {}", app.browser.song_rows(), songs(app.browser.songs_here()))
-}
-
-/// What the lists hold: how far reading has come, what was found, or all of it.
-fn listed(app: &App, colors: &Colors) -> Line<'static> {
     let (read, all) = app.reading.values().fold((0, 0), |sum, (r, a)| (sum.0 + r, sum.1 + a));
-    let quiet = |text: String| Line::styled(text, colors.quiet);
-    let search = app.browser.search();
-    if !search.is_empty() {
-        return Line::from_iter([
-            Span::styled("/", colors.accent),
-            Span::styled(format!("{search}   "), colors.text),
-            Span::styled(matches(app), colors.quiet),
-        ]);
-    }
     if !app.reading.is_empty() && read > 0 {
-        return quiet(format!("Reading {read} of {}", songs(all)));
+        c.text(
+            at,
+            y,
+            &format!("Reading {read} of {}", counted(all, "song")),
+            c.colors.quiet,
+        );
+    } else if !app.reading.is_empty() && all == 0 {
+        // Without a new file there is nothing to wait for.
+        c.text(at, y, "Reading", c.colors.quiet);
     }
-    // Without a new file there is nothing to wait for.
-    if !app.reading.is_empty() && all == 0 {
-        return quiet("Reading".to_string());
-    }
-    if app.browser.song_rows() == 0 {
-        return Line::default();
-    }
-    quiet(format!(
-        "{}   {}   {}",
-        songs(app.browser.song_rows()),
-        counted(app.browser.song_albums().count(), "album"),
-        rough(app.browser.songs().map(|s| s.secs).sum()),
-    ))
 }
 
-fn typing(f: &mut Frame, app: &App, colors: &Colors, kind: Typing, text: &str, area: Rect) {
-    let (sign, rest, found) = match kind {
-        Typing::Search if text.is_empty() => ("/", String::new(), String::new()),
-        Typing::Search => ("/", String::new(), matches(app)),
-        Typing::Command => {
-            let line = app.completion(text);
-            let rest = line.map(|l| l[text.trim_start().len()..].to_string());
-            (":", rest.unwrap_or_default(), String::new())
-        }
-    };
-    // A long line shows its end, where the typing happens.
-    let room = usize::from(area.width).saturating_sub(2);
+/// The end of a text that is typed, which is where the typing happens.
+fn typed(text: &str, room: usize) -> &str {
     let mut shown = text;
     while width(shown) > room {
         shown = shown.split_at(shown.chars().next().map_or(0, char::len_utf8)).1;
     }
-    let x = (1 + width(shown) as u16).min(area.width.saturating_sub(1));
-    let line = Line::from_iter([
-        Span::styled(sign, colors.accent),
-        Span::styled(shown.to_string(), colors.text),
-        Span::styled(rest, colors.quiet),
-    ]);
-    let mut right = vec![Span::styled(found, colors.quiet)];
-    let keys: &[_] = match kind {
-        Typing::Search => &[("enter", "keep"), ("esc", "clear")],
-        Typing::Command => &[("tab", "complete"), ("enter", "run"), ("esc", "cancel")],
-    };
-    for (key, does) in keys {
-        right.push(Span::styled(format!("   {key}"), colors.text));
-        right.push(Span::styled(format!(" {does}"), colors.quiet));
-    }
-    while Line::from(right.clone()).width() + line.width() + 2 > area.width.into() && right.pop().is_some() {}
-    f.render_widget(Line::from(right).right_aligned(), area);
-    f.render_widget(line, area);
-    f.set_cursor_position((area.x + x, area.y));
+    shown
 }
 
-/// Commands that share one word on the last line, each with its first key.
-type Hint = (&'static [Test], &'static str);
-
-const PLAY: Hint = (&[|c| matches!(c, Command::Play)], "play");
-const PAUSE: Hint = (&[|c| matches!(c, Command::Pause)], "pause");
-const GO_ON: Hint = (PAUSE.0, "play");
-const ADD: Hint = (&[|c| matches!(c, Command::Add)], "add");
-const REMOVE: Hint = (&[|c| matches!(c, Command::Remove)], "remove");
-const MOVE: Hint = (
-    &[|c| matches!(c, Command::Move(1..)), |c| matches!(c, Command::Move(..0))],
-    "move",
-);
-const SIDEBAR: Hint = (
-    &[|c| matches!(c, Command::Toggle(name) if name == "sidebar")],
-    "sidebar",
-);
-const SEARCH: Hint = (&[|c| matches!(c, Command::Search)], "search");
-const CLEAR: Hint = (&[|c| matches!(c, Command::Back)], "clear");
-const MORE: Hint = (
-    &[|c| matches!(c, Command::Rows(1..)), |c| matches!(c, Command::Rows(..0))],
-    "more",
-);
-const LISTS: Hint = (
-    &[
-        |c| matches!(c, Command::Pane(PaneMove::To(Side::Left))),
-        |c| matches!(c, Command::Pane(PaneMove::To(Side::Right))),
-    ],
-    "lists",
-);
-const CLOSE: Hint = (CLEAR.0, "close");
-const KEYS: Hint = (&[|c| matches!(c, Command::Help)], "keys");
-const QUIT: Hint = (&[|c| matches!(c, Command::Quit)], "quit");
-
-fn hints(app: &App) -> Vec<Hint> {
-    if app.help.is_some() {
-        return if app.help_goes_on {
-            vec![MORE, CLOSE]
-        } else {
-            vec![CLOSE]
-        };
-    }
-    if app.browser.is_empty() && app.queue.len() == 0 {
-        return vec![KEYS, QUIT];
-    }
-    if !app.browser.search().is_empty() {
-        return vec![PLAY, ADD, CLEAR, KEYS];
-    }
-    if app.browser.song_rows() == 0 && app.queue.len() == 0 {
-        return vec![LISTS, KEYS, QUIT];
-    }
-    let mut hints = match app.playback.is_playing() {
-        true if app.playback.paused => vec![GO_ON],
-        true => vec![PAUSE],
-        false => vec![PLAY],
+fn typing(c: &mut Canvas, app: &App, kind: Typing, text: &str, area: Rect) {
+    let (sign, rest) = match kind {
+        Typing::Search => ("/", None),
+        Typing::Command => (":", app.completion(text)),
     };
-    match app.focus {
-        Pane::Queue => hints.extend([REMOVE, MOVE]),
-        _ => hints.push(ADD),
+    let rest = rest.map(|line| line[text.trim_start().len()..].to_string());
+    let shown = typed(text, usize::from(area.width).saturating_sub(2));
+    let x = (1 + width(shown) as u16).min(area.width.saturating_sub(1));
+    let line = Line::from_iter([
+        Span::styled(sign, c.colors.quiet),
+        Span::styled(shown.to_string(), c.colors.bright),
+        Span::styled(rest.unwrap_or_default(), c.colors.quiet),
+    ]);
+    c.line(Cells::of(area), area.y.into(), line);
+    c.f.set_cursor_position((area.x + x, area.y));
+}
+
+/// What stands in place of the lists while there is no song at all.
+fn no_music(c: &mut Canvas, app: &App, area: Rect) {
+    let area = area.inner(Margin::new(1.min(area.width / 4), 1.min(area.height / 8)));
+    let folders: Vec<String> = app.browser.open_folders().map(config::short).collect();
+    let settings = config::short(&config::path());
+    let lines = [
+        (format!("No songs in {}", folders.join(", ")), bold(c.colors.text)),
+        (String::new(), Style::new()),
+        (format!("Name your music folder in {settings}:"), c.colors.quiet),
+        ("folders = [\"~/Songs\"]".to_string(), c.colors.text.into()),
+        (String::new(), Style::new()),
+        ("Or open one from the shell:".to_string(), c.colors.quiet),
+        ("mutty FOLDER".to_string(), c.colors.text.into()),
+    ];
+    for (y, (text, style)) in (i32::from(area.y)..).zip(lines) {
+        c.text(Cells::of(area), y, &text, style);
     }
-    if app.toggled("sidebar").is_some() {
-        hints.push(SIDEBAR);
-    }
-    hints.extend([SEARCH, KEYS]);
-    hints
 }
 
 #[cfg(test)]
@@ -555,5 +449,13 @@ mod tests {
         assert_eq!(blend(black, warm, 0.5), Color::Rgb(100, 50, 25));
         assert_eq!(blend(black, Color::Blue, 0.4), black);
         assert_eq!(blend(Color::Reset, warm, 0.6), warm);
+    }
+
+    #[test]
+    fn a_long_text_shows_where_it_is_typed() {
+        assert_eq!(
+            (typed("abcdef", 3), typed("ab", 3), typed("デス", 3)),
+            ("def", "ab", "ス")
+        );
     }
 }
