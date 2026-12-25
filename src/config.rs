@@ -633,11 +633,8 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         );
     }
     let extras = EXTRAS.iter().map(|pane| pane.name().to_string());
-    let hide = file
-        .hide
-        .into_iter()
-        .chain(extras.filter(|name| !file.show.contains(name)))
-        .collect();
+    let hidden = file.hide.into_iter().chain(extras);
+    let hide = hidden.filter(|name| !file.show.contains(name)).collect();
     let is_drawn = |name: &str| views.contains(name) || parts.contains(name) || Pane::named(name).is_some();
     let keys = Keys::parse(&file.keys)?;
     for (key, command) in &keys.0 {
@@ -746,7 +743,7 @@ mod tests {
         let hidden = |text: &str| Vec::from_iter(parse("config.toml", text, None).unwrap().hide);
         assert_eq!(hidden(""), ["notes"]);
         assert_eq!(hidden("hide = [\"index\"]"), ["index", "notes"]);
-        assert_eq!(hidden("hide = [\"index\"]\nshow = [\"notes\"]"), ["index"]);
+        assert_eq!(hidden("hide = [\"index\", \"notes\"]\nshow = [\"notes\"]"), ["index"]);
     }
 
     #[test]

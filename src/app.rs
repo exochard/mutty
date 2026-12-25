@@ -1,6 +1,6 @@
 //! All state, and what every key, click and report does to it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -455,10 +455,13 @@ impl App {
             }
             ScanNews::Songs(songs) => {
                 self.reading.remove(&scanned.folder);
-                let is_there = |song: &Song| songs.iter().any(|there| there.path == song.path);
-                self.marked
-                    .retain(|song| !song.path.starts_with(&scanned.folder) || is_there(song));
-                self.folders.insert(scanned.folder, songs);
+                self.folders.insert(scanned.folder.clone(), songs);
+                if !self.marked.is_empty() {
+                    let there: HashSet<&Path> = paths(self.folders.values().flatten());
+                    let is_there = |song: &Song| there.contains(song.path.as_path());
+                    self.marked
+                        .retain(|song| !song.path.starts_with(&scanned.folder) || is_there(song));
+                }
                 self.show_folders();
             }
             ScanNews::Failed(why) => {
@@ -759,11 +762,17 @@ impl App {
         let before = self.queue.clone();
         let result = change(&mut self.queue);
         self.follow();
-        let is_kept = moved.is_some() && self.before.last().is_some_and(|before| before.moved == moved);
-        if !is_kept && !self.queue.is_like(&before) {
-            self.keep(before, Sound::Same, told);
-            if let Some(before) = self.before.last_mut() {
-                before.moved = moved;
+        let last = self.before.last().filter(|last| moved.is_some() && last.moved == moved);
+        match last.map(|last| self.queue.is_like(&last.queue)) {
+            // Moved back to where it was.
+            Some(true) => drop(self.before.pop()),
+            Some(false) => {}
+            None if self.queue.is_like(&before) => {}
+            None => {
+                self.keep(before, Sound::Same, told);
+                if let Some(before) = self.before.last_mut() {
+                    before.moved = moved;
+                }
             }
         }
         result
@@ -787,9 +796,12 @@ impl App {
             return self.say("Nothing to undo");
         };
         self.catch_up();
+        if let Some(earlier) = self.before.last_mut() {
+            earlier.moved = None;
+        }
         match before.sound {
             Sound::Same => {
-                self.queue.restore_around(before.queue);
+                self.queue.restore_around(before.queue, self.playback.is_playing());
                 self.follow();
             }
             Sound::Began => {
@@ -827,6 +839,7 @@ impl App {
     /// Play the row under the cursor. A song of a list is followed by the rest
     /// of it, and one that was found by the rest of the list it stands in.
     fn play_row(&mut self) {
+        self.catch_up();
         if self.browser.search.is_some() {
             self.end_search(true);
         }
@@ -933,14 +946,17 @@ impl App {
         let marked = std::mem::take(&mut self.marked);
         let (songs, _) = self.chosen(scope);
         self.marked = marked;
-        let is_marked = |marked: &[Arc<Song>], song: &Song| marked.iter().any(|m| m.path == song.path);
-        let news: Vec<_> = songs
-            .iter()
-            .filter(|song| !is_marked(&self.marked, song))
-            .cloned()
-            .collect();
+        let mut marked = paths(&self.marked);
+        let mut news = Vec::new();
+        for song in &songs {
+            // One that is queued twice is marked once.
+            if marked.insert(&song.path) {
+                news.push(song.clone());
+            }
+        }
         if news.is_empty() {
-            self.marked.retain(|song| !is_marked(&songs, song));
+            let songs = paths(&songs);
+            self.marked.retain(|song| !songs.contains(song.path.as_path()));
         } else {
             self.marked.extend(news);
         }
@@ -1280,8 +1296,7 @@ impl App {
 
     /// Keep the cursor in a list that is on screen, and out of one that is not.
     pub fn settle_focus(&mut self) {
-        let lists = self.placed.lists().map(|spot| spot.pane);
-        let lists: Vec<Pane> = lists.filter(|pane| self.has_rows(*pane)).collect();
+        let lists: Vec<Pane> = self.placed.lists().map(|spot| spot.pane).collect();
         if !lists.contains(&self.focus) {
             let records = lists.iter().find(|pane| **pane == Pane::Records);
             self.focus = records.or(lists.first()).copied().unwrap_or(Pane::Wave);
@@ -1667,6 +1682,18 @@ impl App {
     }
 
     fn run(&mut self, command: &Command) -> Next {
+        let next = self.obey(command);
+        // When the last song that waited begins by itself, the cursor stays, so
+        // that a key pressed just then does not play something else.
+        if !self.has_rows(self.focus) {
+            let lists = self.lists();
+            let records = lists.iter().find(|(pane, _)| *pane == Pane::Records);
+            self.focus = records.or(lists.first()).map_or(self.focus, |(pane, _)| *pane);
+        }
+        next
+    }
+
+    fn obey(&mut self, command: &Command) -> Next {
         if let Some(top) = self.help
             && self.run_in_help(command, top)
         {
@@ -1748,6 +1775,10 @@ impl App {
     }
 }
 
+fn paths<'a>(songs: impl IntoIterator<Item = &'a Arc<Song>>) -> HashSet<&'a Path> {
+    songs.into_iter().map(|song| song.path.as_path()).collect()
+}
+
 /// Songs by their files. What has not been read yet knows less than what is
 /// there already.
 fn read(songs: &[Arc<Song>]) -> HashMap<&Path, &Arc<Song>> {
@@ -1810,6 +1841,17 @@ fn cache_folder() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::by_place;
+
+    #[test]
+    fn what_has_not_been_read_tells_nothing() {
+        let song = |name: &str, secs| {
+            let song = by_place(Path::new(name), Path::new("/"));
+            Arc::new(Song { secs, ..song })
+        };
+        let songs = [song("/a", 0.0), song("/b", 9.0)];
+        assert_eq!(Vec::from_iter(read(&songs).into_keys()), [Path::new("/b")]);
+    }
 
     #[test]
     fn several_folders_are_also_one() {

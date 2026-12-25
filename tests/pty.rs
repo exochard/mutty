@@ -491,8 +491,8 @@ fn the_menu_plays_what_a_search_has_found() {
     let found = t.find("Harbour ");
     t.keys(&format!("\x1b[<2;{};{}M", found.0 + 1, found.1 + 1));
     t.see("Play next");
-    t.keys("\r");
-    t.see("1/4");
+    t.keys("\ru");
+    t.see("Undone: Harbour");
 }
 
 #[test]
@@ -622,8 +622,8 @@ fn the_cursor_never_goes_where_there_is_no_row() {
     t.until("an empty queue", |text| {
         !text.contains("+1") && !text.contains("Places")
     });
-    t.keys("\r");
-    t.see("2/4");
+    t.keys("\ru");
+    t.see("Undone: Lantern");
 }
 
 #[test]
@@ -702,11 +702,67 @@ fn the_cursor_of_the_queue_stays_on_its_song() {
     t.see("Harbour removed");
     t.keys("\td");
     t.see("Lantern removed");
-    // The same for marked ones, and the cursor is below them.
-    t.keys("uugvvd");
-    t.see("Tides, 2 songs removed");
+    // The same for marked ones above it, with another below.
+    t.keys("uu");
+    t.see("Undone: Harbour removed");
+    t.keys("\x1b[ZGA\tgvvd");
+    t.see("2 songs removed");
     t.keys("d");
-    t.see("Orchard removed");
+    t.see("Lantern removed");
+}
+
+#[test]
+fn a_queue_that_ran_out_goes_back_too() {
+    let mut t = Term::start("undo-end", &[music()]);
+    t.see("Orchard");
+    // Orchard and nothing after it but what is added.
+    t.keys("Gkv\rga");
+    t.see("Harbour added, +1");
+    t.until("silence", |text| text.contains("2/2  0:01"));
+    t.keys("u");
+    t.see("Undone: Harbour");
+    t.see("1/1");
+}
+
+#[test]
+fn moving_there_and_back_is_no_change() {
+    let mut t = Term::start("undo-moves", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rgaa\tgJ");
+    t.until("the move", |text| {
+        next(text).first().is_some_and(|row| row.starts_with("+1 Lantern"))
+    });
+    t.keys("Ku");
+    t.see("Undone: Lantern");
+}
+
+#[test]
+fn a_song_that_begins_leaves_enter_without_harm() {
+    let mut t = Term::start("queue-last", &[music()]);
+    t.see("Orchard");
+    t.keys("gv\rGag\t");
+    // The last song begins by itself, and the cursor was on it.
+    t.until("the last song", |text| {
+        text.contains("Long[31m Way  Otto") && !text.contains("+1")
+    });
+    t.keys("\ru");
+    t.see("Undone: Long[31m Way");
+}
+
+#[test]
+fn marks_go_with_their_files() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("marks-files-music-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["1.mp3", "2.flac"] {
+        fs::copy(music().join(name), folder.join(name)).unwrap();
+    }
+    let mut t = Term::start("marks-files", &[&folder]);
+    t.see("Lantern");
+    t.keys("vv");
+    t.see("2 songs marked");
+    fs::remove_file(folder.join("1.mp3")).unwrap();
+    t.keys("R");
+    t.see("1 song marked");
 }
 
 #[test]
@@ -728,9 +784,10 @@ fn the_menu_goes_with_its_song() {
     t.see("Orchard");
     t.keys("G\rgaa");
     t.see("Lantern added, +2");
-    t.keys(":seek 58\r\tgx");
+    t.keys("\tgx");
     t.see("Move down");
-    // Its song begins to play.
+    // Its song begins to play: the keys for the music work all the while.
+    t.keys("\x1b[1;2C");
     let text = t.until("no menu", |text| !text.contains("Move down"));
     assert!(next(&text)[0].starts_with("+1 Lantern"), "{text}");
 }
@@ -786,7 +843,7 @@ fn the_menu_moves_what_is_in_the_queue() {
 
 #[test]
 fn a_long_record_keeps_its_name_in_sight() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("long");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("long-music-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     for i in 10..70 {
         fs::copy(music().join("3.m4a"), folder.join(format!("{i}.m4a"))).unwrap();
