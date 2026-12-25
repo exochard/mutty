@@ -243,7 +243,7 @@ const GLANCE: Duration = Duration::from_millis(150);
 /// Stands for the time of change of a file that has not been read.
 const UNREAD: i64 = i64::MIN;
 /// The cache is thrown away when its version differs.
-pub const CACHE_VERSION: u32 = 6;
+pub const CACHE_VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -284,25 +284,28 @@ impl Scanner {
         if self.stopped() {
             return Ok(());
         }
-        let known = self.remembered();
+        let (was_disk, known) = self.remembered();
         if !known.is_empty() {
             tell(ScanNews::Reading(known.values().map(|c| c.song.clone()).collect(), 0));
         }
         let disk = fs::metadata(&self.folder)?.dev();
         fs::read_dir(&self.folder)?;
+        let is_disk = is_disk(&self.folder, disk);
         let mut files = Vec::new();
         self.walk(&self.folder, disk, &mut files);
         let before = known.len();
-        let (songs, fresh) = self.read_all(files, known, tell);
+        let (songs, fresh) = self.read_all(files, known, is_disk, tell);
         if self.stopped() {
             return Ok(());
         }
-        // A disk that is not there today leaves an empty folder behind.
-        ensure!(before == 0 || !is_empty(&self.folder), "nothing is there");
+        // A disk that is not there today leaves an empty folder behind. Any other
+        // has been emptied by hand.
+        ensure!(is_disk || !was_disk || !songs.is_empty(), "the disk is not there");
         // The songs go first: they are worth more than saving them.
         tell(ScanNews::Songs(songs.iter().map(|c| c.song.clone()).collect()));
-        if !songs.is_empty() && (fresh > 0 || songs.len() != before) {
-            self.remember(&songs).context("what was read could not be saved")?;
+        if fresh > 0 || songs.len() != before || is_disk != was_disk {
+            self.remember(is_disk, &songs)
+                .context("what was read could not be saved")?;
         }
         Ok(())
     }
@@ -311,13 +314,15 @@ impl Scanner {
         self.stop.load(Ordering::Relaxed)
     }
 
-    fn remembered(&self) -> HashMap<PathBuf, Cached> {
-        let songs: Vec<Cached> = read_kept(&self.cache, CACHE_VERSION).unwrap_or_default();
-        songs.into_iter().map(|c| (c.song.path.clone(), c)).collect()
+    /// Whether the folder was where a disk begins, and the songs in it.
+    fn remembered(&self) -> (bool, HashMap<PathBuf, Cached>) {
+        let kept: (bool, Vec<Cached>) = read_kept(&self.cache, CACHE_VERSION).unwrap_or_default();
+        let songs = kept.1.into_iter().map(|c| (c.song.path.clone(), c));
+        (kept.0, songs.collect())
     }
 
-    fn remember(&self, songs: &[Cached]) -> Result<()> {
-        write_whole(&self.cache, &pack(CACHE_VERSION, songs)?)
+    fn remember(&self, is_disk: bool, songs: &[Cached]) -> Result<()> {
+        write_whole(&self.cache, &pack(CACHE_VERSION, &(is_disk, songs))?)
     }
 
     /// Audio files below a folder. Hidden folders, links and other disks stay out.
@@ -345,6 +350,7 @@ impl Scanner {
         &self,
         files: Vec<(PathBuf, Metadata)>,
         mut known: HashMap<PathBuf, Cached>,
+        is_disk: bool,
         tell: &impl Fn(ScanNews) -> bool,
     ) -> (Vec<Cached>, usize) {
         let mut songs = Vec::with_capacity(files.len());
@@ -401,7 +407,7 @@ impl Scanner {
                 // Leaving early costs at most half of what has been read. The
                 // last save tells when it goes wrong.
                 if start.elapsed() >= save && !self.stopped() {
-                    let _ = self.remember(songs);
+                    let _ = self.remember(is_disk, songs);
                     save *= 2;
                 }
             }
@@ -447,9 +453,10 @@ fn is_audio(path: &Path) -> bool {
     FORMATS.iter().any(|f| f.eq_ignore_ascii_case(extension))
 }
 
-/// Whether nothing is in a folder, not even something hidden.
-fn is_empty(folder: &Path) -> bool {
-    fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none())
+/// Whether a disk begins at a folder that is on this one.
+fn is_disk(folder: &Path, disk: u64) -> bool {
+    let above = folder.parent().and_then(|above| fs::metadata(above).ok());
+    above.is_some_and(|above| above.dev() != disk)
 }
 
 /// Whether there are songs in a folder or anywhere below it, as far as one can
@@ -715,8 +722,44 @@ mod tests {
             size: 6,
             song: Arc::new(odd.clone()),
         };
-        scanner.remember(&[cached]).unwrap();
-        assert_eq!(*scanner.remembered()[&odd.path].song, odd);
+        scanner.remember(true, &[cached]).unwrap();
+        let (was_disk, songs) = scanner.remembered();
+        assert!(was_disk);
+        assert_eq!(*songs[&odd.path].song, odd);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_emptied_by_hand_is_no_disk_that_is_away() {
+        let folder = std::env::temp_dir().join(format!("mutty-emptied-{}", std::process::id()));
+        fs::create_dir_all(folder.join("music")).unwrap();
+        let scanner = Scanner {
+            folder: folder.join("music"),
+            cache: folder.join("cache"),
+            stop: Arc::default(),
+        };
+        // What is told at the end, with one song known from before.
+        let told = |was_disk: bool| {
+            let song = Arc::new(song("x", 2000, "y", 1));
+            let known = Cached {
+                changed: 5,
+                size: 6,
+                song,
+            };
+            scanner.remember(was_disk, &[known]).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<Scanned>();
+            scanner.run(&tx);
+            match rx.try_iter().last().unwrap().news {
+                ScanNews::Songs(songs) => Ok(songs.len()),
+                ScanNews::Failed(why) => Err(why),
+                ScanNews::Reading(..) => panic!("it is still reading"),
+            }
+        };
+        assert!(told(true).unwrap_err().starts_with("the disk is not there"));
+        // One that may come back is not forgotten.
+        assert_eq!(scanner.remembered().1.len(), 1);
+        assert_eq!(told(false), Ok(0));
+        assert_eq!(scanner.remembered().1.len(), 0);
         fs::remove_dir_all(folder).unwrap();
     }
 

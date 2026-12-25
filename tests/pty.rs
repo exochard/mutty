@@ -1313,8 +1313,8 @@ fn a_disk_that_is_away_keeps_the_place() {
 }
 
 #[test]
-fn a_disk_that_leaves_an_empty_folder_is_away_too() {
-    away("resume-unmounted", true);
+fn an_empty_folder_loses_its_songs_and_not_the_place() {
+    away("resume-emptied", true);
 }
 
 fn away(test: &str, stays_empty: bool) {
@@ -1335,14 +1335,13 @@ fn away(test: &str, stays_empty: bool) {
         fs::create_dir(&disk).unwrap();
     }
     let mut t = t.again(&[]);
-    t.see(if stays_empty {
-        "nothing is there"
-    } else {
-        "No such file or directory"
+    if !stays_empty {
+        t.see("No such file or directory");
+    }
+    // What is known of a disk still shows.
+    t.until("the place, and the songs of a disk only", |text| {
+        text.contains("paused  3/4  0:3") && text.contains("Orchard") != stays_empty
     });
-    // What is known of it still shows.
-    let text = t.see("paused  3/4  0:3");
-    assert!(text.contains("Orchard"), "{text}");
     t.keys(" ");
     t.see("does not play");
     t.see("paused  3/4  0:3");
@@ -1354,7 +1353,9 @@ fn away(test: &str, stays_empty: bool) {
     t.until("the music", |text| {
         text.contains("3/4  0:3") && !text.contains("paused")
     });
-    t.see("Reading the music folders again");
+    if !stays_empty {
+        t.see("Reading the music folders again");
+    }
 }
 
 #[test]
@@ -1379,7 +1380,13 @@ fn a_run_of_songs_that_fail_ends_where_it_began() {
     t.see("paused  3/5  0:3");
     t.keys(" ");
     t.see("Orchard does not play");
-    t.see("paused  3/5  0:3");
+    let text = t.see("paused  3/5  0:3");
+    // What was added still counts as that.
+    let next = next(&text);
+    assert!(
+        next[0].starts_with("+1 Lantern") && next[1].starts_with("+2 Orchard"),
+        "{text}"
+    );
 }
 
 #[test]

@@ -15,7 +15,7 @@ use crate::queue::Queue;
 
 /// What was kept in another form is not read. A queue holds songs, so theirs
 /// counts too.
-const VERSION: u32 = 100 + library::CACHE_VERSION;
+const VERSION: u32 = library::CACHE_VERSION * 1000 + 1;
 /// Between two writings while something changes, for the day the power goes.
 const PACE: Duration = Duration::from_secs(10);
 
@@ -41,6 +41,8 @@ pub struct Keeper {
     queue: Queue,
     stand: Stand,
     at: Instant,
+    /// There is a queue in a form that is not read, as from a newer mutty.
+    is_foreign: bool,
 }
 
 impl Keeper {
@@ -51,11 +53,15 @@ impl Keeper {
             queue: Queue::default(),
             stand: Stand::default(),
             at: Instant::now(),
+            is_foreign: false,
         }
     }
 
     pub fn read(&mut self) -> (Queue, Stand) {
-        let (number, queue): (u64, Queue) = read_kept(&self.folder.join("queue"), VERSION).unwrap_or_default();
+        let file = self.folder.join("queue");
+        let kept: Option<(u64, Queue)> = read_kept(&file, VERSION);
+        self.is_foreign = kept.is_none() && file.exists();
+        let (number, queue) = kept.unwrap_or_default();
         let (of, mut stand): (u64, Stand) = read_kept(&self.folder.join("stand"), VERSION).unwrap_or_default();
         stand.secs.take_if(|_| of != number);
         (self.number, self.queue, self.stand) = (number, queue.resumed(), stand);
@@ -75,6 +81,11 @@ impl Keeper {
     /// Write what has changed, or `all` of it.
     pub fn write(&mut self, queue: &Queue, stand: Stand, all: bool) -> Result<()> {
         self.at = Instant::now();
+        // It stays for whom it is from, until there is one to put in its place.
+        if self.is_foreign && queue.len() == 0 {
+            return Ok(());
+        }
+        self.is_foreign = false;
         if all || !self.has(queue) {
             self.number = RandomState::new().hash_one(0);
             write_whole(&self.folder.join("queue"), &pack(VERSION, &(self.number, queue))?)?;

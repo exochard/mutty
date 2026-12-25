@@ -98,6 +98,8 @@ enum News {
     Now(Facts, Clock),
     /// The picture that a song has, if it has one.
     Cover(PathBuf, Option<Vec<u8>>),
+    /// A disk is back, and there may be a cover where there was none.
+    Again,
     End,
 }
 
@@ -120,7 +122,7 @@ impl Desktop {
         let covers_there = Covers {
             folder: covers.clone(),
             count: 0,
-            sought: None,
+            is_seeking: false,
             news: news.clone(),
         };
         let serve = move || {
@@ -148,6 +150,11 @@ impl Desktop {
             self.told = Some((facts, clock));
         }
     }
+
+    pub fn look_again(&self) {
+        // As above.
+        let _ = self.news.send(News::Again);
+    }
 }
 
 impl Drop for Desktop {
@@ -164,8 +171,8 @@ type Ask = Box<dyn Fn(Wish) + Send + Sync>;
 struct Shared {
     facts: Facts,
     clock: Clock,
-    /// The song whose cover was found, and the address of that.
-    cover: Option<(PathBuf, String)>,
+    /// The song whose cover was looked for, and the address of what was found.
+    cover: Option<(PathBuf, Option<String>)>,
 }
 
 impl Shared {
@@ -185,7 +192,7 @@ impl Shared {
             }
         };
         put("xesam:album", &song.album);
-        if let Some((of, cover)) = &self.cover
+        if let Some((of, Some(cover))) = &self.cover
             && self.facts.cover.as_ref() == Some(of)
         {
             put("mpris:artUrl", cover);
@@ -220,7 +227,7 @@ impl Shared {
         }
     }
 
-    /// The song whose cover has yet to be found.
+    /// The song whose cover has yet to be looked for.
     fn missing(&self) -> Option<PathBuf> {
         let found = self.cover.as_ref().map(|(song, _)| song);
         self.facts.cover.clone().filter(|song| Some(song) != found)
@@ -297,9 +304,9 @@ fn serve(news: &Receiver<News>, mut covers: Covers, ask: Ask) -> zbus::Result<()
         bus.request_name_with_flags(format!("{NAME}.instance{}", std::process::id()), alone)?;
     }
     let shared = || shared.lock().unwrap_or_else(PoisonError::into_inner);
-    let wanted = shared().missing();
-    covers.seek(wanted);
     loop {
+        let wanted = shared().missing();
+        covers.seek(wanted);
         let news = news.recv();
         // Nobody is kept waiting for what is told meanwhile.
         let before = shared().all();
@@ -311,14 +318,18 @@ fn serve(news: &Receiver<News>, mut covers: Covers, ask: Ask) -> zbus::Result<()
                 let is_elsewhere = (shared.clock.now() - clock.now()).abs() >= DRIFT;
                 sought = (is_same && is_elsewhere).then_some(clock.now());
                 (shared.facts, shared.clock) = (facts, clock);
-                // One that was not found may be there by now.
-                covers.seek(shared.missing());
             }
             Ok(News::Cover(song, picture)) => {
-                let is_late = shared().facts.cover.as_ref() != Some(&song);
-                if let Some(address) = covers.found(&song, picture.filter(|_| !is_late)) {
+                covers.is_seeking = false;
+                // Another song may be on by now.
+                if shared().facts.cover.as_ref() == Some(&song) {
+                    let address = picture.and_then(|picture| covers.keep(&picture));
                     shared().cover = Some((song, address));
                 }
+            }
+            Ok(News::Again) => {
+                let mut shared = shared();
+                shared.cover.take_if(|(_, address)| address.is_none());
             }
             Ok(News::End) | Err(_) => return Ok(()),
         }
@@ -357,19 +368,18 @@ fn changed(bus: &Connection, before: All, now: All) -> zbus::Result<()> {
 struct Covers {
     folder: PathBuf,
     count: usize,
-    /// The song whose cover is being looked for.
-    sought: Option<PathBuf>,
+    is_seeking: bool,
     news: Sender<News>,
 }
 
 impl Covers {
-    /// Look for the cover of a song, unless that is going on. It has a thread of
-    /// its own, for a disk that is away can take minutes to say so.
+    /// Look for the cover of a song, one at a time. It has a thread of its own,
+    /// for a disk that is away can take minutes to say so.
     fn seek(&mut self, song: Option<PathBuf>) {
-        let Some(song) = song.filter(|song| self.sought.as_ref() != Some(song)) else {
+        let Some(song) = song.filter(|_| !self.is_seeking) else {
             return;
         };
-        self.sought = Some(song.clone());
+        self.is_seeking = true;
         let news = self.news.clone();
         let look = move || {
             let picture = cover::picture(&song);
@@ -380,11 +390,8 @@ impl Covers {
         let _ = std::thread::Builder::new().name("panel-cover".into()).spawn(look);
     }
 
-    /// Keep what was found for a song, each under a new name, or what has shown
-    /// the last one would not look again.
-    fn found(&mut self, song: &Path, picture: Option<Vec<u8>>) -> Option<String> {
-        self.sought.take_if(|sought| sought == song);
-        let picture = picture?;
+    /// Each under a new name, or what has shown the last one would not look again.
+    fn keep(&mut self, picture: &[u8]) -> Option<String> {
         let last = self.folder.join(self.count.to_string());
         self.count += 1;
         let file = self.folder.join(self.count.to_string());

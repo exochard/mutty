@@ -49,7 +49,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - A record has one cover and one colour, those of its first song, whichever of its songs is asked for.
 - Pictures lie under the text and show only through cells without a ground. What is placed is compared with the last drawing, so a screen that stands still sends nothing.
 - The sound that is heard is never touched. The pictures of it come from other cores, which write samples into a pipe.
-- The scan stays on the disk of the folder it was given. It skips hidden folders and links.
+- The scan stays on the disk of the folder it was given. It skips hidden folders and links. The cache holds whether a disk began at that folder: if so, and it is empty and on the disk of its parent now, the disk is away and its songs stay known. Any other empty folder has no songs.
 - Settings are data and start no programs. A file with a mistake changes nothing, and the message names the setting or the line.
 - `unsafe` is in `mpv.rs`, in `term.rs` and around the pipe in `analysis.rs`.
 - Reading a damaged file may panic inside a library. `term::contain` keeps that to the song or cover it concerns; any other panic ends the program.
