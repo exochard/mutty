@@ -23,6 +23,9 @@ const SCRAP: i32 = 5;
 /// Rows to keep in sight around the cursor in a long list.
 const AROUND: i32 = 3;
 
+/// Cells from one fact about a record to the next without a column for them.
+const FACT: u16 = 10;
+
 /// The measures of a record, in rows and cells.
 #[derive(Clone, Copy)]
 struct Shape {
@@ -208,7 +211,7 @@ impl Record<'_> {
 
         let columns = columns(&self.style.columns, text);
         let below = head + i32::from(shape.name);
-        let free = self.facts(c, &columns, text, below);
+        let free = self.facts(c, &columns, text, below, width(&first.album_artist));
         // Records that are not open lie a little further back.
         let artist = if is_open {
             accent
@@ -231,9 +234,10 @@ impl Record<'_> {
         c.hit(at, y, all, Hit::Song(self.songs.start));
     }
 
-    /// What there is to say of all songs, each fact where the numbers behind
-    /// their titles end. What is left of the row is for the artist.
-    fn facts(&self, c: &mut Canvas, columns: &[(Field, Cells)], text: Cells, y: i32) -> Cells {
+    /// What there is to say of all songs: each fact where the numbers behind
+    /// their titles end, and those that have no such column before them, while
+    /// they leave the artist what is needed. Tells what is left of the row.
+    fn facts(&self, c: &mut Canvas, columns: &[(Field, Cells)], text: Cells, y: i32, needs: usize) -> Cells {
         let songs = || self.songs.clone().filter_map(|i| self.app.browser.song(i));
         let years = songs().next().and_then(|song| song.year());
         let facts = [
@@ -241,16 +245,22 @@ impl Record<'_> {
             counted(self.songs.len(), "song"),
             years.map(|year| year.to_string()).unwrap_or_default(),
         ];
-        let numbers = columns
+        let mut numbers = columns
             .iter()
             .rev()
             .take_while(|(field, _)| *field != Field::Title)
             .filter(|(field, _)| field.is_number());
-        let mut free = text;
-        for (fact, (_, column)) in facts.iter().zip(numbers) {
-            c.at_right(*column, y, fact, c.colors.quiet);
-            let taken = width(fact) as u16 + 2;
-            free.width = (column.end() - text.x).saturating_sub(taken);
+        let (mut free, mut row) = (text, text);
+        for fact in facts {
+            let taken = width(&fact) as u16 + 2;
+            match numbers.next() {
+                Some((_, column)) => row.width = column.end() - text.x,
+                None if usize::from(row.width.saturating_sub(taken)) < needs => break,
+                None => {}
+            }
+            c.at_right(row, y, &fact, c.colors.quiet);
+            free.width = row.width.saturating_sub(taken);
+            row.width = row.width.saturating_sub(FACT);
         }
         free
     }
@@ -318,7 +328,11 @@ impl Record<'_> {
                 Field::Mark => note.clone().unwrap_or_default(),
                 field => fact(*field, song),
             };
-            c.told(*column, y, *field, &told, style);
+            match field {
+                // Right at the title.
+                Field::Mark => c.at_right(*column, y, &told, style),
+                field => c.told(*column, y, *field, &told, style),
+            }
         }
         c.hit(ground, y, 1, Hit::Song(at));
     }

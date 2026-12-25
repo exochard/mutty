@@ -221,7 +221,7 @@ places = "Places"
 title = "Records"
 
 [pane.records]
-columns = "no:2 mark:3 title:1fr size:6 kbps:9 time:11"
+columns = "no:2 time:7 mark:3 title:1fr size:6 kbps:9"
 found = "title:9fr artist:5fr album:6fr time:9"
 sleeve = 20
 name = 3

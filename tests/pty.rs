@@ -292,10 +292,10 @@ fn a_folder_is_listed_played_and_left() {
     let says = |row: &str, words: &[&str]| assert!(words.iter().all(|w| row.contains(w)), "{words:?} in\n{text}");
     says(rows[0], &["Mina", "2 songs", "0:02"]);
     says(rows[2], &["kbps", "length"]);
-    says(rows[3], &[" 1     Harbour", "0:01"]);
+    says(rows[3], &[" 1    0:01     Harbour"]);
     let rest: Vec<&&str> = rows.iter().skip_while(|l| !l.contains("  Fields")).collect();
     says(rest[1], &["Otto", "2 songs", "1:01"]);
-    says(rest[5], &[" 2     Long[31m Way", "1:00"]);
+    says(rest[5], &[" 2    1:00     Long[31m Way"]);
     t.keys("G\r");
     t.see("4/4");
     t.see("0:01 / 1:00");
@@ -512,10 +512,10 @@ fn the_menu_plays_what_a_search_has_found() {
 fn new_settings_show_at_once_and_mistakes_do_no_harm() {
     let mut t = Term::start("settings", &[music()]);
     t.see("Orchard");
-    // Numbers before the titles leave the artist all of the row.
+    // Without numbers behind the titles the row still has the artist and the rest.
     settings(&t.home, "[pane.records-small]\ncolumns = \"no:2 time:6 title:1fr\"");
     t.until("the artist", |text| {
-        !text.contains("kbps") && text.contains("   Otto   ")
+        !text.contains("kbps") && text.contains("   Otto   ") && text.contains("2 songs      1:01")
     });
     settings(&t.home, "[pane.records-small]\ncolumns = \"title:1fr album:20\"");
     t.see("album");
@@ -583,7 +583,7 @@ fn what_is_added_comes_next_and_can_be_taken_back() {
     t.see("Orchard plays next");
     let text = comes(&t, &["+1 Orchard Otto 0:01", "+2 Harbour", "+3 Lantern"]);
     // The record shows it too.
-    assert!(text.contains(" 1 +1  Orchard"), "{text}");
+    assert!(text.contains(" 1    0:01  +1 Orchard"), "{text}");
     // They stay when something else is played, before the rest of that list.
     t.keys("g\r");
     t.see("1/6");
@@ -879,7 +879,7 @@ fn marked_songs_go_together() {
     t.see("Orchard");
     t.keys("vjv");
     let text = t.see("2 songs marked  0:02");
-    assert!(text.contains(" 1 ✓   Orchard"), "{text}");
+    assert!(text.contains(" 1    0:01   ✓ Orchard"), "{text}");
     t.keys("a");
     t.see("2 songs added, +1");
     t.until("no marks", |text| !text.contains('✓'));
@@ -911,7 +911,7 @@ fn marks_stay_until_they_are_used_or_let_go() {
     let row = t.find("Long[31m Way");
     t.click(row);
     t.click(row);
-    let text = t.see("▶   Long[31m Way");
+    let text = t.see("▶ Long[31m Way");
     assert!(text.contains("1 song marked"), "{text}");
 }
 
@@ -996,7 +996,7 @@ fn standing_in_a_folder_opens_it_however_deep_its_songs_are() {
     fs::create_dir_all(&album).unwrap();
     fs::copy(music().join("1.mp3"), album.join("1.mp3")).unwrap();
     let mut t = Term::run(home, Command::new(BIN));
-    t.see("1     Harbour");
+    t.see("0:01     Harbour");
     t.keys("h");
     t.see("  standing-");
 }
@@ -1157,13 +1157,13 @@ fn the_open_place_is_open_the_next_time() {
 fn the_index_opens_beside_the_records_and_can_be_put_away() {
     let mut t = Term::start("index", &[music()]);
     t.see("Orchard");
-    let (alone, _) = t.find("1     Harbour");
+    let (alone, _) = t.find("0:01     Harbour");
     // It is a drawer in a window of this size: there while the cursor is in it.
     t.keys("h");
     let text = t.see("Places");
     let place = text.lines().find(|l| l.contains("  music ")).expect(&text);
     assert!(place.contains("   4 ") && text.contains("1 / 2"), "{text}");
-    assert!(t.find("1     Harbour").0 > alone);
+    assert!(t.find("0:01     Harbour").0 > alone);
     t.keys("j");
     t.see("2 / 2");
     // It says how many songs of a record were added, not which.
