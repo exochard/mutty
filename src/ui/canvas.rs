@@ -274,7 +274,14 @@ impl Canvas<'_, '_> {
         if seen.is_empty() {
             return;
         }
-        let cut = Cut::Sleeve(self.side(rows), far);
+        // As wide as its cells, or what lies below would show beside it. Its rows
+        // are not quite as high, and a small one would lose too much there.
+        let (high, wide) = (
+            self.side(rows),
+            u32::from(width) * u32::from(self.pictures.cell().width),
+        );
+        let side = if (wide - high) * 20 <= high { wide } else { high };
+        let cut = Cut::Sleeve(side, far);
         let record = song.record();
         let picture = self.gallery.picture(&record, &cut);
         self.wants.push(Want {
@@ -288,8 +295,8 @@ impl Canvas<'_, '_> {
             return self.f.buffer_mut().set_style(seen, ground);
         };
         let part = Part {
-            y: self.side((i32::from(seen.y) - y) as u16),
-            width: self.side(rows),
+            y: (side - high) / 2 + self.side((i32::from(seen.y) - y) as u16),
+            width: side,
             height: self.side(seen.height),
             ..Part::default()
         };

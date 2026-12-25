@@ -262,7 +262,7 @@ impl Record<'_> {
             }
             c.at_right(row, y, &fact, c.colors.quiet);
             free.width = row.width.saturating_sub(taken);
-            row.width = row.width.saturating_sub(FACT);
+            row.width = row.width.saturating_sub(FACT.max(taken));
         }
         free
     }
@@ -323,8 +323,8 @@ impl Record<'_> {
                 Field::Time if self.cursor.is_some() => plain.into(),
                 _ => c.colors.quiet,
             };
-            // Bold is for what is going to play.
-            let is_loud = matches!(field, Field::Mark | Field::Title) && (is_here || plays || is_added);
+            // Bold is for what plays now or next.
+            let is_loud = matches!(field, Field::Mark | Field::Title) && (plays || is_added);
             let style = if is_loud { bold(style) } else { style };
             let told = match field {
                 // Marks are for what is done next, so they go before the rest.

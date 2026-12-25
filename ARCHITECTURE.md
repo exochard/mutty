@@ -13,7 +13,8 @@ mutty is one process. libmpv decodes and plays inside it, and ratatui draws the 
 | `covers` (`gallery.rs`) | the pictures on screen: finding covers, decoding and scaling them; half as many as there are processors | `Ready`, when more are |
 | `analysis` (`analysis.rs`) | a second, silent mpv core for one song | nothing; the drawing reads what has been heard so far |
 | `notes` (`notes.rs`) | the same for the notes of the song that plays, and then of the next one | `Ready`, when all are found |
-| `desktop` (`desktop.rs`) | the connection to the session's D-Bus, and the cover of the song that plays as a file for the panel; zbus answers calls on threads of its own | `Wish` |
+| `desktop` (`desktop.rs`) | the connection to the session's D-Bus; zbus answers calls on threads of its own | `Wish` |
+| `panel-cover` (`desktop.rs`) | finding the cover of the song that plays, for the panel | nothing; `desktop` keeps it as a file |
 | `settings`, `signals` | watching the settings file; SIGTERM, SIGINT, SIGHUP | `Settings`, `End` |
 
 Workers report through one channel. The main loop draws, waits for a message or the next moment that changes the picture, applies everything that has arrived, and draws again. With nothing playing it sleeps.
@@ -40,7 +41,8 @@ Workers report through one channel. The main loop draws, waits for a message or 
 
 - mpv's playlist holds the song that plays and the one after it. That is what makes the change between them gapless. Everything else about order belongs to `Queue`. Changes to what comes next go through `App::alter`, which first catches up with mpv, then tells it, and keeps a copy of the queue from before if something changed. Starting another song keeps such a copy with what it cut off.
 - Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. Undo goes back to such a copy. Where the change had started a song, the one it cut off goes on, or the music stops if there was none. Otherwise the song that plays goes on, what has been heard since the change does not come again, and all else still does.
-- `Playback::waits` is a song that is on without its file being open: one from the last time, or one whose disk is away. It has a second to go on from and counts as paused, so ask `is_on` where a song is shown or sought, and `is_playing` where mpv has to have it.
+- `Playback::waits` is a song that is on without its file being open: one from the last time, or one that could not be heard because its disk or the audio output is away. It has a second to go on from and counts as paused, so ask `is_on` where a song is shown or sought, and `is_playing` where mpv has to have it.
+- When songs fail one after the other until nothing is left, the queue goes back to the first of them. `App::away` holds the folders a scan could not read, so that this does not take a try for every song. The first one that plays again has them read anew.
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.

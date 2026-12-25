@@ -21,7 +21,7 @@ These apply to every change in this repository.
 
 ## Verification
 
-`make check` runs the formatter, clippy with warnings as errors, the tests and a release build. The tests need ffmpeg, which makes the songs.
+`make check` runs the formatter, clippy with warnings as errors, the tests and a release build. The tests need ffmpeg, which makes the songs, and dbus-daemon, which stands in for the desktop.
 
 `tests/pty.rs` runs the real program in a fake terminal and reads the screen back. A change to behaviour comes with a case there or beside the code it concerns. For a bug, write the case that fails first.
 

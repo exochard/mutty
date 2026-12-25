@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use lofty::config::ParseOptions;
 use lofty::file::{FileType, TaggedFile};
 use lofty::prelude::*;
@@ -243,7 +243,7 @@ const GLANCE: Duration = Duration::from_millis(150);
 /// Stands for the time of change of a file that has not been read.
 const UNREAD: i64 = i64::MIN;
 /// The cache is thrown away when its version differs.
-const CACHE_VERSION: u32 = 6;
+pub const CACHE_VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -297,9 +297,10 @@ impl Scanner {
         if self.stopped() {
             return Ok(());
         }
+        // A disk that is not there today leaves an empty folder behind.
+        ensure!(before == 0 || !is_empty(&self.folder), "nothing is there");
         // The songs go first: they are worth more than saving them.
         tell(ScanNews::Songs(songs.iter().map(|c| c.song.clone()).collect()));
-        // An empty folder may be a disk that is not there today.
         if !songs.is_empty() && (fresh > 0 || songs.len() != before) {
             self.remember(&songs).context("what was read could not be saved")?;
         }
@@ -444,6 +445,11 @@ fn entries(folder: &Path) -> impl Iterator<Item = DirEntry> {
 fn is_audio(path: &Path) -> bool {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
     FORMATS.iter().any(|f| f.eq_ignore_ascii_case(extension))
+}
+
+/// Whether nothing is in a folder, not even something hidden.
+fn is_empty(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// Whether there are songs in a folder or anywhere below it, as far as one can

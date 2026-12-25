@@ -153,6 +153,8 @@ pub struct Playback {
     pub sample_rate: f64,
     /// Songs in a row that would not play.
     failures: usize,
+    /// The entry of the first of them, and the second it was to play from.
+    failed: Option<(Option<u32>, f64)>,
 }
 
 impl Playback {
@@ -348,8 +350,7 @@ impl App {
         }
         let (queue, stand) = keeper.read();
         self.queue = queue;
-        let on = self.queue.at().and_then(|at| self.queue.id(at));
-        if let Some(secs) = stand.secs.filter(|_| on.is_some() && stand.on == on) {
+        if let Some(secs) = stand.secs.filter(|_| self.queue.at().is_some()) {
             self.wait_at(secs);
         }
         let is_open = |row: &PlaceRow| matches!(&row.place, Place::Folder(folder) if *folder == stand.place);
@@ -366,7 +367,6 @@ impl App {
     fn stand(&self) -> Stand {
         let place = self.browser.places().get(self.browser.open_place());
         Stand {
-            on: self.queue.at().and_then(|at| self.queue.id(at)),
             secs: self.playback.is_on().then(|| self.playback.position()),
             place: match place.map(|row| &row.place) {
                 Some(Place::Folder(folder)) => folder.clone(),
@@ -376,11 +376,12 @@ impl App {
         }
     }
 
-    /// Keep where things stand, for the next time.
-    pub fn keep_stand(&mut self) -> Result<()> {
+    /// Keep where things stand, for the next time: at the `end` all of it, what
+    /// ever another player has written since.
+    pub fn keep_stand(&mut self, end: bool) -> Result<()> {
         let stand = self.stand();
         let keeper = self.keeper.as_mut().filter(|_| self.settings.resume);
-        let kept = keeper.map_or(Ok(()), |keeper| keeper.write(&self.queue, stand));
+        let kept = keeper.map_or(Ok(()), |keeper| keeper.write(&self.queue, stand, end));
         kept.context("The queue could not be kept for the next time")
     }
 
@@ -392,7 +393,7 @@ impl App {
         if !left.is_zero() {
             return Some(left);
         }
-        if let Err(why) = self.keep_stand() {
+        if let Err(why) = self.keep_stand(false) {
             self.complain(format!("{why:#}"));
             self.keeper = None;
         }
@@ -418,7 +419,14 @@ impl App {
             .queue
             .at()
             .and_then(|at| Some((self.queue.id(at)?, self.queue.song(at)?.clone())));
+        let cover = |song: &Song| {
+            self.browser
+                .first_song(&song.record())
+                .unwrap_or(&song.path)
+                .to_path_buf()
+        };
         let facts = Facts {
+            cover: song.as_ref().map(|(_, song)| cover(song)),
             length: song.as_ref().map_or(0.0, |_| self.length()),
             song,
             status: match self.playback.is_on() {
@@ -443,21 +451,23 @@ impl App {
         }
     }
 
-    /// Do what a media key or the panel asks for.
+    /// Do what a media key or the panel asks for. As with a key of mutty, skipping
+    /// goes on playing after a pause.
     fn wished(&mut self, wish: Wish) -> Next {
-        let is_heard = self.playback.is_playing() && !self.playback.paused;
-        let position = self.playback.position();
+        self.catch_up();
+        let (position, length) = (self.playback.position(), self.playback.length);
         match wish {
-            Wish::Play if is_heard => {}
-            Wish::Pause if !is_heard => {}
-            Wish::Play | Wish::Pause | Wish::PlayPause => self.pause(),
+            Wish::Play if self.playback.is_playing() => self.hold(false),
+            Wish::Pause if self.playback.is_playing() => self.hold(true),
+            Wish::Pause => {}
+            Wish::Play | Wish::PlayPause => self.pause(),
             Wish::Stop => self.halt(),
             Wish::Skip(step) => self.skip(step),
-            Wish::SeekBy(secs) if self.playback.is_on() && position + secs > self.length() => self.skip(Step::Next),
+            Wish::SeekBy(secs) if length > 0.0 && position + secs > length => self.skip(Step::Next),
             Wish::SeekBy(secs) => self.seek(Seek::By(secs)),
             Wish::SeekTo(entry, secs) => {
                 let on = self.queue.at().and_then(|at| self.queue.id(at));
-                if on == Some(entry) && (0.0..=self.length()).contains(&secs) {
+                if on == Some(entry) && (0.0..=length).contains(&secs) {
                     self.seek(Seek::To(secs));
                 }
             }
@@ -531,7 +541,13 @@ impl App {
         match msg {
             Msg::End => return Next::Quit,
             Msg::Term(event) => return self.input(event),
-            Msg::Engine(event) => self.heard(event),
+            Msg::Engine(event) => {
+                let is_running = matches!(event, EngineEvent::Running);
+                self.heard(event);
+                if is_running {
+                    return self.come_back();
+                }
+            }
             Msg::Scanned(scanned) => self.scanned(scanned),
             Msg::Desktop(wish) => return self.wished(wish),
             // Every message brings a new drawing.
@@ -651,9 +667,7 @@ impl App {
             EngineEvent::Running => {
                 self.playback.phase = Phase::Open;
                 self.playback.failures = 0;
-                if let Some(song) = self.queue.current() {
-                    self.away.retain(|folder| !song.path.starts_with(folder));
-                }
+                self.playback.failed = None;
                 match self.playback.wanted.take() {
                     Some(to) => self.go_to(to),
                     None => self.read_position(),
@@ -667,20 +681,31 @@ impl App {
             EngineEvent::NoSound(entry) if self.playback.entry != Some(entry) => {}
             // No other song would do better, so the queue stays where it is.
             EngineEvent::NoSound(_) => {
-                self.halt();
+                self.stay(self.playback.position());
                 self.complain(engine::no_sound(&self.settings.audio.output));
             }
             EngineEvent::Length(secs) => self.playback.length = secs,
-            // It tells its own state at the start, before it has a song.
-            EngineEvent::Paused(_) if !self.playback.is_playing() => {}
-            EngineEvent::Paused(on) => {
-                self.playback.position = self.playback.position();
-                self.playback.read_at = self.playback.read_at.map(|_| Instant::now());
-                self.playback.paused = on;
-            }
             EngineEvent::Codec(name) => self.playback.codec = name,
             EngineEvent::SampleRate(rate) => self.playback.sample_rate = rate,
         }
+    }
+
+    /// A song can be heard, so its disk is there. If it was not before, all that
+    /// could not be read from it is read now.
+    fn come_back(&mut self) -> Next {
+        let Some(song) = self.queue.current() else {
+            return Next::Go;
+        };
+        let before = self.away.len();
+        self.away.retain(|folder| !song.path.starts_with(folder));
+        if self.away.len() == before {
+            return Next::Go;
+        }
+        if let Some(analysis) = self.analysis.take() {
+            analysis.cancel();
+        }
+        self.obey(&Command::Rescan);
+        Next::ReadCovers
     }
 
     pub fn read_position(&mut self) {
@@ -805,20 +830,21 @@ impl App {
     }
 
     fn failed(&mut self, why: &str) {
+        let on = self.queue.at().and_then(|at| self.queue.id(at));
+        let (first, secs) = *self.playback.failed.get_or_insert((on, self.playback.position()));
         self.playback.failures += 1;
         let title = self.queue.current().map(|s| s.title.clone()).unwrap_or_default();
         self.complain(format!("{title} does not play: {why}"));
         let is_away = |song: &Arc<Song>| self.away.iter().any(|folder| song.path.starts_with(folder));
         let mut ahead = (self.queue.at().unwrap_or(0)..self.queue.len()).filter_map(|at| self.queue.song(at));
-        if ahead.all(is_away) {
-            // It would only run through them all and lose its place.
-            let secs = self.playback.position();
-            self.halt();
-            return self.wait_at(secs);
-        }
-        // A queue of broken files on repeat would go round for ever.
-        if self.playback.next.is_none() || self.playback.failures >= self.queue.len() {
-            self.halt();
+        // With their disk away it would only take long to run through them all,
+        // and a queue of broken files on repeat would go round for ever.
+        if ahead.all(is_away) || self.playback.next.is_none() || self.playback.failures >= self.queue.len() {
+            // Nothing could be heard since the first that failed.
+            if let Some(place) = first.and_then(|first| self.queue.place(first)) {
+                self.queue.jump(place);
+            }
+            self.stay(secs);
         }
     }
 
@@ -832,6 +858,14 @@ impl App {
             length: self.queue.current().map_or(0.0, |song| song.secs),
             ..Playback::default()
         };
+    }
+
+    /// Stop, but keep the second of a song that cannot be heard now.
+    fn stay(&mut self, secs: f64) {
+        self.halt();
+        if secs > 0.0 {
+            self.wait_at(secs);
+        }
     }
 
     fn halt(&mut self) {
@@ -851,6 +885,7 @@ impl App {
         let Some(song) = self.queue.current().cloned() else {
             return;
         };
+        (self.playback.failures, self.playback.failed) = (0, None);
         let entry = self.engine.open(&song.path, secs);
         if let Some(entry) = self.check(entry) {
             self.playback.entry = Some(entry);
@@ -859,9 +894,7 @@ impl App {
             self.begin();
             self.playback.position = secs;
         }
-        let go = self.engine.pause(false);
-        self.check(go);
-        self.playback.paused = false;
+        self.hold(false);
     }
 
     /// Play these songs instead of the list there is.
@@ -998,9 +1031,7 @@ impl App {
                 self.queue.restore(before.queue);
                 self.play_from(self.queue.at().unwrap_or(0), at);
                 if paused {
-                    let hold = self.engine.pause(true);
-                    self.check(hold);
-                    self.playback.paused = true;
+                    self.hold(true);
                 }
             }
         }
@@ -1311,13 +1342,22 @@ impl App {
 
     fn pause(&mut self) {
         if self.playback.is_playing() {
-            let pause = self.engine.pause(!self.playback.paused);
-            self.check(pause);
+            self.hold(!self.playback.paused);
         } else if self.queue.len() > 0 {
             // One that waits goes on, and any other begins.
             self.play_from(self.queue.at().unwrap_or(0), self.playback.position());
         } else {
             self.play(Scope::Chosen);
+        }
+    }
+
+    /// Let the song rest or go on. Nobody else does, so mpv is not asked.
+    fn hold(&mut self, on: bool) {
+        let held = self.engine.pause(on);
+        if self.check(held).is_some() {
+            self.playback.position = self.playback.position();
+            self.playback.read_at = self.playback.read_at.map(|_| Instant::now());
+            self.playback.paused = on;
         }
     }
 

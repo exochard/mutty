@@ -212,7 +212,7 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
         app.play_songs(start.files.iter().map(|f| song(f).into()).collect(), 0);
     }
     let shown = show(&mut app, screen, &session, &rx);
-    shown.and(app.keep_stand())
+    shown.and(app.keep_stand(true))
 }
 
 /// A file named on the command line, which stands for itself when unreadable.
@@ -235,6 +235,9 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
             session.paint(background)?;
         }
         session.mouse(app.settings.mouse)?;
+        // Before it is drawn, so that what they have to say shows.
+        app.tend_desktop();
+        let due = app.tend_stand();
         execute!(stdout(), BeginSynchronizedUpdate)?;
         terminal.draw(|frame| screen.draw(frame, app))?;
         let trouble = screen.hang(&mut stdout())?;
@@ -244,8 +247,7 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
             continue;
         }
 
-        app.tend_desktop();
-        let waits = [app.tend_stand(), screen.next_change(app)];
+        let waits = [due, screen.next_change(app)];
         let until = waits.into_iter().flatten().min().map(|wait| Instant::now() + wait);
         let first = match until {
             Some(until) => rx.recv_timeout(until.saturating_duration_since(Instant::now())),

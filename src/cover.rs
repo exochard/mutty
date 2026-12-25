@@ -238,7 +238,7 @@ impl Cover {
         let light = 0.94 * (135.0 / mean.max(1.0)).min(1.0);
         // How much of it is left at an edge that sinks into the ground. Names
         // are often printed right there.
-        let sunk = |place: f32| 0.5 + 0.5 * ease(place);
+        let sunk = |place: f32| 0.6 + 0.4 * ease(place);
         for (x, y, pixel) in sleeve.enumerate_pixels() {
             let (to_x, to_y) = (corner.x + x, corner.y + y);
             if to_x >= image.width() || to_y >= image.height() {

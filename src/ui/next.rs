@@ -12,8 +12,8 @@ use crate::layout::Pane;
 use crate::queue::{Coming, Queue};
 use crate::text::{clock, width};
 
-/// Rows for the heading, the line and a free one.
-const HEAD: u16 = 3;
+/// Rows for the heading and the line, each with a free one below.
+const HEAD: u16 = 4;
 /// Rows of a record, which is as high as its sleeve.
 const RECORD: u16 = 3;
 /// Cells from the edge to the names, past the sleeves.
@@ -128,7 +128,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             }
         }
     }
-    c.stretches(at, y + 1, app.settings.symbols.line, &line);
+    c.stretches(at, y + 2, app.settings.symbols.line, &line);
 
     let places = Places::of(parts);
     let first = y + i32::from(HEAD);

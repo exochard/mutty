@@ -70,7 +70,6 @@ mod ffi {
 
     pub const FORMAT_NONE: c_int = 0;
     pub const FORMAT_STRING: c_int = 1;
-    pub const FORMAT_FLAG: c_int = 3;
     pub const FORMAT_INT64: c_int = 4;
     pub const FORMAT_DOUBLE: c_int = 5;
     pub const FORMAT_NODE_MAP: c_int = 8;
@@ -279,7 +278,6 @@ impl Mpv {
     pub fn observe(&self, id: u64, name: &str, kind: PropKind) -> Result<(), Error> {
         let n = cstring(name)?;
         let format = match kind {
-            PropKind::Flag => ffi::FORMAT_FLAG,
             PropKind::Double => ffi::FORMAT_DOUBLE,
             PropKind::Text => ffi::FORMAT_STRING,
         };
@@ -325,8 +323,6 @@ impl Mpv {
                 let value = match prop.format {
                     ffi::FORMAT_NONE => PropValue::Unavailable,
                     // SAFETY: the data pointer matches the declared format.
-                    ffi::FORMAT_FLAG => PropValue::Flag(unsafe { *(prop.data as *const c_int) } != 0),
-                    // SAFETY: the same.
                     ffi::FORMAT_DOUBLE => PropValue::Double(unsafe { *(prop.data as *const f64) }),
                     ffi::FORMAT_STRING => {
                         // SAFETY: for strings, data points to a char*.
@@ -359,7 +355,6 @@ impl Drop for Mpv {
 
 #[derive(Clone, Copy, Debug)]
 pub enum PropKind {
-    Flag,
     Double,
     Text,
 }
@@ -367,7 +362,6 @@ pub enum PropKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PropValue {
     Unavailable,
-    Flag(bool),
     Double(f64),
     Text(String),
 }

@@ -23,7 +23,6 @@ pub enum EngineEvent {
     /// Sound is running again, after a start or a seek.
     Running,
     Length(f64),
-    Paused(bool),
     Codec(String),
     SampleRate(f64),
 }
@@ -31,14 +30,12 @@ pub enum EngineEvent {
 #[derive(Clone, Copy)]
 enum Watched {
     Length,
-    Paused,
     Codec,
     SampleRate,
 }
 
-const WATCHED: [(Watched, &str, PropKind); 4] = [
+const WATCHED: [(Watched, &str, PropKind); 3] = [
     (Watched::Length, "duration", PropKind::Double),
-    (Watched::Paused, "pause", PropKind::Flag),
     (Watched::Codec, "audio-codec-name", PropKind::Text),
     (Watched::SampleRate, "audio-params/samplerate", PropKind::Double),
 ];
@@ -234,7 +231,6 @@ fn property(id: u64, value: PropValue) -> Option<EngineEvent> {
     let (watched, _, _) = WATCHED.get(id as usize)?;
     Some(match (watched, value) {
         (Watched::Length, PropValue::Double(secs)) => EngineEvent::Length(secs),
-        (Watched::Paused, PropValue::Flag(on)) => EngineEvent::Paused(on),
         (Watched::Codec, PropValue::Text(name)) => EngineEvent::Codec(name),
         (Watched::SampleRate, PropValue::Double(rate)) => EngineEvent::SampleRate(rate),
         // Between files the properties have no value.

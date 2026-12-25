@@ -382,6 +382,22 @@ fn an_output_that_does_not_work_is_not_the_songs_fault() {
     t.see("Settings loaded");
     t.keys(" ");
     t.see("2/4");
+    // The second at which one was is not lost either.
+    t.keys("G\r");
+    t.see("4/4  0:0");
+    t.keys(":seek 30\r");
+    t.see("4/4  0:3");
+    let text = fs::read_to_string(t.home.join("config/mutty/config.toml")).unwrap();
+    fs::write(
+        t.home.join("config/mutty/config.toml"),
+        text.replace("null", "nonsense"),
+    )
+    .unwrap();
+    let mut t = t.again(&[music()]);
+    t.see("paused  4/4  0:3");
+    t.keys(" ");
+    t.see("does not work");
+    t.see("paused  4/4  0:3");
 }
 
 #[test]
@@ -436,7 +452,7 @@ fn the_mouse_chooses_plays_and_seeks() {
     t.click(row);
     t.see("4/4");
     // The middle of the wave, between the two times.
-    let (end, y) = t.find("  1:00     ");
+    let (end, y) = t.find("  1:00   ");
     t.click(((8 + end) / 2, y));
     t.until("half a minute", |text| {
         text.contains("0:30 /") || text.contains("0:31 /")
@@ -560,7 +576,7 @@ fn a_new_music_folder_is_read_without_a_restart() {
 
 /// What stands below "Next", without the pictures.
 fn next(text: &str) -> Vec<String> {
-    let after = text.lines().skip_while(|line| !line.contains("  Next")).skip(2);
+    let after = text.lines().skip_while(|line| !line.contains("  Next")).skip(3);
     let words = after.map(|line| {
         line.trim_start_matches([' ', '▀'])
             .split_whitespace()
@@ -1122,6 +1138,17 @@ fn media_keys_and_the_panel_work() {
     bus.hear("Playing");
     ask("Play");
     assert_eq!(is("PlaybackStatus"), "Playing");
+    // However fast they come, the last one counts.
+    for _ in 0..30 {
+        ask("Pause");
+        ask("Play");
+    }
+    ask("PlayPause");
+    ask("PlayPause");
+    t.until("the music", |text| !text.contains("paused"));
+    let before = player.get_property::<i64>("Position").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(player.get_property::<i64>("Position").unwrap() > before + 200_000);
 
     type Data = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
     let data: Data = player.get_property("Metadata").unwrap();
@@ -1142,6 +1169,9 @@ fn media_keys_and_the_panel_work() {
 
     player.set_property("Volume", 0.4).unwrap();
     t.see("Volume 40%");
+    // What is no number changes nothing.
+    player.set_property("Volume", f64::NAN).unwrap();
+    assert_eq!(player.get_property::<f64>("Volume").unwrap(), 0.4);
     player.set_property("LoopStatus", "Playlist").unwrap();
     t.see("repeat all");
     assert_eq!(is("LoopStatus"), "Playlist");
@@ -1279,7 +1309,16 @@ fn a_song_that_is_gone_is_passed_over_the_next_time() {
 
 #[test]
 fn a_disk_that_is_away_keeps_the_place() {
-    let home = home("resume-away");
+    away("resume-away", false);
+}
+
+#[test]
+fn a_disk_that_leaves_an_empty_folder_is_away_too() {
+    away("resume-unmounted", true);
+}
+
+fn away(test: &str, stays_empty: bool) {
+    let home = home(test);
     let (disk, away) = (home.join(".disk"), home.join(".away"));
     fs::create_dir_all(&disk).unwrap();
     for name in ["2.flac", "3.m4a", "4.opus"] {
@@ -1292,17 +1331,79 @@ fn a_disk_that_is_away_keeps_the_place() {
     t.keys("G\rga:seek 30\r");
     t.see("3/4  0:3");
     fs::rename(&disk, &away).unwrap();
+    if stays_empty {
+        fs::create_dir(&disk).unwrap();
+    }
     let mut t = t.again(&[]);
-    t.see("No such file or directory");
-    t.see("paused  3/4  0:3");
+    t.see(if stays_empty {
+        "nothing is there"
+    } else {
+        "No such file or directory"
+    });
+    // What is known of it still shows.
+    let text = t.see("paused  3/4  0:3");
+    assert!(text.contains("Orchard"), "{text}");
     t.keys(" ");
     t.see("does not play");
     t.see("paused  3/4  0:3");
+    if stays_empty {
+        fs::remove_dir(&disk).unwrap();
+    }
     fs::rename(&away, &disk).unwrap();
     t.keys(" ");
     t.until("the music", |text| {
         text.contains("3/4  0:3") && !text.contains("paused")
     });
+    t.see("Reading the music folders again");
+}
+
+#[test]
+fn a_run_of_songs_that_fail_ends_where_it_began() {
+    let home = home("resume-run");
+    let folder = home.join(".songs");
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["2.flac", "3.m4a", "4.opus"] {
+        fs::copy(music().join(name), folder.join(name)).unwrap();
+    }
+    let mut command = Command::new(BIN);
+    command.arg(&folder);
+    let mut t = Term::run(home, command);
+    t.see("Lantern");
+    // The long one first, with the two others after it.
+    t.keys("G\rgaa:seek 30\r");
+    t.see("3/5  0:3");
+    for name in ["2.flac", "3.m4a", "4.opus"] {
+        fs::write(folder.join(name), "no longer music").unwrap();
+    }
+    let mut t = t.again(&[&folder]);
+    t.see("paused  3/5  0:3");
+    t.keys(" ");
+    t.see("Orchard does not play");
+    t.see("paused  3/5  0:3");
+}
+
+#[test]
+fn the_player_closed_last_is_the_one_that_is_kept() {
+    let mut first = Term::start("resume-two", &[music()]);
+    first.see("Orchard");
+    first.keys("G\r:seek 30\r");
+    first.see("4/4  0:3");
+    let mut first = first.again(&[music()]);
+    first.see("paused  4/4  0:3");
+    // Another one on the same home, which is not its own to clear away.
+    let mut command = Command::new(BIN);
+    command.arg(music());
+    let mut second = Term::run(first.home.clone(), command);
+    second.see("paused  4/4  0:3");
+    second.keys("g\r");
+    second.see("Harbour  Mina");
+    second.keys("q");
+    second.ended();
+    second.home = PathBuf::new();
+    drop(second);
+    first.keys(":seek 40\r");
+    first.see("paused  4/4  0:40");
+    first.again(&[music()]).see("paused  4/4  0:40");
 }
 
 #[test]

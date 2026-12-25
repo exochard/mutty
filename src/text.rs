@@ -38,7 +38,7 @@ pub fn fit(s: &str, max: usize) -> String {
         }
     }
     if max > 0 {
-        out.truncate(out.trim_end().len());
+        out.truncate(out.trim_end_matches([' ', '.']).len());
         out.push('…');
     }
     out
