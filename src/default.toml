@@ -15,8 +15,9 @@ resume = true
 # Media keys, and the player controls in the panel of the desktop.
 desktop = true
 
-# How covers are drawn: kitty lays them under the text, blocks paints them with
-# coloured cells, and auto takes the best the terminal can do.
+# What covers and large letters are made of: dots, eight to a cell, which need a
+# terminal of 2025 or later, or blocks, two to a cell, which show everywhere.
+# auto takes dots in kitty.
 pictures = "auto"
 
 # The screens, in order. Keys 1 to 9 open them.
@@ -37,9 +38,9 @@ show = []
 # another view.
 #
 # title    what plays, in the lines of text you give it
-# notes    the notes of the song as they come, in a terminal with pictures
+# notes    the notes of the song as they come
 # wave     how loud the song is from start to end, and where it is now
-# cover    the sleeve of what plays, sinking into the ground
+# cover    the sleeve of what plays
 # index    the places songs come from, and every record
 # records  the records one below the other with their songs, or what a search
 #          has found
@@ -55,135 +56,155 @@ show = []
 # to half of the view, or `fit`, as tall as the records or the queue in it need:
 # the queue up to half of the view, and the records up to what the queue leaves.
 # A column can be `fit` too, as wide as the title in it.
-# gap leaves cells between columns, gap_rows lines between rows. The lists named
-# by `drawers` are only there while the cursor is in them. With less room than
-# `small_under`, columns x rows, the view named by `small` takes over.
+# lines draws lines around and between everything in the view, and what a pane is
+# called stands in the one above it. Without them gap leaves cells between
+# columns and gap_rows lines between rows. The lists named by `drawers` are only
+# there while the cursor is in them. With less room than `small_under`, columns x
+# rows, the view named by `small` takes over.
 
 [view.player]
-columns = "3 1fr 5 93"
 rows = "1fr 1"
+columns = "3 1fr 3"
 draw = """
-. page .    aside
-. line line line
+wide wide wide
+.    line .
 """
 small_under = "241x56"
 small = "half"
 
+[view.wide]
+lines = true
+columns = "1fr 90"
+draw = "page aside"
+
 [view.page]
-columns = "48 4 1fr"
-rows = "2 7 6 5 1 1fr"
+lines = true
+columns = "46 1fr"
+rows = "15 5 1fr"
 draw = """
-.     .     .
-title title title
-by    by    by
-wave  wave  wave
-.     .     .
-index .     records
+head  head
+wave  wave
+index records
+"""
+
+[view.head]
+columns = "2 1fr 2"
+rows = "1 8 5 1fr"
+draw = """
+. .     .
+. title .
+. by    .
+. .     .
 """
 
 [view.by]
 columns = "fit 6 1fr"
-rows = "5 1fr"
-draw = """
-title-by . notes
-.        . .
-"""
+draw = "title-by . notes"
 
 [view.aside]
-columns = "1 1fr"
-rows = "43 2 1fr"
+lines = true
+rows = "square 1fr"
 draw = """
-.    cover
-.    .
-next next
+cover
+queue
 """
 
-[view.next]
-columns = "1fr 3"
-draw = "queue ."
-
 [view.half]
+rows = "1fr 1"
 columns = "3 1fr 3"
-rows = "20 1fr 1"
 draw = """
-head-half  head-half  head-half
-lists-half lists-half lists-half
-.          line       .
+high high high
+.    line .
 """
 small_under = "140x56"
 small = "small"
 
-[view.head-half]
-columns = "3 1fr 3 41"
-rows = "2 5 7 5 1fr 1"
+[view.high]
+lines = true
+columns = "45 1fr"
+draw = "left right"
+
+[view.left]
+lines = true
+rows = "square 1fr"
 draw = """
-. .          . cover
-. title-half . cover
-. by         . cover
-. wave       . cover
-. .          . cover
-. .          . .
+cover
+index
 """
 
-[view.lists-half]
-columns = "3 39 3 3 1fr 3"
-rows = "fit 2 1fr"
+[view.right]
+lines = true
+rows = "17 3 fit 1fr"
 draw = """
-. index . records-half records-half records-half
-. index . .            .            .
-. index . .            queue        .
+head-half
+wave
+records-half
+queue
+"""
+
+[view.head-half]
+columns = "2 1fr 2"
+rows = "1fr 8 5 1fr"
+draw = """
+. .          .
+. title-half .
+. by         .
+. .          .
 """
 
 [view.small]
-columns = "2 1fr 2"
-rows = "8 1fr 1 1"
+rows = "1fr 1"
+columns = "3 1fr 3"
 draw = """
-head-small  head-small  head-small
-lists-small lists-small lists-small
-.           .           .
-.           line        .
+low low  low
+.   line .
+"""
+
+[view.low]
+lines = true
+rows = "7 1fr"
+draw = """
+top
+lists-small
+"""
+
+[view.top]
+lines = true
+columns = "15 1fr"
+draw = "cover beside"
+
+[view.beside]
+lines = true
+rows = "5 1"
+draw = """
+head-small
+wave-small
 """
 
 [view.head-small]
-columns = "2 1fr 3 15"
-rows = "1 2 3 1 1fr 1"
+columns = "2 1fr 2"
+rows = "4 1"
 draw = """
-. .           . cover
-. title-small . cover
-. by-small    . cover
-. wave-small  . cover
-. .           . cover
-. .           . .
-"""
-
-[view.by-small]
-columns = "fit 4 1fr"
-rows = "2 1fr"
-draw = """
-title-by-small . notes
-.              . .
+. title-small    .
+. title-by-small .
 """
 
 [view.lists-small]
-columns = "36 1 1fr 1"
-rows = "fit 1 1fr"
-draw = """
-side records-small records-small records-small
-side .             .             .
-side .             queue         .
-"""
-
-[view.side]
-columns = "2 1fr 2"
+lines = true
+columns = "36 1fr"
+rows = "fit 1fr"
 drawers = "index"
-draw = ". index ."
+draw = """
+index records-small
+index queue
+"""
 
 # ── Panes ──────────────────────────────────────────────────────────────────
 # title: the heading. places: the one above the places in the index.
-# text: *bold*, ~quiet~, ^accent^. A line that starts with "3x " is three times as
-#   large, up to seven, or as large as it fits. What follows a | goes to the
-#   right, in a size of its own if it has one. Text between two fields shows
-#   while both have something to tell.
+# text: *bold*, ~quiet~, ^accent^. A line that starts with "8x " or "4x " has
+#   letters of so many rows, drawn with dots, or smaller ones where they do not
+#   fit. What follows a | goes to the right, in a size of its own if it has one.
+#   Text between two fields shows while both have something to tell.
 #   Fields: title artist album year format state elapsed length left volume
 #   shuffle repeat number
 # columns: no mark title artist album year date genre format kbps khz size time
@@ -191,30 +212,34 @@ draw = ". index ."
 #   queue and what is marked. While a title has too little room, those that
 #   matter least step aside. In the queue they are for the songs that were added.
 # found: the same for what a search finds.
-# sleeve: rows of a sleeve. name: how many times as large the name of a record is.
+# sleeve: rows of a sleeve. name: rows of the letters of a record's name, 1, 4
+#   or 8.
 # speed: cells that the notes move by in a second.
 
 [pane.title]
-text = "6x *{title}*"
+text = "8x *{title}* | 8x ~{elapsed}~"
 
 [pane.title-half]
-text = "4x *{title}*"
+text = "8x *{title}* | 8x ~{elapsed}~"
 
 [pane.title-small]
-text = "2x *{title}* | 1x ~{shuffle}  {repeat}~  *{state}*"
+text = "4x *{title}* | 4x ~{elapsed}~"
 
 [pane.title-by]
-text = ["2x ^{artist}^", "", "2x {year}  {album}"]
+text = ["4x ^{artist}^", "{year}  {album}"]
+
+[pane.title-by-half]
+text = ["*^{artist}^*", "{year}  {album}"]
 
 [pane.title-by-small]
-text = ["^{artist}^", "{year}  {album}"]
+text = "*^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*"
 
-# Above the line, or at both ends of it in a row of its own.
+# In the line above the wave, or in one row without lines at both of its ends.
 [pane.wave]
-text = "2x *{elapsed}*  *{state}* | ~{shuffle}  {repeat}~  {length}"
+text = "*{state}* | ~{shuffle}  {repeat}~  {length}"
 
 [pane.wave-small]
-text = "*{elapsed}* | {length}"
+text = "| {length}"
 
 [pane.notes]
 speed = 17
@@ -227,11 +252,11 @@ title = "Records"
 columns = "no:2 time:7 mark:3 title:1fr size:6 kbps:9"
 found = "title:9fr artist:5fr album:6fr time:9"
 sleeve = 20
-name = 3
+name = 4
 
 [pane.records-half]
 sleeve = 18
-name = 2
+name = 4
 
 [pane.records-small]
 sleeve = 9
@@ -250,7 +275,9 @@ columns = "title:3fr artist:2fr"
 # accent               names and marks of records. "cover": each from its own
 # line                 the part of a song that is still to come
 # cursor               the row that the keys act on
-# panel                the menu and the page of keys
+# panel                the menu and the page of keys, or "cover" too
+# frame                the lines between the panes. Without one they are a shade
+#                      between text and background
 # background           below everything: #rrggbb, "terminal", or "cover" for the
 #                      shade of what plays
 # error
@@ -263,8 +290,6 @@ paused = "⏸"
 marked = "●"
 record = "■"
 line = "━"
-# From lowest to full, for the song's line in terminals without pictures.
-bars = "▁▂▃▄▅▆▇█"
 shuffle = "shuffle"
 repeat = "repeat all"
 repeat_one = "repeat one"

@@ -169,21 +169,27 @@ impl Listed {
     }
 }
 
+/// So many songs tell which cover is that of their record.
+const SAMPLES: usize = 5;
+
 /// Sorted by artist, year, album, disc and number.
 #[derive(Debug, Default)]
 pub struct Library(pub Vec<Listed>);
 
 impl Library {
-    /// The first song of every record, by what `Song::record` calls it.
-    pub fn first_songs(&self) -> HashMap<String, PathBuf> {
+    /// The first song of every record and some more of them, by what
+    /// `Song::record` calls it.
+    pub fn samples(&self) -> HashMap<String, Vec<PathBuf>> {
         let records = self.0.chunk_by(Listed::same_record);
-        let first = |songs: &[Listed]| {
+        let some = |songs: &[Listed]| {
+            let count = songs.len().min(SAMPLES);
+            let at = |i: usize| i * (songs.len() - 1) / (count - 1).max(1);
             (
                 record_name(&songs[0].owner, &songs[0].record),
-                songs[0].song.path.clone(),
+                (0..count).map(|i| songs[at(i)].song.path.clone()).collect(),
             )
         };
-        records.map(first).collect()
+        records.map(some).collect()
     }
 
     pub fn new(songs: impl IntoIterator<Item = Arc<Song>>) -> Self {
@@ -700,9 +706,14 @@ mod tests {
         assert_eq!(order, ["A 1", "First 1", "Second 1", "Second 2", "Z 1"]);
         let second = song("The Beta Band", 1999, "Second", 2);
         assert_eq!(
-            library.first_songs().get(&second.record()),
-            Some(&library.0[2].song.path)
+            library.samples().get(&second.record()),
+            Some(&library.0[2..4].iter().map(|l| l.song.path.clone()).collect())
         );
+        // Of a long one some from all of it.
+        let long = Library::new((1..=30).map(|no| Arc::new(song("Zed", 1990, "Z", no))));
+        let some = &long.samples()[&long.0[0].song.record()];
+        let whole = [0, 7, 14, 21, 29].map(|i| long.0[i].song.path.clone());
+        assert_eq!(some[..], whole);
     }
 
     #[test]

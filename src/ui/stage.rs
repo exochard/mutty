@@ -1,35 +1,28 @@
 //! What plays: its name in large letters, and its line. The line is as high as
 //! the song is loud, lit as far as it has come.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::ops::Range;
 use std::time::Duration;
 
-use image::{Rgba, RgbaImage};
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::layout::{Margin, Rect};
+use ratatui::style::Style;
+use ratatui::text::Span;
 
-use super::canvas::{Canvas, Cells};
-use super::{blend, bold};
+use super::canvas::{Canvas, Cells, PAD};
+use super::{blend, bold, letters};
 use crate::analysis::MOMENTS;
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
-use crate::pictures::{Layer, Part};
+use crate::dots;
+use crate::layout::Pane;
 use crate::queue::Repeat;
 use crate::template::{Filled, Look, Slot};
-use crate::text::{clock, width};
+use crate::text::{clock, fit, width};
 
 /// Between looks at a song that is still being heard.
 const GROWTH: Duration = Duration::from_millis(66);
 /// The mark for now is drawn anew no more often than this.
 const LEAST: f64 = 0.04;
-/// Pixels: how wide the mark for now is, and the gap after each bar.
-const NOW: u32 = 3;
-const GAP: u32 = 2;
-/// How much of the line's height the loudest bar takes, and the least half of
-/// a bar in pixels.
-const TALLEST: f32 = 0.6;
-const FLATTEST: f32 = 1.5;
 
 fn slot(app: &App, slot: Slot) -> String {
     let song = app.subject();
@@ -69,20 +62,15 @@ fn slot(app: &App, slot: Slot) -> String {
 /// Lines of text, each as large as it is meant to be.
 pub fn title(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let mut y = area.y;
+    let pad = if c.is_framed { PAD } else { 0 };
+    let at = Cells::of(area).within(pad, pad);
     for line in &style.text {
-        let sizes = if c.large_text { line.sizes } else { [1; 2] };
-        let high = sizes[0].max(sizes[1]);
+        let high = line.sizes[0].max(line.sizes[1]);
         if y + high > area.bottom() {
             return;
         }
-        words(
-            c,
-            app,
-            Cells::of(area),
-            y.into(),
-            sizes,
-            line.text.fill(|s| slot(app, s)),
-        );
+        let text = line.text.fill(|s| slot(app, s));
+        words(c, app, at, y.into(), line.sizes, text);
         y += high;
     }
 }
@@ -90,7 +78,7 @@ pub fn title(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
 /// How many cells the widest line of a title takes.
 pub fn columns(app: &App, style: &PaneStyle) -> u16 {
     let lines = style.text.iter().map(|line| {
-        let sizes = if app.large_text { line.sizes } else { [1; 2] };
+        let sizes = line.sizes;
         let (left, right) = line.text.fill(|s| slot(app, s));
         let long = |side: Filled, size| {
             let cells = side.iter().map(|(_, text)| cells(text, size));
@@ -110,26 +98,74 @@ pub fn columns(app: &App, style: &PaneStyle) -> u16 {
 /// not fit.
 fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, right): (Filled, Filled)) {
     let all = |side: &Filled| side.iter().map(|(_, text)| text.as_str()).collect::<String>();
-    let of_right = c.size_of(&all(&right), sizes[1], at.width);
-    let taken = cells(&all(&right), of_right);
+    let (told, ending) = (all(&left), all(&right));
+    let of_right = c.size_of(&ending, sizes[1], at.width);
+    let taken = cells(&ending, of_right);
     let mut place = Cells {
         x: at.end().saturating_sub(taken).max(at.x),
         width: taken.min(at.width),
     };
-    let gap = if taken > 0 { 2 * sizes[0] } else { 0 };
+    if of_right > 1 {
+        // It ends with its last dot.
+        place.x += letters::bearings(&ending, of_right)[1];
+    }
+    let gap = if taken > 0 { 2 * sizes[0].min(4) } else { 0 };
     let mut rest = at.within(0, taken + gap);
-    let of_left = c.size_of(&all(&left), sizes[0], rest.width);
-    let ground = y + i32::from(of_left.max(of_right));
-    for (look, text) in left {
-        let style = styled(c, app, look);
-        c.large(rest, ground - i32::from(of_left), &text, of_left, style);
-        rest = rest.within(cells(&text, of_left), 0);
+    let most = sizes[0].max(sizes[1]);
+    let ground = y + i32::from(most - letters::below(most));
+    let of_left = c.size_of(&told, sizes[0], rest.width);
+    // One that is too long for its size gets two lines of half of that.
+    let half = sizes[0] / 2;
+    let halves = halves(&told, usize::from(rest.width / half.max(1)));
+    if let (Some((look, _)), Some(halves)) = (left.first(), halves)
+        && of_left < sizes[0]
+        && half > 1
+        && halves.iter().all(|line| c.size_of(line, half, rest.width) == half)
+    {
+        let style = styled(c, app, *look);
+        for (row, line) in halves.iter().enumerate() {
+            c.large(rest, y + i32::from(half) * row as i32, line, half, style);
+        }
+    } else {
+        for (look, text) in left {
+            let style = styled(c, app, look);
+            c.large(
+                rest,
+                ground - i32::from(of_left - letters::below(of_left)),
+                &text,
+                of_left,
+                style,
+            );
+            rest = rest.within(cells(&text, of_left), 0);
+        }
     }
     for (look, text) in right {
         let style = styled(c, app, look);
-        c.large(place, ground - i32::from(of_right), &text, of_right, style);
+        c.large(
+            place,
+            ground - i32::from(of_right - letters::below(of_right)),
+            &text,
+            of_right,
+            style,
+        );
         place = place.within(cells(&text, of_right), 0);
     }
+}
+
+/// The same for a line between panes, where there is one size.
+fn spans(c: &Canvas, app: &App, side: Filled) -> Vec<Span<'static>> {
+    let span = |(look, text)| Span::styled(text, styled(c, app, look));
+    side.into_iter().map(span).collect()
+}
+
+/// A text on two lines of so many letters, when it needs both and more than one
+/// word is there.
+fn halves(text: &str, room: usize) -> Option<[String; 2]> {
+    let (end, _) = text.char_indices().nth(room)?;
+    // A space right behind the line is as good as one in it.
+    let end = end + text[end..].chars().next().map_or(0, char::len_utf8);
+    let cut = text[..end].rfind(' ').filter(|cut| *cut > 0)?;
+    Some([text[..cut].to_string(), fit(text[cut..].trim_start(), room)])
 }
 
 /// How many cells a text takes in some size.
@@ -148,140 +184,87 @@ fn styled(c: &Canvas, app: &App, look: Look) -> Style {
     if look.bold { bold(base) } else { base }
 }
 
-/// The line of the song, kept while it does not change.
-#[derive(Default)]
-pub struct Wave {
-    drawn: Option<Drawn>,
-    now: Option<(Color, Arc<RgbaImage>)>,
-    /// Steps it is drawn in from start to end.
-    steps: u32,
-}
-
-/// One picture has the line lit above and unlit below.
-struct Drawn {
-    file: PathBuf,
-    heard: usize,
-    cells: (u16, u16),
-    colors: [Color; 2],
-    image: Arc<RgbaImage>,
-}
-
-impl Wave {
-    pub fn next_change(&self, app: &App) -> Option<Duration> {
-        let growing = app.analysis.as_ref().is_some_and(|a| !a.is_done());
-        let step = app.length() / f64::from(self.steps.max(1));
-        let moving = (app.playback.is_running() && step > 0.0).then(|| {
-            let left = step - app.playback.position() % step;
-            Duration::from_secs_f64(left.max(LEAST))
-        });
-        growing.then_some(GROWTH).into_iter().chain(moving).min()
+/// How loud the song is from start to end, a bar of dots for every cell. What
+/// goes with it stands in the line above, or at both of its ends where there is
+/// one row for all of it.
+pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
+    if app.subject().is_none() {
+        return;
     }
-
-    /// The times above the line, or at both of its ends where there is one row
-    /// for all of it.
-    pub fn draw(&mut self, c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
-        if app.subject().is_none() {
-            return;
-        }
-        let mut place = area;
-        if let Some(line) = style.text.first() {
-            let (left, right) = line.text.fill(|s| slot(app, s));
-            if area.height == 1 {
-                let longest = [&left, &right].map(|side| side.iter().map(|(_, text)| width(text)).sum::<usize>());
-                let ends = longest.into_iter().max().unwrap_or(0) as u16 + 2;
-                place.x += ends.min(area.width / 3);
-                place.width -= ends.min(area.width / 3) * 2;
-            } else {
-                place.height = 2.min(area.height - 1);
-                place.y = area.bottom() - place.height;
-            }
-            let sizes = line
-                .sizes
-                .map(|size| size.min(area.height.saturating_sub(place.height).max(1)));
-            words(c, app, Cells::of(area), area.y.into(), sizes, (left, right));
-        }
-        let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_on());
-        let share = length.map(|length| (app.playback.position() / length).clamp(0.0, 1.0));
-        let levels = match &app.analysis {
-            Some(analysis) => levels(&analysis.powers(), app.length(), place.width.into()),
-            None => levels(&[], app.length(), place.width.into()),
-        };
-        // Stopped or paused, all of it is unlit.
-        let lit = match app.playback.is_running() {
-            true => c.colors.accent(c.colors.now),
-            false => blend(c.colors.line, c.colors.text, 0.35),
-        };
-        c.hit(Cells::of(place), place.y.into(), place.height, Hit::Timeline);
-        if c.pictures.are_placed() {
-            self.lay(c, app, place, &levels, share, lit);
+    let mut place = area.inner(Margin::new(PAD, 0));
+    let mut y = area.y;
+    if let Some(line) = style.text.first() {
+        let (left, right) = line.text.fill(|s| slot(app, s));
+        if c.is_framed || area.height > 1 {
+            let (left, right) = (spans(c, app, left), spans(c, app, right));
+            y = c.heading(area, left, right).y.min(area.bottom() - 1);
         } else {
-            self.steps = place.width.into();
-            letters(c, app, place, &levels, share, lit);
+            let ends = [&left, &right].map(|side| side.iter().map(|(_, text)| width(text)).sum::<usize>() as u16);
+            let ends = ends.map(|long| if long > 0 { (long + 2).min(place.width / 3) } else { 0 });
+            words(c, app, Cells::of(place), y.into(), [1; 2], (left, right));
+            place.x += ends[0];
+            place.width -= ends[0] + ends[1];
         }
     }
-
-    fn lay(&mut self, c: &mut Canvas, app: &App, area: Rect, levels: &[f32], share: Option<f64>, lit: Color) {
-        let Some(song) = app.subject() else { return };
-        let cell = c.pictures.cell();
-        let heard = app.analysis.as_ref().map_or(0, |a| a.powers().len());
-        let colors = [lit, c.colors.line];
-        let cells = (area.width, area.height);
-        let is_same = |d: &Drawn| d.file == song.path && (d.heard, d.cells, d.colors) == (heard, cells, colors);
-        if !self.drawn.as_ref().is_some_and(is_same) {
-            let size = [cell.width, cell.height * area.height].map(u32::from);
-            self.drawn = Some(Drawn {
-                file: song.path.clone(),
-                heard,
-                cells,
-                colors,
-                image: Arc::new(bars(levels, size, colors)),
-            });
-        }
-        let Some(drawn) = &self.drawn else { return };
-        let (width, height) = (drawn.image.width(), drawn.image.height() / 2);
-        self.steps = width;
-        let past = (share.unwrap_or(0.0) * f64::from(width)) as u32;
-        // Both parts meet at the edge of a cell, which the mark covers.
-        let met = past / u32::from(cell.width) * u32::from(cell.width);
-        let part = |x, y, width| Part {
-            x,
-            y,
-            width,
-            height,
-            ..Part::default()
+    (place.y, place.height) = (y, area.bottom() - y);
+    let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_on());
+    let share = length.map(|length| (app.playback.position() / length).clamp(0.0, 1.0));
+    let levels = match &app.analysis {
+        Some(analysis) => levels(&analysis.powers(), app.length(), place.width.into()),
+        None => levels(&[], app.length(), place.width.into()),
+    };
+    // Stopped or paused, all of it is unlit.
+    let lit = match app.playback.is_running() {
+        true => c.colors.accent(c.colors.now),
+        false => blend(c.colors.line, c.colors.text, 0.35),
+    };
+    c.hit(Cells::of(place), place.y.into(), place.height, Hit::Timeline);
+    let high = u32::from(place.height) * c.dots[1];
+    let past = share.map(|share| (share * f64::from(place.width)) as u16);
+    for (x, level) in (0..place.width).zip(levels) {
+        let (bar, color) = match past {
+            Some(past) if x == past => (0..high, c.colors.bright),
+            Some(past) if x < past => (bar(level, high, place.height), lit),
+            _ => (bar(level, high, place.height), c.colors.line),
         };
-        let at = |x: u32| (area.x + (x / u32::from(cell.width)) as u16, area.y);
-        c.lay(&drawn.image, (area.x, area.y), part(0, 0, met), Layer::Line);
-        c.lay(&drawn.image, at(met), part(met, height, width - met), Layer::Line);
-        if share.is_none() {
-            return;
+        for y in 0..place.height {
+            let is_on = |right: u32, down: u32| {
+                let row = u32::from(y) * c.dots[1] + down;
+                // A free dot keeps the bars apart.
+                right == 0 && bar.contains(&row)
+            };
+            let on = dots::which(c.dots, is_on);
+            let cell = c.f.buffer_mut().cell_mut((place.x + x, place.y + y));
+            if let Some(cell) = cell.filter(|_| on != 0) {
+                cell.set_char(dots::character(on)).set_fg(color);
+            }
         }
-        let now = match &self.now {
-            Some((color, image)) if *color == c.colors.bright && image.height() == height => image.clone(),
-            _ => Arc::new(RgbaImage::from_pixel(NOW, height, pixel(c.colors.bright))),
-        };
-        self.now = Some((c.colors.bright, now.clone()));
-        let past = past.min(width.saturating_sub(NOW));
-        let right = (past % u32::from(cell.width)) as u16;
-        c.lay(
-            &now,
-            at(past),
-            Part {
-                right,
-                ..part(0, 0, NOW)
-            },
-            Layer::Mark,
-        );
     }
 }
 
-/// A colour as pictures have it.
-pub fn pixel(color: Color) -> Rgba<u8> {
-    match color {
-        Color::Rgb(r, g, b) => Rgba([r, g, b, 255]),
-        // The terminal's own colours are not known; this is between them.
-        _ => Rgba([150, 150, 150, 255]),
+/// The dots of a bar from the top, as many above the middle as below it. In one
+/// row there are too few for that, so there it stands on the ground.
+fn bar(level: f32, high: u32, rows: u16) -> Range<u32> {
+    let tall = |most: u32| 1 + (level * most.saturating_sub(1) as f32).round() as u32;
+    match rows {
+        0 | 1 => high - tall(high)..high,
+        _ => {
+            let half = tall(high / 2 - 1);
+            high / 2 - half..high / 2 + half
+        }
     }
+}
+
+/// How long the wave stays true by itself.
+pub fn next_change(app: &App) -> Option<Duration> {
+    let bars = app.placed.area(Pane::Wave)?.width;
+    let growing = app.analysis.as_ref().is_some_and(|a| !a.is_done());
+    let step = app.length() / f64::from(bars.max(1));
+    let moving = (app.playback.is_running() && step > 0.0).then(|| {
+        let left = step - app.playback.position() % step;
+        Duration::from_secs_f64(left.max(LEAST))
+    });
+    growing.then_some(GROWTH).into_iter().chain(moving).min()
 }
 
 /// How loud each of so many parts of a song is, from 0 for its quietest to 1.
@@ -320,55 +303,29 @@ fn levels(powers: &[f32], length: f64, count: usize) -> Vec<f32> {
     levels
 }
 
-/// A bar for every cell, once in each of two colours, one above the other.
-fn bars(levels: &[f32], [cell, height]: [u32; 2], colors: [Color; 2]) -> RgbaImage {
-    let colors = colors.map(pixel);
-    let middle = (height as f32 - 1.0) / 2.0;
-    RgbaImage::from_fn(cell * levels.len() as u32, height * 2, |x, y| {
-        let level = levels[(x / cell) as usize];
-        let half = ((0.08 + 0.92 * level) * height as f32 * TALLEST / 2.0).round() + 0.5;
-        let is_on = ((y % height) as f32 - middle).abs() <= half.max(FLATTEST);
-        match is_on && x % cell < cell.saturating_sub(GAP).max(1) {
-            true => colors[(y / height) as usize],
-            false => Rgba([0; 4]),
-        }
-    })
-}
-
-/// The same with the terminal's own letters.
-fn letters(c: &mut Canvas, app: &App, area: Rect, levels: &[f32], share: Option<f64>, lit: Color) {
-    let past = share.map(|share| (share * f64::from(area.width)) as u16);
-    let bars = app.settings.symbols.bars;
-    for (x, level) in (0..area.width).zip(levels) {
-        let color = match x {
-            _ if Some(x) == past => c.colors.bright,
-            _ if past.is_some_and(|past| x < past) => lit,
-            _ => c.colors.line,
-        };
-        let filled = 1 + (level * (f32::from(area.height) * 8.0 - 1.0)).round() as u16;
-        for y in 0..area.height {
-            let here = filled.saturating_sub(y * 8).min(8);
-            let place = (area.x + x, area.bottom() - 1 - y);
-            if let Some(cell) = c.f.buffer_mut().cell_mut(place).filter(|_| here > 0) {
-                cell.set_char(bars[usize::from(here) - 1]).set_fg(color);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bars_are_as_high_as_it_is_loud() {
-        let [lit, unlit] = [Color::Rgb(9, 0, 0), Color::Rgb(0, 9, 0)];
-        let image = bars(&[0.0, 1.0], [7, 30], [lit, unlit]);
-        let high = |x: u32, rows: std::ops::Range<u32>| rows.filter(|y| image.get_pixel(x, *y).0[3] > 0).count();
-        assert_eq!((image.width(), image.height()), (14, 60));
-        assert_eq!((high(0, 0..30), high(7, 0..30), high(7, 30..60)), (4, 20, 20));
-        assert_eq!(high(6, 0..60), 0);
-        assert_eq!((image.get_pixel(8, 15).0[0], image.get_pixel(8, 45).0[1]), (9, 9));
+    fn a_long_title_takes_two_lines() {
+        let two = |text, room| halves(text, room).map(|lines| lines.join("|"));
+        assert_eq!(
+            two("Jack the Stripper / Fairies", 20).unwrap(),
+            "Jack the Stripper /|Fairies"
+        );
+        // The first line may be full to its last letter.
+        assert_eq!(two("Hand of Doom", 7).unwrap(), "Hand of|Doom");
+        assert_eq!(two("Hand of Doom, live", 7).unwrap(), "Hand of|Doom,…");
+        assert_eq!((two("Doom", 7), two("Doomsday", 7)), (None, None));
+    }
+
+    #[test]
+    fn a_bar_is_as_high_as_it_is_loud() {
+        assert_eq!([0.0, 0.5, 1.0].map(|level| bar(level, 24, 6)), [11..13, 6..18, 1..23]);
+        // One row of dots, and one of blocks.
+        assert_eq!([0.0, 0.5, 1.0].map(|level| bar(level, 4, 1)), [3..4, 1..4, 0..4]);
+        assert_eq!([0.0, 1.0].map(|level| bar(level, 2, 1)), [1..2, 0..2]);
     }
 
     #[test]

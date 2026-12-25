@@ -7,25 +7,28 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use image::RgbaImage;
 
-use crate::cover::{Cover, Scene, Tint};
+use crate::cover::{Cover, Tint};
 
 /// Bytes of pictures to keep. Those asked for last are kept in any case.
 const ROOM: usize = 96 << 20;
 
-/// What a cover is made into.
+/// How a cover is painted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Cut {
-    /// How many pixels wide and high, and whether it lies further back.
-    Sleeve(u32, bool),
-    Scene(Scene),
+pub struct Cut {
+    /// How many dots wide and high.
+    pub size: [u32; 2],
+    /// How many of them share the two colours of a cell.
+    pub cell: [u32; 2],
+    /// It lies further back.
+    pub is_far: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Want {
     /// The name of the record, the same for all of its songs.
     pub record: String,
-    /// A song of it, which leads to the cover.
-    pub song: PathBuf,
+    /// Songs of it. The cover that most of them have is that of the record.
+    pub songs: Vec<PathBuf>,
     /// Nothing, when only the colour is needed.
     pub cut: Option<Cut>,
 }
@@ -179,7 +182,7 @@ impl Shared {
             let round = state.round;
             drop(state);
             let record = &wants[0].record;
-            let cover = Cover::of(&wants[0].song);
+            let cover = Cover::of(&wants[0].songs);
             {
                 let mut state = self.state();
                 if state.round == round {
@@ -187,10 +190,7 @@ impl Shared {
                 }
             }
             for cut in wants.iter().filter_map(|want| want.cut) {
-                let image = match &cut {
-                    Cut::Sleeve(side, far) => cover.sleeve(*side, *far),
-                    Cut::Scene(scene) => cover.scene(scene),
-                };
+                let image = cover.sleeve(&cut);
                 let mut state = self.state();
                 if state.round != round {
                     break;
@@ -220,8 +220,16 @@ mod tests {
     fn want(record: &str, side: Option<u32>) -> Want {
         Want {
             record: record.into(),
-            song: "/nowhere/1.mp3".into(),
-            cut: side.map(|side| Cut::Sleeve(side, false)),
+            songs: vec!["/nowhere/1.mp3".into()],
+            cut: side.map(cut),
+        }
+    }
+
+    fn cut(side: u32) -> Cut {
+        Cut {
+            size: [side; 2],
+            cell: [1, 2],
+            is_far: false,
         }
     }
 
@@ -237,14 +245,16 @@ mod tests {
             ..State::default()
         };
         let sides = |wants: Vec<Want>| wants.iter().map(|w| (w.record.clone(), w.cut)).collect::<Vec<_>>();
-        let cut = |side| Some(Cut::Sleeve(side, false));
         assert_eq!(
             sides(state.next().unwrap()),
-            [("a".into(), cut(1)), ("a".into(), cut(2))]
+            [("a".into(), Some(cut(1))), ("a".into(), Some(cut(2)))]
         );
         // While it is read nobody else begins on it.
         state.wanted.push(want("a", Some(3)));
-        assert_eq!(sides(state.next().unwrap()), [("b".into(), None), ("b".into(), cut(1))]);
+        assert_eq!(
+            sides(state.next().unwrap()),
+            [("b".into(), None), ("b".into(), Some(cut(1)))]
+        );
         assert!(state.next().is_none());
     }
 
@@ -258,7 +268,7 @@ mod tests {
             time: 9,
             ..State::default()
         };
-        let cuts = |times: [u64; 7]| (0..).zip(times).map(|(i, t)| (Cut::Sleeve(i, false), made(t)));
+        let cuts = |times: [u64; 7]| (0..).zip(times).map(|(i, t)| (cut(i), made(t)));
         state.made.insert("a".into(), cuts([1, 2, 3, 4, 5, 6, 9]).collect());
         state.tidy();
         let mut left: Vec<u64> = state.made["a"].values().map(|m| m.asked).collect();
@@ -279,8 +289,8 @@ mod tests {
         gallery.want(vec![want("a", Some(4))]);
         news.recv().unwrap();
         assert_eq!(gallery.tint("a"), Some(Tint::LAMP));
-        assert_eq!(gallery.picture("a", &Cut::Sleeve(4, false)).unwrap().width(), 4);
+        assert_eq!(gallery.picture("a", &cut(4)).unwrap().width(), 4);
         gallery.forget();
-        assert!(gallery.picture("a", &Cut::Sleeve(4, false)).is_none());
+        assert!(gallery.picture("a", &cut(4)).is_none());
     }
 }

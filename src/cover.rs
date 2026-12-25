@@ -2,20 +2,26 @@
 //! the pictures the screen is made of.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::{DynamicImage, Rgb, Rgb32FImage, Rgba, RgbaImage, imageops};
 use lofty::prelude::*;
 use ratatui::style::Color;
 
+use crate::dots;
+use crate::gallery::Cut;
 use crate::library::tags;
 use crate::term::contain;
 
 /// A sleeve that is not in hand keeps this much of its light.
 const FAR: f32 = 0.55;
-/// The dark end of a scene, with room for the grain below it.
-const NIGHT: f32 = 1.0;
+/// How much sharper a cover gets that has been made small.
+const CRISP: f32 = 0.9;
+/// One part in so many of a cover is cut off all around: scans often end with a
+/// line of the paper below.
+const RIM: u32 = 100;
 
 /// The colour a cover is remembered by, without its lightness.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +69,7 @@ impl Tint {
 
     /// Below the whole window while the record plays.
     pub fn ground(self) -> Color {
-        self.shade(0.215, 0.46 * self.depth)
+        self.shade(0.155, 0.3 * self.depth)
     }
 
     /// Below the record that is open.
@@ -120,27 +126,6 @@ impl Tint {
     }
 }
 
-/// A window with one record in it. All sizes are in pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Scene {
-    pub width: u32,
-    pub height: u32,
-    /// Whether the shade of the record reaches over all of it, or there is
-    /// nothing but the sleeve.
-    pub shaded: bool,
-    pub sleeve: Option<Corner>,
-    /// Whether to break up the bands that such a slow change of colour shows.
-    pub grain: bool,
-}
-
-/// Where the sleeve is: its left and upper edge, and its side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Corner {
-    pub x: u32,
-    pub y: u32,
-    pub side: u32,
-}
-
 /// The cover of a record, decoded.
 pub struct Cover {
     /// `None` for a record without a cover, or with one that cannot be read.
@@ -149,11 +134,12 @@ pub struct Cover {
 }
 
 impl Cover {
-    pub fn of(song: &Path) -> Self {
-        let image = picture(song).and_then(|bytes| contain(|| image::load_from_memory(&bytes).ok()).flatten());
+    pub fn of(songs: &[PathBuf]) -> Self {
+        let image = of_record(songs).and_then(|bytes| contain(|| image::load_from_memory(&bytes).ok()).flatten());
         let image = image.map(|image| {
             let side = image.width().min(image.height());
-            image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side)
+            let left = side - side / RIM * 2;
+            image.crop_imm((image.width() - left) / 2, (image.height() - left) / 2, left, left)
         });
         Cover {
             tint: image.as_ref().map_or(Tint::LAMP, Tint::of),
@@ -161,13 +147,17 @@ impl Cover {
         }
     }
 
-    /// A square of so many pixels, or one that lies further back.
-    pub fn sleeve(&self, side: u32, far: bool) -> RgbaImage {
+    /// The cover as it is painted.
+    pub fn sleeve(&self, cut: &Cut) -> RgbaImage {
+        let [wide, high] = cut.size;
         let mut sleeve = match &self.image {
-            Some(image) => image.resize_exact(side, side, FilterType::Lanczos3).to_rgba8(),
-            None => self.plain(side),
+            Some(image) => crisp(&small(image, wide, high)),
+            None => self.plain(wide, high),
         };
-        if far {
+        if cut.cell == [dots::ACROSS, dots::DOWN] {
+            dots::settle(&mut sleeve);
+        }
+        if cut.is_far {
             for pixel in sleeve.pixels_mut() {
                 let [r, g, b, a] = pixel.0;
                 let [r, g, b] = [r, g, b].map(|c| (f32::from(c) * FAR) as u8);
@@ -178,90 +168,52 @@ impl Cover {
     }
 
     /// A sleeve nobody has printed on, a little lighter towards the top.
-    fn plain(&self, side: u32) -> RgbaImage {
+    fn plain(&self, wide: u32, high: u32) -> RgbaImage {
         let [top, bottom] = [self.tint.raised(), self.tint.ground()].map(channels);
-        RgbaImage::from_fn(side, side, |_, y| {
-            let place = y as f32 / side as f32;
+        RgbaImage::from_fn(wide, high, |_, y| {
+            let place = y as f32 / high as f32;
             let mix = |i: usize| (top[i] + (bottom[i] - top[i]) * place).round() as u8;
             Rgba([mix(0), mix(1), mix(2), 255])
         })
     }
-
-    /// The whole sleeve in its corner, sinking into a ground that reaches over
-    /// the window.
-    pub fn scene(&self, scene: &Scene) -> RgbaImage {
-        let Scene { width, height, .. } = *scene;
-        let mut image = RgbaImage::new(width, height);
-        if scene.shaded {
-            self.shade(&mut image, scene.grain);
-        }
-        if let Some(corner) = scene.sleeve {
-            self.lay(&mut image, corner);
-        }
-        image
-    }
-
-    /// Out of the dark at the left, warmer to the right.
-    fn shade(&self, image: &mut RgbaImage, grain: bool) {
-        let (width, height) = image.dimensions();
-        let shade = channels(self.tint.ground());
-        let across: Vec<f32> = (0..width).map(|x| 0.1 + 0.9 * ease(x as f32 / width as f32)).collect();
-        let mut noise = 0x9e37_79b9u32;
-        for (y, row) in (0..).zip(image.chunks_exact_mut(width.max(1) as usize * 4)) {
-            let down = 1.0 - 0.35 * ease(y as f32 / height as f32);
-            for (across, pixel) in across.iter().zip(row.as_chunks_mut::<4>().0) {
-                noise ^= noise << 13;
-                noise ^= noise >> 17;
-                noise ^= noise << 5;
-                let grain = if grain {
-                    (noise as f32 / u32::MAX as f32 - 0.5) * 1.4
-                } else {
-                    0.0
-                };
-                for i in 0..3 {
-                    pixel[i] = (NIGHT + (shade[i] - NIGHT) * across * down + grain).round() as u8;
-                }
-                pixel[3] = u8::MAX;
-            }
-        }
-    }
-
-    fn lay(&self, image: &mut RgbaImage, corner: Corner) {
-        let side = corner.side as f32;
-        let sleeve = self.sleeve(corner.side, false);
-        let sum: u64 = sleeve
-            .pixels()
-            .map(|p| p.0[..3].iter().map(|c| u64::from(*c)).sum::<u64>())
-            .sum();
-        let mean = sum as f32 / (3.0 * side * side).max(1.0);
-        // A bright cover would outshine the title.
-        let light = 0.94 * (135.0 / mean.max(1.0)).min(1.0);
-        // How much of it is left at an edge that sinks into the ground. Names
-        // are often printed right there.
-        let sunk = |place: f32| 0.6 + 0.4 * ease(place);
-        for (x, y, pixel) in sleeve.enumerate_pixels() {
-            let (to_x, to_y) = (corner.x + x, corner.y + y);
-            if to_x >= image.width() || to_y >= image.height() {
-                continue;
-            }
-            let fade = sunk(x as f32 / (side * 0.12)) * sunk((side - y as f32) / (side * 0.16)) * light;
-            let below = image.get_pixel_mut(to_x, to_y);
-            let covers = f32::from(below.0[3]) / 255.0;
-            // Where there is no ground the sleeve itself becomes clear.
-            let whole = fade + covers * (1.0 - fade);
-            for i in 0..3 {
-                let mixed = f32::from(pixel.0[i]) * fade + f32::from(below.0[i]) * covers * (1.0 - fade);
-                below.0[i] = (mixed / whole.max(0.001)).round() as u8;
-            }
-            below.0[3] = (whole * 255.0).round() as u8;
-        }
-    }
 }
 
-/// From 0 to 1 with a soft start and end.
-fn ease(place: f32) -> f32 {
-    let place = place.clamp(0.0, 1.0);
-    place * place * (3.0 - 2.0 * place)
+/// A cover with fewer pixels, each with the mean light of those it stands for.
+fn small(image: &DynamicImage, wide: u32, high: u32) -> Rgb32FImage {
+    let image = image.to_rgb8();
+    let light = Rgb32FImage::from_fn(image.width(), image.height(), |x, y| {
+        Rgb(image.get_pixel(x, y).0.map(linear))
+    });
+    imageops::resize(&light, wide, high, FilterType::Triangle)
+}
+
+/// Bring back the edges that got lost on the way. Nothing gets lighter or darker
+/// than what is around it, or every edge would have a halo.
+fn crisp(light: &Rgb32FImage) -> RgbaImage {
+    let (wide, high) = light.dimensions();
+    let seen: Vec<f32> = light
+        .pixels()
+        .map(|p| gamma(p.0[0] * 0.21 + p.0[1] * 0.72 + p.0[2] * 0.07))
+        .collect();
+    RgbaImage::from_fn(wide, high, |x, y| {
+        let at = |x: u32, y: u32| seen[(y * wide + x) as usize];
+        let (mut low, mut top, mut sum, mut count) = (f32::MAX, 0.0f32, 0.0, 0.0);
+        for y in y.saturating_sub(1)..(y + 2).min(high) {
+            for x in x.saturating_sub(1)..(x + 2).min(wide) {
+                let one = at(x, y);
+                (low, top) = (low.min(one), top.max(one));
+                (sum, count) = (sum + one, count + 1.0);
+            }
+        }
+        let here = at(x, y);
+        let sharp = (here + (here - sum / count) * CRISP).clamp(low, top);
+        let share = sharp / here.max(0.001);
+        let [r, g, b] = light
+            .get_pixel(x, y)
+            .0
+            .map(|c| (gamma(c) * share * 255.0).round() as u8);
+        Rgba([r, g, b, u8::MAX])
+    })
 }
 
 fn channels(color: Color) -> [f32; 3] {
@@ -271,8 +223,28 @@ fn channels(color: Color) -> [f32; 3] {
     }
 }
 
+/// The picture that most of these songs have, and among several the first. Now
+/// and then a song comes with one of its own, such as a still of its video.
+pub fn of_record(songs: &[PathBuf]) -> Option<Vec<u8>> {
+    let mut found: Vec<(Vec<u8>, usize)> = Vec::new();
+    for (i, song) in songs.iter().enumerate() {
+        let Some(own) = picture(song) else { continue };
+        match found.iter_mut().find(|(known, _)| *known == own) {
+            Some((_, count)) => *count += 1,
+            None => found.push((own, 1)),
+        }
+        found.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        // Those that are left can no longer change it.
+        let second = found.get(1).map_or(0, |(_, count)| *count);
+        if found[0].1 >= second + (songs.len() - 1 - i) {
+            break;
+        }
+    }
+    Some(found.into_iter().next()?.0)
+}
+
 /// The cover of a song as it is kept, in the song or beside it.
-pub fn picture(song: &Path) -> Option<Vec<u8>> {
+fn picture(song: &Path) -> Option<Vec<u8>> {
     embedded(song).or_else(|| beside(song))
 }
 
@@ -327,6 +299,22 @@ fn shades(pixels: Vec<[u8; 3]>) -> Vec<([u8; 3], usize)> {
     parts.into_iter().map(mean).collect()
 }
 
+/// How much light a number of a picture stands for, from 0 to 1.
+pub fn linear(c: u8) -> f32 {
+    static LIGHT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|c| match c as f32 / 255.0 {
+            c if c <= 0.040_45 => c / 12.92,
+            c => ((c + 0.055) / 1.055).powf(2.4),
+        })
+    });
+    LIGHT[usize::from(c)]
+}
+
+/// The number for so much light.
+pub fn coded(light: f32) -> u8 {
+    (gamma(light) * 255.0).round() as u8
+}
+
 fn gamma(c: f32) -> f32 {
     if c <= 0.003_130_8 {
         c * 12.92
@@ -336,15 +324,8 @@ fn gamma(c: f32) -> f32 {
 }
 
 /// Oklab, by Björn Ottosson: distances in it match what the eye sees.
-fn to_oklab(rgb: [u8; 3]) -> (f32, f32, f32) {
-    let [r, g, b] = rgb.map(|c| {
-        let c = f32::from(c) / 255.0;
-        if c <= 0.040_45 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    });
+pub fn to_oklab(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let [r, g, b] = rgb.map(linear);
     let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
     let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
@@ -392,35 +373,50 @@ mod tests {
         assert_eq!(cover(|x, _| [x as u8 * 3; 3]).tint, Tint::LAMP);
     }
 
+    fn cut(size: [u32; 2], is_far: bool) -> Cut {
+        let cell = [dots::ACROSS, dots::DOWN];
+        Cut { size, cell, is_far }
+    }
+
     #[test]
-    fn a_sleeve_sinks_into_the_colour_of_its_record() {
-        let red = cover(|_, _| [200, 20, 30]);
-        let corner = Corner {
-            x: 200,
-            y: 0,
-            side: 100,
+    fn a_small_cover_keeps_its_edges_and_its_light() {
+        // Half black and half white, with the edge in the middle of a cell.
+        let half = cover(|x, _| if x < 32 { [0; 3] } else { [255; 3] });
+        let row = |is_far| {
+            let sleeve = half.sleeve(&cut([10, 8], is_far));
+            (0..10).map(|x| sleeve.get_pixel(x, 3).0[0]).collect::<Vec<_>>()
         };
-        let scene = |shaded| {
-            red.scene(&Scene {
-                width: 300,
-                height: 200,
-                shaded,
-                sleeve: Some(corner),
-                grain: true,
-            })
+        let near = row(false);
+        assert!(
+            near[..4].iter().all(|c| *c < 20) && near[6..].iter().all(|c| *c > 235),
+            "{near:?}"
+        );
+        // Further back there is less light.
+        assert!(row(true)[9] < near[9] - 80);
+        // Stripes too fine to be seen have the light of both, which is more than
+        // the mean of their numbers.
+        let stripes = cover(|x, _| [(x % 2) as u8 * 255; 3]).sleeve(&cut([4, 4], false));
+        let grey = stripes.get_pixel(1, 1).0[0];
+        assert!((180..=195).contains(&grey), "{grey}");
+    }
+
+    #[test]
+    fn a_record_has_the_cover_that_most_of_its_songs_have() {
+        let folder = std::env::temp_dir().join(format!("mutty-covers-{}", std::process::id()));
+        let songs: Vec<PathBuf> = (0..5).map(|i| folder.join(format!("{i}/1.mp3"))).collect();
+        let give = |covers: [&str; 5]| {
+            for (song, cover) in songs.iter().zip(covers) {
+                fs::create_dir_all(song.parent().unwrap()).unwrap();
+                fs::write(song.with_file_name("cover.jpg"), cover).unwrap();
+            }
+            String::from_utf8(of_record(&songs).unwrap()).unwrap()
         };
-        let lit = scene(true);
-        let sum = |x, y| lit.get_pixel(x, y).0[..3].iter().map(|c| u32::from(*c)).sum::<u32>();
-        // Dark at the left, warmer to the right, bright only where the sleeve is.
-        assert!(sum(0, 100) < 20 && sum(199, 100) > sum(0, 100) + 20);
-        assert!(sum(280, 10) > 230 && sum(200, 10) < 190 && sum(280, 99) < 190);
-        // It is all there, up to its edges.
-        assert!(sum(201, 98) > sum(199, 98) + 10);
-        // Without the shade there is nothing but the sleeve.
-        let open = scene(false);
-        assert_eq!((open.get_pixel(10, 10).0[3], open.get_pixel(280, 101).0[3]), (0, 0));
-        assert!(open.get_pixel(280, 10).0[3] > 200);
-        assert_eq!(open.get_pixel(280, 10).0[0], 200);
+        assert_eq!(give(["still", "sleeve", "sleeve", "sleeve", "other"]), "sleeve");
+        assert_eq!(give(["a", "b", "a", "b", "c"]), "a");
+        assert_eq!(give(["a", "b", "c", "d", "e"]), "a");
+        assert_eq!(give(["a", "b", "c", "d", "b"]), "b");
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(of_record(&songs).is_none() && of_record(&[]).is_none());
     }
 
     #[test]
@@ -428,8 +424,8 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("mutty-cover-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("cover.png"), "this is no picture").unwrap();
-        let cover = Cover::of(&folder.join("1.mp3"));
-        assert_eq!((cover.tint, cover.sleeve(9, true).width()), (Tint::LAMP, 9));
+        let cover = Cover::of(&[folder.join("1.mp3")]);
+        assert_eq!((cover.tint, cover.sleeve(&cut([9, 8], true)).width()), (Tint::LAMP, 9));
         fs::remove_dir_all(folder).unwrap();
     }
 

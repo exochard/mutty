@@ -91,7 +91,7 @@ impl Search {
 #[derive(Default)]
 pub struct Browser {
     library: Library,
-    first_songs: HashMap<String, PathBuf>,
+    samples: HashMap<String, Vec<PathBuf>>,
     places: Vec<PlaceRow>,
     open: usize,
     /// Library places of the songs in the open place, in order.
@@ -149,7 +149,7 @@ impl Browser {
     /// Show another library and keep the cursor on its song.
     pub fn set_library(&mut self, library: Library) {
         let kept = self.kept();
-        self.first_songs = library.first_songs();
+        self.samples = library.samples();
         self.library = library;
         for row in &mut self.places {
             row.songs = self.library.0.iter().filter(|l| row.place.holds(&l.song)).count();
@@ -207,9 +207,9 @@ impl Browser {
         }
     }
 
-    /// The first song of a record, whose cover stands for all of it.
-    pub fn first_song(&self, record: &str) -> Option<&Path> {
-        self.first_songs.get(record).map(PathBuf::as_path)
+    /// The first song of a record and some more, to tell its cover by.
+    pub fn samples(&self, record: &str) -> Option<&[PathBuf]> {
+        self.samples.get(record).map(Vec::as_slice)
     }
 
     /// Whether there is no song in any place.

@@ -193,8 +193,10 @@ impl Term {
         Term::run(std::mem::take(&mut self.home), command)
     }
 
+    /// What the screen says. The lines around it say nothing.
     fn text(&self) -> String {
-        self.screen.lock().unwrap().screen().contents()
+        let screen = self.screen.lock().unwrap().screen().contents();
+        screen.replace(|c: char| "─│┌┐└┘├┤┬┴┼".contains(c), " ")
     }
 
     fn keys(&mut self, keys: &str) {
@@ -421,7 +423,7 @@ fn a_queue_of_broken_files_stops() {
 fn a_search_narrows_as_it_is_typed() {
     let mut t = Term::start("search", &[music()]);
     let found = |t: &Term, typed: &str, count: &str| {
-        let says = |line: &str| line.contains(&format!("/ {typed}")) && line.trim_end().ends_with(count);
+        let says = |line: &str| line.contains(&format!("/{typed}")) && line.trim_end().ends_with(count);
         t.until(&format!("{count} for {typed}"), |text| text.lines().any(says))
     };
     t.see("Orchard");
@@ -437,7 +439,7 @@ fn a_search_narrows_as_it_is_typed() {
     found(&t, "orch", "  1 song");
     // The first Enter goes to the song, the next one plays it.
     t.keys("\r");
-    t.until("the records again", |text| !text.contains("/ orch"));
+    t.until("the records again", |text| !text.contains("/orch"));
     t.keys("\r");
     t.see("3/4");
 }
@@ -451,9 +453,10 @@ fn the_mouse_chooses_plays_and_seeks() {
     t.click(row);
     t.click(row);
     t.see("4/4");
-    // The middle of the wave, between the two times.
-    let (end, y) = t.find("  1:00   ");
-    t.click(((8 + end) / 2, y));
+    // The middle of the wave, which is below its line and as wide as that.
+    let (end, y) = t.find(" 1:00 ─");
+    let (start, _) = t.find("Long[31m Way");
+    t.click(((start + end + 4) / 2, y + 1));
     t.until("half a minute", |text| {
         text.contains("0:30 /") || text.contains("0:31 /")
     });
@@ -476,13 +479,13 @@ fn a_click_beside_what_was_found_ends_the_search() {
     t.keys("G\rga");
     t.see("+1    ");
     t.keys("/orch");
-    t.see("/ orch");
-    let queued = t.find("+1       Harbour ");
+    t.see("/orch");
+    let queued = t.find("+1        Harbour ");
     t.click(queued);
-    t.until("the records again", |text| !text.contains("/ orch"));
+    t.until("the records again", |text| !text.contains("/orch"));
     // The records are shorter than what was found. One click more, long after
     // the first, plays nothing.
-    let queued = t.find("+1       Harbour ");
+    let queued = t.find("+1        Harbour ");
     std::thread::sleep(Duration::from_millis(450));
     t.click(queued);
     std::thread::sleep(Duration::from_millis(450));
@@ -499,9 +502,9 @@ fn a_search_keeps_the_cursor_until_it_ends() {
     t.keys("G\rga");
     t.see("+1    ");
     t.keys("/orch");
-    t.see("/ orch");
+    t.see("/orch");
     // The wheel turns the list below it, and a search has only one.
-    let queued = t.find("+1       Harbour ");
+    let queued = t.find("+1        Harbour ");
     t.keys(&format!("\x1b[<65;{};{}M", queued.0 + 1, queued.1 + 1));
     t.keys("\ra");
     t.see("Orchard added, +2");
@@ -518,7 +521,7 @@ fn a_search_keeps_the_cursor_until_it_ends() {
     t.see("  1 song");
     t.keys(&format!("\x1b[<2;{};{}M", all.0 + 1, all.1 + 1));
     let text = t.see("Play next");
-    assert!(text.contains("4 songs") && !text.contains("/ way"), "{text}");
+    assert!(text.contains("4 songs") && !text.contains("/way"), "{text}");
 }
 
 #[test]
@@ -578,7 +581,7 @@ fn a_new_music_folder_is_read_without_a_restart() {
 fn next(text: &str) -> Vec<String> {
     let after = text.lines().skip_while(|line| !line.contains("  Next")).skip(3);
     let words = after.map(|line| {
-        line.trim_start_matches([' ', '▀'])
+        line.trim_start_matches([' ', '▀', '▄', '█'])
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
@@ -1467,14 +1470,17 @@ fn the_index_opens_beside_the_records_and_can_be_put_away() {
     // It is a drawer in a window of this size: there while the cursor is in it.
     t.keys("h");
     let text = t.see("Places");
-    let place = text.lines().find(|l| l.contains("  music ")).expect(&text);
-    assert!(place.contains("   4 ") && text.contains("1 / 2"), "{text}");
+    let is_place = |line: &str| line.contains("  music ") && line.contains("   4 ");
+    assert!(text.lines().any(is_place) && text.contains("1 / 2"), "{text}");
     assert!(t.find("0:01     Harbour").0 > alone);
     t.keys("j");
     t.see("2 / 2");
     // It says how many songs of a record were added, not which.
     t.keys("lGakah");
-    t.see("Fields               2 next");
+    t.until("two of Fields", |text| {
+        text.lines()
+            .any(|line| line.contains("■ Fields") && line.contains("  2 next"))
+    });
     t.keys("l");
     t.until("the records alone", |text| !text.contains("Places"));
     // Only what the screen has can be switched, and only that is offered.
@@ -1485,7 +1491,7 @@ fn the_index_opens_beside_the_records_and_can_be_put_away() {
     t.see("Places");
     t.keys(":toggle tabs\r");
     t.see("This screen has no tabs");
-    // They are for terminals with pictures.
+    // They need more room than there is here.
     t.keys("N");
     t.see("This screen has no notes");
     settings(&t.home, "hide = [\"index\"]");
@@ -1503,7 +1509,7 @@ fn a_song_that_waits_already_shows_itself() {
     t.keys("G");
     // Its wave comes once the cursor rests, and is more than a line then.
     t.until("a wave", |text| {
-        text.lines().any(|line| line.contains("  1:00") && line.contains('█'))
+        text.lines().any(|line| line.contains('▄') && line.contains('█'))
     });
 }
 

@@ -6,11 +6,11 @@ mutty is one process. libmpv decodes and plays inside it, and ratatui draws the 
 
 | Thread | Owns | Sends to main |
 | --- | --- | --- |
-| main (`main.rs`, `app.rs`) | all state, and every byte written to the terminal, pictures included | |
+| main (`main.rs`, `app.rs`) | all state, and every byte written to the terminal | |
 | `mpv-events` (`engine.rs`) | waiting for the events of the playing core | `EngineEvent` |
 | `input` | crossterm's reader | keys, clicks, pastes, sizes |
 | `scan` (`library.rs`) | the walk through the music folders; reads tags on all processors | `Scanned` |
-| `covers` (`gallery.rs`) | the pictures on screen: finding covers, decoding and scaling them; half as many as there are processors | `Ready`, when more are |
+| `covers` (`gallery.rs`) | the covers on screen: finding them, decoding them and making them dots; half as many as there are processors | `Ready`, when more are |
 | `analysis` (`analysis.rs`) | a second, silent mpv core for one song | nothing; the drawing reads what has been heard so far |
 | `notes` (`notes.rs`) | the same for the notes of the song that plays, and then of the next one | `Ready`, when all are found |
 | `desktop` (`desktop.rs`) | the connection to the session's D-Bus; zbus answers calls on threads of its own | `Wish` |
@@ -27,10 +27,10 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `template.rs`: lines of text with `{fields}` and marks for bold, quiet and accent.
 - `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, what was added by hand, and what comes next as the screen shows it. `resume.rs` keeps both for the next time.
 - `library.rs`: songs, their sorting, the scan and its cache.
-- `cover.rs`: the cover of a song, the colours in it, and what is made from both: sleeves, and the scene behind everything. `gallery.rs`: makes them in the background, the first on screen first, and keeps them while there is room.
-- `pictures.rs`: brings pictures to the terminal. Each is sent once in a file and then only placed. Without kitty's protocol, or when the terminal leaves the files unread, cells are painted instead, two pixels each.
+- `cover.rs`: the cover of a record, the colours in it, and the sleeve made from it in the size it is drawn in. `gallery.rs`: makes them in the background, the first on screen first, and keeps them while there is room.
+- `dots.rs`: cells as dots, eight or two to each. It knows the character for every pattern of dots, and leaves each cell of a cover the two colours that come closest to it.
 - `app.rs`: what each key, click and message does.
-- `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/stage.rs` has the title and the wave, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
+- `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/letters.rs` has the large letters, `ui/lines.rs` the lines between the panes. `ui/stage.rs` has the title and the wave, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.
 - `desktop.rs`: MPRIS, for media keys and panels. The main loop hands it a copy of what plays when something in it is new; what others ask for comes back as a `Wish`.
 - `analysis.rs`: how loud a song is, 30 times a second. `notes.rs`: which notes it is made of, found only while they show.
@@ -46,8 +46,9 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.
-- A record has one cover and one colour, those of its first song, whichever of its songs is asked for.
-- Pictures lie under the text and show only through cells without a ground. What is placed is compared with the last drawing, so a screen that stands still sends nothing.
+- A record has one cover and one colour, whichever of its songs is asked for: those that most of a few songs spread over it carry, and the first of them where none has more.
+- Everything on screen is a character in a cell, covers and large letters too, so ratatui sends only the cells that changed and a screen that stands still sends nothing.
+- A view with `lines` has a frame around each of its panes, and neighbours share the line between them. A view inside another uses the lines that are there. What a pane is called stands in the line above it.
 - The sound that is heard is never touched. The pictures of it come from other cores, which write samples into a pipe.
 - The scan stays on the disk of the folder it was given. It skips hidden folders and links. The cache holds whether a disk began at that folder: if so, and it is empty and on the disk of its parent now, the disk is away and its songs stay known. Any other empty folder has no songs.
 - Settings are data and start no programs. A file with a mistake changes nothing, and the message names the setting or the line.

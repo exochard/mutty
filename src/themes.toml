@@ -9,7 +9,7 @@ quiet = "#918b83"
 line = "#625d57"
 accent = "cover"
 cursor = "#d9d2c6"
-panel = "#1b1917"
+panel = "cover"
 error = "#d0705a"
 background = "cover"
 

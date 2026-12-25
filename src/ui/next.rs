@@ -2,8 +2,9 @@
 //! rest of the record that plays song by song, then record by record.
 
 use ratatui::layout::Rect;
+use ratatui::text::Span;
 
-use super::canvas::{Canvas, Cells, Stretch};
+use super::canvas::{Canvas, Cells, PAD, Stretch};
 use super::table::{columns, fact};
 use super::{Marks, bold, counted, which_added};
 use crate::app::{App, Hit};
@@ -12,12 +13,13 @@ use crate::layout::Pane;
 use crate::queue::{Coming, Queue};
 use crate::text::{clock, width};
 
-/// Rows for the heading and the line, each with a free one below.
-const HEAD: u16 = 4;
-/// Rows of a record, which is as high as its sleeve.
-const RECORD: u16 = 3;
-/// Cells from the edge to the names, past the sleeves.
-const NAMES: u16 = 9;
+/// Rows for the line, with a free one above and below.
+const HEAD: u16 = 3;
+/// Rows of a record, which is as high as its sleeve, and those it has text in.
+const RECORD: u16 = 4;
+const TEXT: u16 = 3;
+/// Cells between a sleeve and the names.
+const GAP: u16 = 2;
 /// Cells at the end for how long something is.
 const TIME: u16 = 9;
 /// Cells of the line for each piece with a colour of its own. What is left over
@@ -75,10 +77,6 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     if app.queue.len() == 0 {
         return;
     }
-    let ground = Cells::of(area);
-    let at = ground.within(1, 1);
-    let y = i32::from(area.y);
-    c.text(at, y, &style.title, bold(c.colors.bright));
     let parts = app.queue.coming();
     let secs = |part: &Coming| {
         part.songs
@@ -91,9 +89,13 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         None => 0.0,
     };
     let left = now + parts.iter().map(secs).sum::<f64>();
-    if left >= 1.0 {
-        c.at_right(at, y, &clock(left), c.colors.quiet);
-    }
+    let left = if left >= 1.0 { clock(left) } else { String::new() };
+    let title = Span::styled(style.title.clone(), bold(c.colors.bright));
+    let area = c.heading(area, vec![title], vec![Span::styled(left, c.colors.quiet)]);
+    let ground = Cells::of(area);
+    let at = ground.within(PAD, PAD);
+    let y = i32::from(area.y);
+    let names = c.sleeve_width(RECORD) + GAP;
     let Some(last) = parts.len().checked_sub(1) else { return };
 
     let focused = app.focus == Pane::Queue;
@@ -128,7 +130,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             }
         }
     }
-    c.stretches(at, y + 2, app.settings.symbols.line, &line);
+    c.stretches(at, y + 1, app.settings.symbols.line, &line);
 
     let places = Places::of(parts);
     let first = y + i32::from(HEAD);
@@ -149,7 +151,8 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         height: room as u16,
         ..area
     };
-    let names = at.within(NAMES, TIME);
+    let indent = names;
+    let names = at.within(indent, TIME);
     let plays_on = parts.iter().find(|part| !part.is_added && !part.is_record);
     let song = plays_on.and_then(|part| app.queue.song(part.songs.start));
     if let (Some(song), Some(name)) = (song, places.name) {
@@ -167,14 +170,15 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             break;
         }
         let height = if part.is_record { RECORD } else { 1 };
-        // Half a record would be a name without its artist.
+        // Half a record would be a name without its artist. Only its sleeve is cut.
         let is_here = focused && i == here;
-        if !is_here && (y + i32::from(height) > c.clip.bottom().into() || y < c.clip.y.into()) {
+        let least = i32::from(height.min(TEXT));
+        if !is_here && (y + least > c.clip.bottom().into() || y < c.clip.y.into()) {
             continue;
         }
         let row = match part.is_record || part.is_added {
             true => ground,
-            false => ground.within(NAMES, 0),
+            false => ground.within(indent, 0),
         };
         if is_here {
             c.cursor(row, y, height, names.x);
@@ -273,12 +277,12 @@ mod tests {
             let places = Places::of(&kinds.chars().enumerate().map(part).collect::<Vec<_>>());
             (places.name, places.parts, places.rows)
         };
-        assert_eq!(of("sssRR"), (Some(0), vec![1, 2, 3, 5, 9], 12));
+        assert_eq!(of("sssRR"), (Some(0), vec![1, 2, 3, 5, 10], 14));
         // A single song still has a whole sleeve beside it.
-        assert_eq!(of("sR"), (Some(0), vec![1, 4], 7));
-        assert_eq!(of("RR"), (None, vec![0, 4], 7));
-        assert_eq!(of("aaAass"), (Some(9), vec![0, 1, 3, 7, 10, 11], 12));
-        assert_eq!(of("aR"), (None, vec![0, 2], 5));
+        assert_eq!(of("sR"), (Some(0), vec![1, 5], 9));
+        assert_eq!(of("RR"), (None, vec![0, 5], 9));
+        assert_eq!(of("aaAass"), (Some(10), vec![0, 1, 3, 8, 11, 12], 14));
+        assert_eq!(of("aR"), (None, vec![0, 2], 6));
         assert_eq!(of(""), (None, vec![], 0));
     }
 }

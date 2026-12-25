@@ -2,16 +2,15 @@
 //! artist, each with its own rows. What lies behind steps back.
 
 use ratatui::layout::Rect;
-use ratatui::style::Style;
 
 use super::bold;
-use super::canvas::{Canvas, Cells};
+use super::canvas::{Canvas, Cells, PAD};
 use crate::app::{App, Hit, MenuItem};
 use crate::text::width;
 
-const WIDTH: u16 = 34;
-/// Cells from the edge of the menu to its text.
-const SIDE: u16 = 2;
+const WIDTH: u16 = 36;
+/// Cells from the edge of the menu to its text, past the line around it.
+const SIDE: u16 = PAD + 1;
 
 enum Row<'a> {
     Name(&'a str),
@@ -24,23 +23,18 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     let (row, name) = app
         .row
         .unwrap_or((Rect::new(window.x, window.y, 0, 0), window.x + SIDE));
-    let mut rows = vec![Row::Free];
+    let mut rows = Vec::new();
     let mut items = 0..;
     for section in &menu.sections {
         rows.push(Row::Name(&section.name));
         rows.extend(section.items.iter().zip(&mut items).map(|(item, i)| Row::Item(i, item)));
         rows.push(Row::Free);
     }
-    let area = place(rows.len() as u16, row, menu.pointer.unwrap_or(name), window);
-    c.step_back(app.placed.lists().map(|spot| spot.area), Some(row));
-    let ring = Rect {
-        x: area.x.saturating_sub(2),
-        y: area.y.saturating_sub(1),
-        width: area.width + 4,
-        height: area.height + 2,
-    };
-    c.clear(ring, Style::new().bg(c.colors.night()));
-    c.clear(area, Style::new().fg(c.colors.text).bg(c.colors.panel));
+    // The last of them ends with the box.
+    rows.pop();
+    let area = place(rows.len() as u16 + 2, row, menu.pointer.unwrap_or(name), window);
+    c.step_back(&app.placed, Some(row));
+    let area = c.open_box(area, "");
 
     let is_at = |row: &Row| matches!(row, Row::Item(i, _) if *i == menu.at);
     let at = rows.iter().position(is_at).unwrap_or(0);
@@ -48,7 +42,7 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     let hidden = rows.len().saturating_sub(area.height.into());
     let top = (at + 2).saturating_sub(area.height.into()).min(hidden);
     let whole = Cells::of(area);
-    let text = whole.within(SIDE, SIDE);
+    let text = whole.within(PAD, PAD);
     for (y, row) in (i32::from(area.y)..area.bottom().into()).zip(&rows[top..]) {
         match row {
             Row::Free => {}
@@ -85,7 +79,7 @@ fn place(high: u16, row: Rect, name: u16, window: Rect) -> Rect {
     } else {
         last(window.bottom(), height + 1).max(window.y)
     };
-    let right = last(window.right(), width + SIDE + 1).max(window.x);
+    let right = last(window.right(), width + PAD + 1).max(window.x);
     Rect {
         x: name.saturating_sub(SIDE).clamp(window.x, right),
         y: y.min(last(window.bottom(), height)),
@@ -102,7 +96,7 @@ mod tests {
     fn the_menu_stands_beside_its_row() {
         let window = Rect::new(0, 0, 100, 40);
         let at = |y| place(10, Rect::new(20, y, 60, 1), 30, window);
-        assert_eq!((at(5), at(35)), (Rect::new(28, 7, 34, 10), Rect::new(28, 24, 34, 10)));
+        assert_eq!((at(5), at(35)), (Rect::new(27, 7, 36, 10), Rect::new(27, 24, 36, 10)));
         // At the right edge it moves to the left.
         assert_eq!(place(10, Rect::new(20, 5, 60, 1), 95, window).right(), 97);
         // However small the window is.

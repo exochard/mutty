@@ -2,7 +2,6 @@
 //! largest pane and is no larger than it has to be, so the song stays in view.
 
 use ratatui::layout::{Margin, Rect};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::canvas::{Canvas, Cells};
@@ -36,7 +35,12 @@ struct Page {
 pub fn draw(c: &mut Canvas, app: &mut App, window: Rect) {
     let mut groups: Vec<Group> = COMMANDS.iter().map(|(name, specs)| (*name, keys(app, specs))).collect();
     groups.push(("Commands", typed(app)));
-    let largest = app.placed.0.iter().map(|spot| spot.area).max_by_key(|area| area.area());
+    let largest = app
+        .placed
+        .spots
+        .iter()
+        .map(|spot| spot.area)
+        .max_by_key(|area| area.area());
     let whole = Rect {
         height: window.height.saturating_sub(1),
         ..window
@@ -50,7 +54,7 @@ pub fn draw(c: &mut Canvas, app: &mut App, window: Rect) {
     let page = page.unwrap_or_else(|| Page::over(whole, TIGHT, groups, &c.colors));
     let top = app.help.unwrap_or(0).min(page.hidden());
     app.help = Some(top);
-    c.step_back(app.placed.lists().map(|spot| spot.area), None);
+    c.step_back(&app.placed, None);
     page.draw(c, top);
 }
 
@@ -88,7 +92,7 @@ impl Page {
     }
 
     fn draw(self, c: &mut Canvas, top: usize) {
-        c.clear(self.area, Style::new().fg(c.colors.text).bg(c.colors.panel));
+        c.open_box(self.area, "Keys");
         let mut column = Cells::of(self.body);
         for lines in self.columns {
             let next = widest(&lines) + BETWEEN;

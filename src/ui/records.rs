@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::canvas::{Canvas, Cells, Stretch};
+use super::canvas::{Canvas, Cells, PAD, Stretch};
 use super::table::{columns, fact};
 use super::{Marks, blend, bold, counted, typed};
 use crate::app::{App, Hit};
@@ -41,16 +41,15 @@ struct Shape {
 }
 
 impl Shape {
-    fn of(style: &PaneStyle, large_text: bool) -> Self {
-        let name = if large_text { style.name } else { 1 };
+    fn of(style: &PaneStyle) -> Self {
+        let name = style.name;
         let is_airy = style.sleeve >= AIRY;
-        let (pad, side, gap) = if is_airy { (2, 4, 5) } else { (1, 2, 3) };
         Shape {
             sleeve: style.sleeve,
             name,
-            pad,
-            side,
-            gap,
+            pad: 1,
+            side: PAD,
+            gap: if is_airy { 4 } else { 3 },
             // Below the name are the artist, a free row, the line, and the
             // headings, which are not to look like a part of it.
             songs: name + 4 + u16::from(is_airy),
@@ -77,7 +76,7 @@ pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
     if app.browser.search.is_some() || app.browser.records().is_empty() {
         return room;
     }
-    let shape = Shape::of(style, app.large_text);
+    let shape = Shape::of(style);
     let room = i32::from(room);
     let mut rows = 0;
     for songs in app.browser.records().iter().skip(app.browser.open_record()) {
@@ -101,14 +100,19 @@ pub struct Page {
 
 impl Page {
     pub fn draw(&mut self, c: &mut Canvas, app: &App, style: &PaneStyle, spot: &Spot) {
-        let area = spot.area;
-        let shape = Shape::of(style, c.large_text);
+        let place = app.browser.places().get(app.browser.open_place());
+        let count = counted(app.browser.records().len(), "record");
+        let name = place.map(|row| row.label.clone()).unwrap_or_default();
+        let name = Span::styled(name, bold(c.colors.bright));
+        let area = c.heading(spot.area, vec![name], vec![Span::styled(count, c.colors.quiet)]);
+        c.clip = area;
+        let shape = Shape::of(style);
         let records = app.browser.records();
         if records.is_empty() {
             return;
         }
         let open = app.browser.open_record();
-        // Rows from the first record to each of them, with a free one between.
+        // Rows from the first record to each of them, with a line between them.
         let mut tops = vec![0];
         for songs in records {
             tops.push(tops[tops.len() - 1] + shape.height(songs.len()) + 1);
@@ -135,6 +139,9 @@ impl Page {
         let marks = Marks::of(app);
         for (i, songs) in records.iter().enumerate() {
             let y = first + tops[i] - self.top;
+            if i > 0 {
+                c.rule(area, y - 1, Vec::new(), Vec::new());
+            }
             let room = if i == open { 1 } else { SCRAP };
             if y + shape.height(songs.len()) > first && y + room <= last {
                 let record = Record {
@@ -209,7 +216,7 @@ impl Record<'_> {
         let scrolled = if is_open && held > 0 { (edge - y).max(0) } else { 0 };
         let head = top + scrolled;
         let name = if is_open { c.colors.bright } else { c.colors.text };
-        c.large(text, head, first.album_name(), shape.name, bold(name));
+        c.standing(text, head, first.album_name(), shape.name, bold(name));
 
         let columns = columns(&self.style.columns, text);
         let below = head + i32::from(shape.name);
@@ -346,30 +353,34 @@ impl Record<'_> {
 /// record of the one under the cursor, where there is room.
 pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let Some(search) = &app.browser.search else { return };
-    let shape = Shape::of(style, c.large_text);
     // The edges are those of the records.
-    let text = Cells::of(area).within(shape.side, shape.side);
+    let text = Cells::of(area).within(PAD, PAD);
     let ground = Cells {
         x: text.x.saturating_sub(1),
         width: text.width + 2,
     };
-    let top = i32::from(area.y);
-    let shown = typed(search.text(), usize::from(text.width).saturating_sub(12));
-    c.text(text, top, "/", c.colors.quiet);
-    c.text(text.within(2, 0), top, shown, bold(c.colors.bright));
+    let shown = typed(search.text(), usize::from(text.width).saturating_sub(14)).to_string();
+    let after = text.x + 1 + width(&shown) as u16;
+    let count = Span::styled(counted(search.found.len(), "song"), c.colors.quiet);
+    // What is typed ends with a free cell for the cursor.
+    let looked = vec![
+        Span::styled("/", c.colors.quiet),
+        Span::styled(shown, bold(c.colors.bright)),
+        " ".into(),
+    ];
+    let list = c.heading(area, looked, vec![count]);
     if app.typing.is_some() {
-        let x = text.x + 2 + width(shown) as u16;
-        c.f.set_cursor_position((x.min(area.right().saturating_sub(1)), area.y));
+        let y = if c.is_framed { area.y.saturating_sub(1) } else { area.y };
+        c.f.set_cursor_position((after.min(area.right().saturating_sub(1)), y));
     }
-    c.at_right(text, top, &counted(search.found.len(), "song"), c.colors.quiet);
 
-    let room = usize::from(area.height).saturating_sub(2);
+    let room = usize::from(list.height);
     let first = (search.at + 1 + AROUND as usize).saturating_sub(room);
     let first = first.min(search.found.len().saturating_sub(room));
     let columns = columns(&style.found, text);
     let words = search.words();
     let rows = search.found.iter().enumerate().skip(first).take(room);
-    let mut y = top + 2;
+    let mut y = i32::from(list.y);
     for (row, song) in rows {
         let Some(song) = app.browser.song(*song) else { continue };
         let is_here = row == search.at;
@@ -403,7 +414,9 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let Some(songs) = app.browser.records().get(app.browser.record_of(song)) else {
         return;
     };
+    let shape = Shape::of(style);
     if y + 1 + shape.height(songs.len()) <= area.bottom().into() {
+        c.rule(area, y, Vec::new(), Vec::new());
         let record = Record {
             app,
             style,

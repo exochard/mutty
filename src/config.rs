@@ -12,8 +12,8 @@ use serde::Deserialize;
 use toml::{Table, Value};
 
 use crate::command::Command;
+use crate::dots::Way;
 use crate::layout::{self, Drawing, Hidden, Pane, Views, form_of};
-use crate::pictures::Way;
 use crate::template::Template;
 
 pub const DEFAULT: &str = include_str!("default.toml");
@@ -89,7 +89,10 @@ pub struct Theme {
     /// that row with text and ground changed over.
     pub cursor: Color,
     /// Below what lies over the window for a while.
-    pub panel: Color,
+    pub panel: Paint,
+    /// The lines between the panes. Without one they are a little lighter than
+    /// what is around them.
+    pub frame: Option<Color>,
     pub error: Color,
     /// Below the whole window: one colour, or the shade of the record that plays.
     pub background: Paint,
@@ -128,9 +131,6 @@ pub struct TextLine {
 pub struct Symbols {
     pub playing: String,
     pub paused: String,
-    /// From lowest to full.
-    #[serde(deserialize_with = "letters::<_, 8>")]
-    pub bars: [char; 8],
     pub shuffle: String,
     pub repeat: String,
     pub repeat_one: String,
@@ -250,20 +250,18 @@ struct Palette {
     accent: String,
     cursor: String,
     panel: String,
+    frame: Option<String>,
     error: String,
     background: String,
 }
 
-fn letters<'de, D: serde::Deserializer<'de>, const N: usize>(d: D) -> Result<[char; N], D::Error> {
-    let text = String::deserialize(d)?;
-    let letters: Vec<char> = text.chars().collect();
-    letters
-        .try_into()
-        .map_err(|_| serde::de::Error::custom(format!("{text:?} needs {N} characters")))
-}
-
 fn letter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<char, D::Error> {
-    letters::<D, 1>(d).map(|[letter]| letter)
+    let text = String::deserialize(d)?;
+    let mut letters = text.chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) => Ok(letter),
+        _ => Err(serde::de::Error::custom(format!("{text:?} is not one character"))),
+    }
 }
 
 fn color(name: &str) -> Result<Color> {
@@ -335,7 +333,8 @@ fn theme(name: &str, over: &Table) -> Result<Theme> {
         line: color("line", &p.line)?,
         accent: paint("accent", &p.accent)?,
         cursor: color("cursor", &p.cursor)?,
-        panel: color("panel", &p.panel)?,
+        panel: paint("panel", &p.panel)?,
+        frame: p.frame.as_deref().map(|name| color("frame", name)).transpose()?,
         error: color("error", &p.error)?,
         background,
     })
@@ -353,7 +352,10 @@ fn columns(text: &str) -> Result<Columns> {
     text.split_whitespace().map(column).collect()
 }
 
-/// `3x {title}` is three times as large. kitty goes up to seven.
+/// The rows that letters can have.
+const SIZES: [u16; 3] = [1, 4, 8];
+
+/// `4x {title}` is four times as large.
 fn text_line(line: &str) -> Result<TextLine> {
     let sized = |side: &str| -> Option<(u16, String)> {
         let (size, text) = side.trim_start().split_once("x ")?;
@@ -364,7 +366,7 @@ fn text_line(line: &str) -> Result<TextLine> {
     // Without a size of its own the right side goes with the left one.
     let (own, right) = sized(right).unwrap_or((size, right.to_string()));
     for size in [size, own] {
-        ensure!((1..=7).contains(&size), "text can be 1x to 7x as large, not {size}x");
+        ensure!(SIZES.contains(&size), "text can be 1x, 4x or 8x as large, not {size}x");
     }
     Ok(TextLine {
         text: Template::parse(&format!("{left}|{right}"))?,
@@ -396,6 +398,8 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         Some(OneOrMore::One(line)) => std::slice::from_ref(line),
         Some(OneOrMore::More(lines)) => lines,
     };
+    let name = file.name.unwrap_or(1);
+    ensure!(SIZES.contains(&name), "name can be 1, 4 or 8, not {name}");
     Ok(PaneStyle {
         title: file.title.clone().unwrap_or_default(),
         places: file.places.clone().unwrap_or_default(),
@@ -403,7 +407,7 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         columns: columns(file.columns.as_deref().unwrap_or_default())?,
         found: columns(file.found.as_deref().unwrap_or_default())?,
         sleeve: file.sleeve.unwrap_or(0).min(TALLEST),
-        name: file.name.unwrap_or(1).clamp(1, 7),
+        name,
         speed: file.speed.unwrap_or(1).clamp(1, 100),
     })
 }
@@ -800,15 +804,16 @@ mod tests {
         assert!(error("[keys]\nq = \"\"\nctrl-c = \"\"").contains("no key is left for quit"));
         assert!(error("[colors]\naccent = \"#12\"").contains("colors.accent: \"#12\" is not a colour"));
         assert!(error("[keys]\n\"shift-1\" = \"pause\"").contains("\"shift-1\" is not a key"));
-        assert!(error("[symbols]\nbars = \"12\"").contains("needs 8 characters"));
+        assert!(error("[symbols]\nline = \"12\"").contains("is not one character"));
         assert!(error("[pane.records]\ncolumns = \"mood:3\"").contains("pane.records: \"mood\" is not a column"));
         assert!(error("[pane.records]\ncolour = 1").contains("pane.records has no \"colour\"; it has columns, found"));
         assert!(
             error("[pane.index]\ncolumns = \"no\"").contains("pane.index has no \"columns\"; it has title, places")
         );
         assert!(error("[pane.recrods]\nname = 2").contains("pane.recrods: there is no such pane"));
-        assert!(error("[pane.records-smal]\nname = 2").contains("pane.records-smal is not part of any view"));
-        assert!(error("[pane.title]\ntext = \"8x {title}\"").contains("pane.title: text can be 1x to 7x"));
+        assert!(error("[pane.records-smal]\nname = 4").contains("pane.records-smal is not part of any view"));
+        assert!(error("[pane.title]\ntext = \"3x {title}\"").contains("pane.title: text can be 1x, 4x or 8x"));
+        assert!(error("[pane.records]\nname = 3").contains("pane.records: name can be 1, 4 or 8, not 3"));
         assert!(error("[colors]\nbackground = \"blue\"").contains("colors.background: \"blue\" is not #rrggbb"));
         assert!(error("[pane.title]\ntext = \"{mood}\"").contains("{mood}"));
         assert!(error("hide = [\"indxe\"]").contains("hide lists \"indxe\""));
@@ -839,12 +844,12 @@ mod tests {
     fn a_line_of_text_has_its_size_in_front() {
         let sizes = |line| text_line(line).unwrap().sizes;
         assert_eq!(
-            ["3x {title}", "{title}", "max {volume}", ""].map(sizes),
-            [[3, 3], [1, 1], [1, 1], [1, 1]]
+            ["8x {title}", "{title}", "max {volume}", ""].map(sizes),
+            [[8, 8], [1, 1], [1, 1], [1, 1]]
         );
         assert_eq!(
-            ["3x {title} | 1x {state}", "{title} | 2x {state}"].map(sizes),
-            [[3, 1], [1, 2]]
+            ["8x {title} | 1x {state}", "{title} | 4x {state}"].map(sizes),
+            [[8, 1], [1, 4]]
         );
     }
 
@@ -859,15 +864,16 @@ mod tests {
                         cell: Size::new(7, 15),
                         hidden: &hidden,
                         cursor: Some(Pane::Records),
-                        rows: &|_, _, view| 12.min(view),
-                        columns: &|_| 60,
+                        is_framed: false,
+                        rows: &|_, _, view, _| 12.min(view),
+                        columns: &|_, _| 60,
                     };
                     s.views.place("player", &room)
                 };
                 let (before, after) = (place(Hidden::new()), place(Hidden::from([part.to_string()])));
                 let told = format!("{width}x{height} without {part}");
-                for spot in &after.0 {
-                    let was = before.0.iter().find(|was| was.name == spot.name);
+                for spot in &after.spots {
+                    let was = before.spots.iter().find(|was| was.name == spot.name);
                     let was = was.map(|was| was.area).unwrap_or_default();
                     assert!(
                         spot.area.width >= was.width && spot.area.height >= was.height,
@@ -876,10 +882,10 @@ mod tests {
                         spot.area
                     );
                 }
-                let gone = before.0.iter().filter(|spot| after.area(spot.pane).is_none());
+                let gone = before.spots.iter().filter(|spot| after.area(spot.pane).is_none());
                 let gone: Vec<Pane> = gone.map(|spot| spot.pane).collect();
                 let own = before
-                    .0
+                    .spots
                     .iter()
                     .map(|spot| spot.pane)
                     .filter(|pane| Pane::named(part) == Some(*pane));

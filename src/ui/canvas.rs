@@ -1,41 +1,54 @@
-//! What the panes draw with: text that keeps to its room, large letters,
-//! sleeves, and the line that shows songs by their length.
-
-use std::num::NonZeroU16;
-use std::sync::Arc;
+//! What the panes draw with: text that keeps to its room, headings, large
+//! letters, sleeves, and the line that shows songs by their length.
 
 use image::RgbaImage;
 use ratatui::Frame;
-use ratatui::buffer::CellDiffOption;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{Colors, blend};
+use super::lines::Lines;
+use super::{Colors, blend, letters};
 use crate::app::Hit;
 use crate::config::Field;
 use crate::cover::Tint;
+use crate::dots;
 use crate::gallery::{Cut, Gallery, Want};
+use crate::layout::{Placed, Spot};
 use crate::library::Song;
-use crate::pictures::{Layer, Part, Pictures};
-use crate::text::{fit, letters, width};
+use crate::text::{fit, width};
 
-/// How kitty is told to write large.
-const LARGE: &str = "\x1b]66;s=";
+/// Cells from a line between panes to the text beside it.
+pub const PAD: u16 = 2;
+
+/// What a line between panes says, from both of its ends.
+pub struct Heading {
+    pub at: Cells,
+    pub y: u16,
+    pub left: Line<'static>,
+    pub right: Line<'static>,
+}
 
 /// Rows are counted from the top of the window and can lie above or below what
 /// shows, so a list can be drawn as if there were room for all of it.
 pub struct Canvas<'a, 'f> {
     pub f: &'a mut Frame<'f>,
-    pub pictures: &'a mut Pictures,
     pub gallery: &'a Gallery,
+    /// How many dots a cell is made of, and how many pixels wide and high it is.
+    pub dots: [u32; 2],
+    pub shape: Size,
     /// What is on screen of the records, the most important first.
     pub wants: &'a mut Vec<Want>,
+    /// Where sleeves are.
+    pub sleeves: &'a mut Vec<Rect>,
     pub hits: &'a mut Vec<(Rect, Hit)>,
     /// The row under the cursor, and where the name in it begins.
     pub row: &'a mut Option<(Rect, u16)>,
+    pub lines: &'a mut Lines,
+    pub headings: &'a mut Vec<Heading>,
+    /// There are lines around the pane that is drawn.
+    pub is_framed: bool,
     pub colors: Colors,
-    pub large_text: bool,
     /// Nothing is drawn outside of it.
     pub clip: Rect,
 }
@@ -78,6 +91,65 @@ pub struct Stretch {
 }
 
 impl Canvas<'_, '_> {
+    /// Say what a pane is in the line above it, or without one in its first row.
+    /// Tells what is left of its area.
+    pub fn heading(&mut self, area: Rect, left: Vec<Span<'static>>, right: Vec<Span<'static>>) -> Rect {
+        let (y, left_over) = match self.is_framed {
+            true => (area.y.saturating_sub(1), area),
+            false => (area.y, below(area, 2)),
+        };
+        self.head(area, y, left, right);
+        left_over
+    }
+
+    /// Draw the lines between the panes, brighter around one of them, and what
+    /// they say.
+    pub fn frame(&mut self, around: Option<Rect>) {
+        let buffer = self.f.buffer_mut();
+        self.lines.draw(buffer, None, self.colors.frame());
+        if let Some(area) = around {
+            let color = blend(self.colors.ground(), self.colors.accent(self.colors.now), 0.55);
+            self.lines.draw(buffer, Some(area), color);
+        }
+        for heading in std::mem::take(self.headings) {
+            let ending = heading.right.width() as u16;
+            let y = heading.y.into();
+            self.line(heading.at.within(0, ending), y, heading.left);
+            self.line(
+                heading.at.within(heading.at.width.saturating_sub(ending), 0),
+                y,
+                heading.right,
+            );
+        }
+    }
+
+    fn head(&mut self, area: Rect, y: u16, left: Vec<Span<'static>>, right: Vec<Span<'static>>) {
+        // Both ends keep a free cell between them and the line.
+        let spaced = |spans: Vec<Span<'static>>| {
+            let line = Line::from(spans);
+            match line.width() {
+                0 => line,
+                _ => Line::from_iter([" ".into()].into_iter().chain(line).chain([" ".into()])),
+            }
+        };
+        let (left, right) = (spaced(left), spaced(right));
+        self.headings.push(Heading {
+            at: Cells::of(area).within(PAD - 1, PAD - 1),
+            y,
+            left,
+            right,
+        });
+    }
+
+    /// A line through a pane that says what comes below it.
+    pub fn rule(&mut self, area: Rect, y: i32, left: Vec<Span<'static>>, right: Vec<Span<'static>>) {
+        // In the last row there would be nothing below it.
+        if (i32::from(self.clip.y)..i32::from(self.clip.bottom()) - 1).contains(&y) {
+            self.lines.across(area, y as u16, self.is_framed);
+            self.head(area, y as u16, left, right);
+        }
+    }
+
     /// The part of an area that shows.
     fn seen(&self, at: Cells, y: i32, height: u16) -> Rect {
         let (first, last) = (i32::from(self.clip.y), i32::from(self.clip.bottom()));
@@ -142,8 +214,8 @@ impl Canvas<'_, '_> {
         *self.row = Some((self.seen(at, y, height), name));
     }
 
-    /// Letters as large as they fit, and how large that is. In the smallest of
-    /// the large sizes they are cut.
+    /// Letters as large as they fit, and how large that is. They begin with their
+    /// first dot, not with the room before it.
     pub fn large(&mut self, at: Cells, y: i32, text: &str, size: u16, style: impl Into<Style>) -> u16 {
         let style = style.into();
         let size = self.size_of(text, size, at.width);
@@ -151,48 +223,62 @@ impl Canvas<'_, '_> {
             self.text(at, y, text, style);
             return 1;
         }
-        let mut x = at.x;
-        for letter in letters(&fit(text, (at.width / size).into())) {
-            let Some(wide) = NonZeroU16::new(width(letter) as u16 * size) else {
+        // They are as bold as they are drawn.
+        let style = style.remove_modifier(Modifier::BOLD);
+        let mut x = at.x.saturating_sub(letters::bearings(text, size)[0]);
+        for letter in text.chars() {
+            let place = Cells { x, width: size };
+            x += size;
+            let Some(letter) = letters::letter(letter) else {
                 continue;
             };
-            let place = Cells { x, width: wide.get() };
-            x += wide.get();
-            let covered = self.seen(place, y, size);
-            // Half a letter cannot be drawn.
-            if (covered.width, covered.height) != (wide.get(), size) {
-                continue;
+            for seen in self.seen(place, y, size).positions() {
+                let on = letters::dots(&letter, size, seen.x - place.x, (i32::from(seen.y) - y) as u16);
+                if on != 0 {
+                    let cell = &mut self.f.buffer_mut()[seen];
+                    cell.set_char(dots::character(on)).set_style(style);
+                }
             }
-            let buffer = self.f.buffer_mut();
-            // One order writes all of these cells, so none is written itself.
-            for place in covered.positions() {
-                buffer[place].set_diff_option(CellDiffOption::Skip);
-            }
-            buffer[covered.as_position()]
-                .set_symbol(&format!("{LARGE}{size};{letter}\x1b\\"))
-                .set_style(style)
-                .set_diff_option(CellDiffOption::ForcedWidth(wide));
         }
         size
     }
 
-    /// The largest size up to `size` in which a text fits, or the smallest.
-    pub fn size_of(&self, text: &str, size: u16, room: u16) -> u16 {
-        let size = if self.large_text { size } else { 1 };
-        let least = size.min(2);
-        let fits = |size: &u16| width(text) * usize::from(*size) <= room.into();
-        (least..=size).rev().find(fits).unwrap_or(least)
+    /// The same, but whatever size it gets it stands on the line of the largest.
+    pub fn standing(&mut self, at: Cells, y: i32, text: &str, size: u16, style: impl Into<Style>) {
+        let own = self.size_of(text, size, at.width);
+        let y = y + i32::from(size - letters::below(size)) - i32::from(own - letters::below(own));
+        self.large(at, y, text, own, style);
     }
 
-    /// Everything in these areas stands back by half, except for one row. Without
-    /// that, the cursor only rests where it is.
-    pub fn step_back(&mut self, areas: impl Iterator<Item = Rect>, but: Option<Rect>) {
-        self.pictures.dim_sleeves(self.f.buffer_mut());
+    /// The largest size up to `size` in which there is room for a text.
+    pub fn size_of(&self, text: &str, size: u16, room: u16) -> u16 {
+        let is_known = text.chars().all(|c| letters::letter(c).is_some());
+        // The smaller ones have more dots to a cell than there are blocks.
+        let has = |size: &u16| *size > 4 || self.has_dots();
+        let fits = |size: &u16| is_known && text.chars().count() * usize::from(*size) <= room.into();
+        letters::sizes(size).filter(has).find(fits).unwrap_or(1)
+    }
+
+    pub fn has_dots(&self) -> bool {
+        self.dots == [dots::ACROSS, dots::DOWN]
+    }
+
+    /// The lists stand back by half with the lines around them, except for one
+    /// row. Without that, the cursor only rests where it is.
+    pub fn step_back(&mut self, placed: &Placed, but: Option<Rect>) {
+        let half = |color| blend(color, Color::Rgb(0, 0, 0), 0.5);
+        let lists: Vec<Rect> = placed.lists().map(Spot::with_lines).collect();
+        let is_theirs = |place: &Position| lists.iter().any(|area| area.contains(*place));
+        let sleeves = self.sleeves.drain(..).flat_map(|area| area.positions());
+        for place in sleeves.filter(is_theirs) {
+            let cell = &mut self.f.buffer_mut()[place];
+            (cell.fg, cell.bg) = (half(cell.fg), half(cell.bg));
+        }
         let ground = self.colors.ground();
         let (cursor, resting) = (self.colors.cursor(), self.colors.resting());
         let window = self.f.area();
         let buffer = self.f.buffer_mut();
-        for place in areas.flat_map(|area| area.intersection(window).positions()) {
+        for place in window.positions().filter(is_theirs) {
             let is_kept = but.is_some_and(|row| row.contains(place));
             let cell = &mut buffer[place];
             if cursor.bg == Some(cell.bg) || cell.modifier.contains(Modifier::REVERSED) {
@@ -210,36 +296,28 @@ impl Canvas<'_, '_> {
         }
     }
 
-    /// Make room for something that lies over the rest. A large letter is there
-    /// as a whole or not at all.
-    pub fn clear(&mut self, area: Rect, style: Style) {
+    /// A box over the rest, with a line around it.
+    /// Tells what is inside of it.
+    pub fn open_box(&mut self, area: Rect, title: &str) -> Rect {
         let window = self.f.area();
         let area = area.intersection(window);
-        if style.bg.is_none_or(|ground| ground == Color::Reset) {
-            self.pictures.uncover(area);
-        }
+        let line = self.colors.frame();
+        let look = Style::new().fg(self.colors.text).bg(self.colors.panel());
         let buffer = self.f.buffer_mut();
-        for place in window.positions() {
-            let cell = &buffer[place];
-            let (Some(rest), CellDiffOption::ForcedWidth(wide)) = (cell.symbol().strip_prefix(LARGE), cell.diff_option)
-            else {
-                continue;
-            };
-            let size = rest.split(';').next().and_then(|size| size.parse().ok()).unwrap_or(1);
-            let letter = Rect::new(place.x, place.y, wide.get(), size).intersection(window);
-            if letter.intersects(area) {
-                let ground = cell.bg;
-                for place in letter.positions() {
-                    buffer[place].reset();
-                    buffer[place].set_bg(ground);
-                }
-            }
-        }
         for place in area.positions() {
             buffer[place].reset();
         }
-        buffer.set_style(area, style);
+        buffer.set_style(area, look);
+        let inner = area.inner(Margin::new(1, 1));
+        let mut lines = Lines::new(window);
+        lines.around(inner);
+        lines.draw(buffer, None, line);
+        if !title.is_empty() {
+            let place = Cells::of(inner).within(PAD - 1, PAD - 1);
+            self.text(place, area.y.into(), &format!(" {title} "), self.colors.quiet);
+        }
         self.hits.retain(|(place, _)| !place.intersects(area));
+        inner
     }
 
     /// The colour of a song's record. Until its cover has been read it is lamp
@@ -250,43 +328,42 @@ impl Canvas<'_, '_> {
         if tint.is_none() {
             self.wants.push(Want {
                 record,
-                song: song.path.clone(),
+                songs: vec![song.path.clone()],
                 cut: None,
             });
         }
         self.colors.accent(tint.unwrap_or(Tint::LAMP))
     }
 
-    /// Pixels of so many rows.
-    fn side(&self, rows: u16) -> u32 {
-        u32::from(rows) * u32::from(self.pictures.cell().height)
-    }
-
     /// How many cells a sleeve of so many rows is wide.
     pub fn sleeve_width(&self, rows: u16) -> u16 {
-        self.side(rows).div_ceil(u32::from(self.pictures.cell().width.max(1))) as u16
+        let [width, height] = [self.shape.width.max(1), self.shape.height].map(u32::from);
+        ((u32::from(rows) * height + width / 2) / width) as u16
     }
 
     /// The sleeve of a song's record, cut where the area it stands in ends.
-    pub fn sleeve(&mut self, song: &Song, x: u16, y: i32, rows: u16, far: bool) {
+    pub fn sleeve(&mut self, song: &Song, x: u16, y: i32, rows: u16, is_far: bool) {
         let width = self.sleeve_width(rows);
-        let seen = self.seen(Cells { x, width }, y, rows);
+        self.cover(song, (Cells { x, width }, y, rows), is_far);
+    }
+
+    /// The same in as many cells as there are.
+    pub fn cover(&mut self, song: &Song, (at, y, rows): (Cells, i32, u16), is_far: bool) {
+        let seen = self.seen(at, y, rows);
         if seen.is_empty() {
             return;
         }
-        // As wide as its cells, or what lies below would show beside it. Its rows
-        // are not quite as high, and a small one would lose too much there.
-        let (high, wide) = (
-            self.side(rows),
-            u32::from(width) * u32::from(self.pictures.cell().width),
-        );
-        let side = if (wide - high) * 20 <= high { wide } else { high };
-        let cut = Cut::Sleeve(side, far);
+        let [across, down] = self.dots;
+        let cut = Cut {
+            size: [u32::from(at.width) * across, u32::from(rows) * down],
+            cell: self.dots,
+            is_far,
+        };
         let record = song.record();
         let picture = self.gallery.picture(&record, &cut);
         self.wants.push(Want {
             record,
-            song: song.path.clone(),
+            songs: vec![song.path.clone()],
             cut: Some(cut),
         });
         let Some(picture) = picture else {
@@ -294,17 +371,25 @@ impl Canvas<'_, '_> {
             let ground = Style::new().bg(self.colors.sheet());
             return self.f.buffer_mut().set_style(seen, ground);
         };
-        let part = Part {
-            y: (side - high) / 2 + self.side((i32::from(seen.y) - y) as u16),
-            width: side,
-            height: self.side(seen.height),
-            ..Part::default()
-        };
-        self.lay(&picture, (seen.x, seen.y), part, Layer::Sleeve);
-    }
-
-    pub fn lay(&mut self, picture: &Arc<RgbaImage>, at: (u16, u16), part: Part, layer: Layer) {
-        self.pictures.lay(self.f.buffer_mut(), picture, at, part, layer);
+        for place in seen.positions() {
+            let left = u32::from(place.x - at.x) * across;
+            let top = (i32::from(place.y) - y) as u32 * down;
+            let cell = &mut self.f.buffer_mut()[place];
+            let dot = |x: u32, y: u32| color(&picture, left + x, top + y);
+            // The last dot lies in the ground, so an even cell is all ground.
+            let ground = dot(across - 1, down - 1);
+            let on = dots::which(self.dots, |x, y| dot(x, y) != ground);
+            cell.set_char(dots::character(on)).set_bg(ground);
+            if on != 0 {
+                let first = on.trailing_zeros();
+                let [x, y] = [
+                    first % dots::ACROSS * across / dots::ACROSS,
+                    first / dots::ACROSS * down / dots::DOWN,
+                ];
+                cell.set_fg(dot(x, y));
+            }
+        }
+        self.sleeves.push(seen);
     }
 
     /// Songs side by side, each as long as it lasts, with a cell between them
@@ -330,6 +415,23 @@ impl Canvas<'_, '_> {
             }
             from = to;
         }
+    }
+}
+
+/// What is left of an area without so many rows at its top.
+pub fn below(area: Rect, rows: u16) -> Rect {
+    let rows = rows.min(area.height);
+    Rect {
+        y: area.y + rows,
+        height: area.height - rows,
+        ..area
+    }
+}
+
+fn color(picture: &RgbaImage, x: u32, y: u32) -> Color {
+    match picture.get_pixel_checked(x, y) {
+        Some(pixel) => Color::Rgb(pixel.0[0], pixel.0[1], pixel.0[2]),
+        None => Color::Reset,
     }
 }
 

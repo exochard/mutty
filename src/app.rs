@@ -199,11 +199,6 @@ pub struct App {
     engine: Engine,
     /// Pixels of a cell.
     pub cell: Size,
-    /// Whether the terminal shows pictures. Notes painted with cells would be a
-    /// mess, so without them there are none.
-    pub has_pictures: bool,
-    /// Whether the terminal can write in several sizes.
-    pub large_text: bool,
     /// The folder mutty was opened on, beside those in the settings.
     here: Option<PathBuf>,
     /// Songs of each folder that is read.
@@ -291,14 +286,7 @@ const REST: Duration = Duration::from_millis(150);
 const DOUBLE: Duration = Duration::from_millis(400);
 
 impl App {
-    pub fn new(
-        settings: Settings,
-        source: Source,
-        here: Option<PathBuf>,
-        engine: Engine,
-        large_text: bool,
-        tx: Sender<Msg>,
-    ) -> Self {
+    pub fn new(settings: Settings, source: Source, here: Option<PathBuf>, engine: Engine, tx: Sender<Msg>) -> Self {
         let places = places(&settings.folders, here.as_ref());
         let open = here.clone().map_or(Place::Everywhere, Place::Folder);
         let volume = settings.audio.volume;
@@ -309,8 +297,6 @@ impl App {
             tx,
             engine,
             cell: Size::new(1, 2),
-            has_pictures: false,
-            large_text,
             here,
             folders: BTreeMap::new(),
             reading: BTreeMap::new(),
@@ -438,9 +424,8 @@ impl App {
             .and_then(|at| Some((self.queue.id(at)?, self.queue.song(at)?.clone())));
         let cover = |song: &Song| {
             self.browser
-                .first_song(&song.record())
-                .unwrap_or(&song.path)
-                .to_path_buf()
+                .samples(&song.record())
+                .map_or_else(|| vec![song.path.clone()], <[_]>::to_vec)
         };
         let facts = Facts {
             cover: song.as_ref().map(|(_, song)| cover(song)),
@@ -1599,17 +1584,14 @@ impl App {
     /// What a tab puts where on the screen as it is, with the drawer open that
     /// the cursor is in, or all of them.
     pub fn place(&self, tab: usize, hidden: &Hidden, cursor: Option<Pane>) -> Placed {
-        let mut hidden = hidden.clone();
-        if !self.has_pictures {
-            hidden.insert(Pane::Notes.name().to_string());
-        }
         let room = Room {
             area: self.screen,
             cell: self.cell,
-            hidden: &hidden,
+            hidden,
             cursor,
-            rows: &|pane, name, room| ui::rows(self, pane, name, room),
-            columns: &|name| ui::columns(self, name),
+            is_framed: false,
+            rows: &|pane, name, room, is_framed| ui::rows(self, pane, name, room, is_framed),
+            columns: &|name, is_framed| ui::columns(self, name, is_framed),
         };
         self.settings.views.place(&self.settings.tabs[tab], &room)
     }

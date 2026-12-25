@@ -1,6 +1,6 @@
 # mutty
 
-mutty is a music player for the terminal. It has one screen in the colours of the record that plays: its sleeve, its title in large letters and the wave of the whole song. Below are your records, each with its sleeve and its songs. A line under each name shows every song as long as it is. Beside them stands what comes next, and an index of every artist and record.
+mutty is a music player for the terminal. It has one screen in the colours of the record that plays: its sleeve, its title in large letters and the wave of the whole song. Below are your records, each with its sleeve and its songs. A line under each name shows every song as long as it is. Beside them stands what comes next, and an index of every artist and record. All of it is made of characters, the covers and the large letters too.
 
 ```sh
 mutty                 # your Music folder, or this folder when it holds songs
@@ -8,7 +8,7 @@ mutty ~/Downloads/live
 mutty song.flac other.mp3
 ```
 
-It plays what mpv plays, without a gap between songs. mutty is developed on Linux for kitty, which can lay pictures under the text and write large letters. In other terminals, in tmux and over SSH covers are painted with coloured cells.
+It plays what mpv plays, without a gap between songs. mutty is developed on Linux for kitty, where covers have eight dots to a cell. In other terminals and in tmux they have two. `pictures = "dots"` turns the fine ones on wherever the terminal or its font has the block characters of Unicode 16.
 
 ## Install
 
@@ -37,7 +37,7 @@ mutty --check
 | `u` | undo the last change to the queue |
 | `s` `r` | shuffle, repeat |
 | `b` | put the index away, or back |
-| `N` | the notes of the song as they come, in terminals with pictures |
+| `N` | the notes of the song as they come |
 | `?` | every key and command |
 
 `:` takes the same commands by name, such as `:seek 1:30` or `:theme nord`. Songs you add come right after the one that plays, before the rest of the list, and carry `+1`, `+2` in the queue and in their record. They stay when you start another record.
@@ -59,16 +59,14 @@ theme = "gruvbox"
 views = ["mine"]
 
 [view.mine]
-columns = "2 40 3 1fr 2"
-rows = "1 7 6 5 1 1fr 1"
+lines = true
+columns = "46 1fr"
+rows = "9 6 5 1fr"
 draw = """
-. .     . .        .
-. cover . title    .
-. cover . title-by .
-. cover . wave     .
-. .     . .        .
-. queue . records  .
-. line  line line  .
+cover title
+cover title-by
+cover wave
+queue records
 """
 
 [pane.records]
@@ -87,4 +85,6 @@ Dates are those of the release. Files saved from YouTube carry the day of the up
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE), [CONVENTIONS.md](CONVENTIONS.md) for contributing and [ARCHITECTURE.md](ARCHITECTURE.md) for how it works.
+MIT, see [LICENSE](LICENSE). The large letters come from Terminus Font by Dimitar Toshkov Zhekov and stay under the [SIL Open Font License](src/ui/letters.LICENSE).
+
+[CONVENTIONS.md](CONVENTIONS.md) is for contributing, and [ARCHITECTURE.md](ARCHITECTURE.md) tells how it works.

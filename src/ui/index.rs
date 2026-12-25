@@ -4,18 +4,18 @@
 use std::ops::Range;
 
 use ratatui::layout::Rect;
+use ratatui::text::Span;
 
 use super::bold;
-use super::canvas::{Canvas, Cells};
+use super::canvas::{Canvas, Cells, PAD};
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
 use crate::layout::Pane;
 use crate::text::width;
 
-/// Cells before a name, and before the name of a record, which has its mark
-/// there.
-const INDENT: u16 = 2;
-const MARKED: u16 = 4;
+/// Cells before the mark of a record and before its name.
+const MARK: u16 = PAD + 1;
+const MARKED: u16 = MARK + 2;
 /// Cells at the end for what is counted or playing.
 const COUNT: u16 = 8;
 
@@ -26,12 +26,15 @@ enum Row {
 }
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
+    let area = c.heading(
+        area,
+        vec![Span::styled(style.places.clone(), bold(c.colors.bright))],
+        Vec::new(),
+    );
     let at = Cells::of(area);
     let focused = app.focus == Pane::Index;
     let mut y = i32::from(area.y);
-    c.text(at, y, &style.places, bold(c.colors.bright));
     for (i, place) in app.browser.places().iter().enumerate() {
-        y += 1;
         let is_open = i == app.browser.open_place();
         let is_here = focused && app.at_places && is_open;
         // With one place there is nothing to tell apart.
@@ -43,25 +46,27 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         };
         let count = if is_here { look } else { c.colors.quiet };
         match is_one_of_many {
-            _ if is_here => c.cursor(at, y, 1, at.x + INDENT),
+            _ if is_here => c.cursor(at, y, 1, at.x + PAD),
             true => c.fill(at, y, 1, c.colors.resting()),
             false => {}
         }
-        c.text(at.within(INDENT, COUNT), y, &place.label, look);
-        c.at_right(at.within(0, 1), y, &place.songs.to_string(), count);
+        c.text(at.within(PAD, COUNT), y, &place.label, look);
+        c.at_right(at.within(0, PAD), y, &place.songs.to_string(), count);
         c.hit(at, y, 1, Hit::Place(i));
+        y += 1;
     }
-
-    y += 2;
     let records = app.browser.records();
     // During a search the one that what is under the cursor belongs to.
     let found = app.browser.search.as_ref().and_then(|search| search.hit());
     let open = found.map_or(app.browser.open_record(), |song| app.browser.record_of(song));
-    c.text(at, y, &style.title, bold(c.colors.bright));
-    if !records.is_empty() {
-        let count = format!("{} / {}", open + 1, records.len());
-        c.at_right(at.within(0, 1), y, &count, c.colors.quiet);
-    }
+    let count = match records.len() {
+        0 => String::new(),
+        all => format!("{} / {all}", open + 1),
+    };
+    let title = Span::styled(style.title.clone(), bold(c.colors.bright));
+    // A free row, or the last place would run into the line.
+    y += 1;
+    c.rule(area, y, vec![title], vec![Span::styled(count, c.colors.quiet)]);
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
     let rows = rows(app, height);
     let shown = window(&rows, open, height);
@@ -71,7 +76,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             Row::Blank => {}
             Row::Owner(i) => {
                 if let Some(song) = app.browser.song(records[*i].start) {
-                    c.text(at, y, &song.album_artist, c.colors.quiet);
+                    c.text(at.within(PAD, PAD), y, &song.album_artist, c.colors.quiet);
                 }
             }
             Row::Record(i) => {
@@ -101,7 +106,7 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32)
         false => {}
     }
     let symbols = &app.settings.symbols;
-    c.text(at.within(INDENT, 0), y, &symbols.record.to_string(), mark);
+    c.text(at.within(MARK, 0), y, &symbols.record.to_string(), mark);
     let name = if is_open || plays { bold(name) } else { name };
     // How many of its songs were added.
     let sign = match app.queue.added_on(&song.record()) {
@@ -110,12 +115,12 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32)
         next => format!("{next} next"),
     };
     let taken = width(&sign) as u16 + 1;
-    c.text(at.within(MARKED, taken + 1), y, song.album_name(), name);
+    c.text(at.within(MARKED, taken + PAD), y, song.album_name(), name);
     let look = match plays || is_open && focused {
         true => mark,
         false => bold(c.colors.bright),
     };
-    c.at_right(at.within(0, 1), y, &sign, look);
+    c.at_right(at.within(0, PAD), y, &sign, look);
     c.hit(at, y, 1, Hit::Record(i));
 }
 

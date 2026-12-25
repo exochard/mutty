@@ -4,6 +4,8 @@
 mod canvas;
 mod help;
 mod index;
+mod letters;
+mod lines;
 mod menu;
 mod next;
 mod notes;
@@ -12,29 +14,26 @@ mod stage;
 mod table;
 
 use std::collections::HashSet;
-use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use image::RgbaImage;
 use ratatui::Frame;
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::{Margin, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 
 use crate::app::{App, Hit, Typing};
 use crate::config::{self, Paint};
-use crate::cover::{Corner, Scene, Tint};
-use crate::gallery::{Cut, Gallery, Want};
+use crate::cover::Tint;
+use crate::gallery::{Gallery, Want};
 use crate::layout::Pane;
 use crate::library::Song;
-use crate::pictures::{Layer, Part, Pictures};
 use crate::queue::Queue;
 use crate::term::Session;
 use crate::text::{clock, width};
 use canvas::{Canvas, Cells};
+use lines::Lines;
 
 /// The theme with the colours of the record that plays worked out.
 #[derive(Clone, Copy)]
@@ -45,7 +44,8 @@ struct Colors {
     line: Color,
     accent: Paint,
     cursor: Color,
-    panel: Color,
+    panel: Paint,
+    frame: Option<Color>,
     error: Color,
     background: Paint,
     /// Of the record that plays.
@@ -63,6 +63,7 @@ impl Colors {
             accent: t.accent,
             cursor: t.cursor,
             panel: t.panel,
+            frame: t.frame,
             error: t.error,
             background: t.background,
             now,
@@ -86,7 +87,7 @@ impl Colors {
         tint.pitch(place, is_light(self.ground()))
     }
 
-    /// Around what plays, for colours that lean on it.
+    /// Below everything.
     fn ground(&self) -> Color {
         match self.background {
             Paint::Fixed(color) => color,
@@ -94,12 +95,21 @@ impl Colors {
         }
     }
 
-    /// Around something that lies over the rest.
-    fn night(&self) -> Color {
-        match self.background {
+    /// Below what lies over the rest.
+    fn panel(&self) -> Color {
+        match self.panel {
             Paint::Fixed(color) => color,
-            Paint::Cover => Color::Rgb(1, 1, 1),
+            Paint::Cover => blend(self.now.sheet(), self.now.raised(), 0.5),
         }
+    }
+
+    /// The lines between the panes.
+    fn frame(&self) -> Color {
+        self.frame.unwrap_or(match blend(self.ground(), self.text, 0.24) {
+            // Nothing is known of the terminal's own.
+            Color::Reset => self.line,
+            color => color,
+        })
     }
 
     /// Below the record that is open.
@@ -155,17 +165,22 @@ fn bold(style: impl Into<Style>) -> Style {
     style.into().add_modifier(Modifier::BOLD)
 }
 
-/// How many rows a list needs where it can have so many.
-pub fn rows(app: &App, pane: Pane, name: &str, room: u16) -> u16 {
+/// How many rows a list needs where it can have so many. Without lines around it
+/// its heading takes some of them.
+pub fn rows(app: &App, pane: Pane, name: &str, room: u16, is_framed: bool) -> u16 {
     match pane {
         Pane::Records => records::rows(app, app.settings.pane(name), room),
-        _ => next::rows(&app.queue),
+        _ => match next::rows(&app.queue) {
+            0 => 0,
+            rows => rows.saturating_add(if is_framed { 0 } else { 2 }),
+        },
     }
 }
 
-/// How many columns the text of a title needs.
-pub fn columns(app: &App, name: &str) -> u16 {
-    stage::columns(app, app.settings.pane(name))
+/// How many columns the text of a title needs, with free ones beside lines.
+pub fn columns(app: &App, name: &str, is_framed: bool) -> u16 {
+    let free = if is_framed { 2 * canvas::PAD } else { 0 };
+    stage::columns(app, app.settings.pane(name)).saturating_add(free)
 }
 
 /// What has been done with songs by hand: added to the queue, or marked.
@@ -208,30 +223,19 @@ fn which_added(which: usize) -> String {
 
 /// What stays between drawings.
 pub struct Screen {
-    pictures: Pictures,
     gallery: Gallery,
-    wave: stage::Wave,
-    roll: notes::Roll,
     records: records::Page,
-    /// The scene that shows, which stays until the next one has been made.
-    scene: Option<(Scene, Arc<RgbaImage>)>,
     now: Tint,
-    area: Rect,
     /// When the cursor will have rested long enough on a song to hear it out.
     rest: Option<Duration>,
 }
 
 impl Screen {
-    pub fn new(pictures: Pictures, gallery: Gallery) -> Self {
+    pub fn new(gallery: Gallery) -> Self {
         Screen {
-            pictures,
             gallery,
-            wave: stage::Wave::default(),
-            roll: notes::Roll::default(),
             records: records::Page::default(),
-            scene: None,
             now: Tint::LAMP,
-            area: Rect::ZERO,
             rest: None,
         }
     }
@@ -239,12 +243,13 @@ impl Screen {
     /// How long the picture stays true by itself; `None` until told otherwise.
     pub fn next_change(&self, app: &App) -> Option<Duration> {
         let second = || Duration::from_secs_f64(1.0 - app.playback.position().fract() + 0.01);
+        let notes = app.placed.spots.iter().find(|spot| spot.pane == Pane::Notes);
+        let [across, _] = app.settings.pictures.cell();
         [
             app.playback.is_running().then(second),
-            self.wave.next_change(app),
-            self.roll.next_change(app),
+            stage::next_change(app),
+            notes.and_then(|spot| notes::next_change(app, app.settings.pane(&spot.name), across)),
             self.rest,
-            self.pictures.next_change(),
             app.message_left(),
         ]
         .into_iter()
@@ -252,15 +257,9 @@ impl Screen {
         .min()
     }
 
-    /// Bring the pictures to where the last drawing wants them, or tell why that
-    /// cannot be.
-    pub fn hang(&mut self, out: &mut impl io::Write) -> io::Result<Option<String>> {
-        self.pictures.hang(out)
-    }
-
-    /// The terminal has dropped its pictures.
-    pub fn forget(&mut self) {
-        self.pictures.forget();
+    /// Below everything, as it was drawn last.
+    pub fn ground(&self, app: &App) -> Color {
+        Colors::of(app, self.now).ground()
     }
 
     /// Read every cover again.
@@ -274,88 +273,64 @@ impl Screen {
             app.read_position();
         }
         let area = f.area();
-        if std::mem::replace(&mut self.area, area) != area {
-            // A window that changes its size is cleared, pictures and all.
-            self.pictures.forget();
-        }
-        self.pictures.set_way(app.settings.pictures);
-        if let Some(cell) = Session::cell() {
-            self.pictures.measure(cell);
-        }
-        app.cell = self.pictures.cell();
-        app.has_pictures = self.pictures.are_placed();
+        // Most cells are about twice as high as wide.
+        app.cell = Session::cell().unwrap_or(Size::new(1, 2));
         app.screen = area;
         app.placed = app.place(app.tab, &app.hidden, Some(app.focus));
         app.settle_focus();
         app.settle_menu();
         self.rest = app.tend_wave();
         app.tend_notes();
-        self.roll.rest();
 
         let subject = app.subject().cloned();
-        let mut wants = Vec::new();
         if let Some(song) = &subject {
             self.now = self.gallery.tint(&song.record()).unwrap_or(self.now);
         }
         let colors = Colors::of(app, self.now);
-        // Pictures only show below cells without a ground of their own.
-        let ground = match colors.background {
-            Paint::Fixed(color) if !self.pictures.are_placed() => color,
-            _ => Color::Reset,
-        };
-        f.buffer_mut().set_style(area, Style::new().fg(colors.text).bg(ground));
-        if let Some(song) = &subject {
-            let scene = self.scene(app, area);
-            let record = song.record();
-            let made = self.gallery.picture(&record, &Cut::Scene(scene));
-            wants.push(Want {
-                record,
-                song: song.path.clone(),
-                cut: Some(Cut::Scene(scene)),
-            });
-            if let Some(made) = made {
-                self.scene = Some((scene, made));
-            }
-            if let Some((_, picture)) = self.scene.as_ref().filter(|(shown, _)| *shown == scene) {
-                let whole = Part {
-                    width: scene.width,
-                    height: scene.height,
-                    ..Part::default()
-                };
-                self.pictures.lay(f.buffer_mut(), picture, (0, 0), whole, Layer::Ground);
-            }
-        }
+        let window = Style::new().fg(colors.text).bg(colors.ground());
+        f.buffer_mut().set_style(area, window);
 
-        let (mut hits, mut row) = (Vec::new(), None);
+        let (mut hits, mut row, mut wants) = (Vec::new(), None, Vec::new());
+        let (mut lines, mut headings, mut sleeves) = (Lines::new(area), Vec::new(), Vec::new());
+        for frame in &app.placed.frames {
+            lines.around(*frame);
+        }
         let mut canvas = Canvas {
             f,
-            pictures: &mut self.pictures,
             gallery: &self.gallery,
+            dots: app.settings.pictures.cell(),
+            shape: app.cell,
             wants: &mut wants,
+            sleeves: &mut sleeves,
             hits: &mut hits,
             row: &mut row,
+            lines: &mut lines,
+            headings: &mut headings,
+            is_framed: false,
             colors,
-            large_text: app.large_text,
             clip: area,
         };
         // Without any song there is one thing to say, and nothing to list.
         let nothing = app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty();
         let search = app.browser.search.is_some();
-        for spot in &app.placed.0.clone() {
+        for spot in &app.placed.spots.clone() {
             let style = app.settings.pane(&spot.name).clone();
             canvas.clip = spot.area;
+            canvas.is_framed = spot.is_framed;
             match spot.pane {
                 Pane::Tabs => tabs(&mut canvas, app, spot.area),
                 Pane::Line => line(&mut canvas, app, spot.area),
                 Pane::Records if nothing => no_music(&mut canvas, app, spot.area),
-                Pane::Cover => {}
                 _ if nothing => {}
-                Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
-                Pane::Notes => {
-                    let scene = self.scene.as_ref().map(|(_, picture)| picture);
-                    self.roll.draw(&mut canvas, app, &style, spot.area, scene);
+                Pane::Cover => {
+                    if let Some(song) = &subject {
+                        let place = (Cells::of(spot.area), spot.area.y.into(), spot.area.height);
+                        canvas.cover(song, place, false);
+                    }
                 }
-                Pane::Wave => self.wave.draw(&mut canvas, app, &style, spot.area),
+                Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
+                Pane::Notes => notes::draw(&mut canvas, app, &style, spot.area),
+                Pane::Wave => stage::wave(&mut canvas, app, &style, spot.area),
                 Pane::Index => index::draw(&mut canvas, app, &style, spot.area),
                 Pane::Records if search => records::found(&mut canvas, app, &style, spot.area),
                 Pane::Records => self.records.draw(&mut canvas, app, &style, spot),
@@ -363,6 +338,7 @@ impl Screen {
             }
         }
         canvas.clip = area;
+        canvas.frame(app.placed.area(app.focus).filter(|_| app.placed.lists().count() > 1));
         // Typing must show even in a view that leaves no room for it.
         let has_line = app.placed.area(Pane::Line).is_some();
         if !has_line && area.height > 0 && (is_typing_below(app) || app.message.is_some() || !app.marked.is_empty()) {
@@ -379,48 +355,24 @@ impl Screen {
             help::draw(&mut canvas, app, area);
         }
         menu::draw(&mut canvas, app, area);
-        // Where the next record will be, before it plays.
+        // The colour of the next record, before it plays.
         let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
-        if let (Some(song), Some(scene)) = (next, subject.map(|_| self.scene(app, area))) {
-            wants.push(Want {
-                record: song.record(),
-                song: song.path.clone(),
-                cut: Some(Cut::Scene(scene)),
-            });
-        }
-        // Songs of one record can carry different covers. Which of them is the
-        // first is not known before the songs are.
+        wants.extend(next.map(|song| Want {
+            record: song.record(),
+            songs: vec![song.path.clone()],
+            cut: None,
+        }));
+        // Songs of one record can carry different covers. Which of them is that of
+        // the record is not known before the songs are.
         if !app.browser.is_empty() || app.reading.is_empty() {
             for want in &mut wants {
-                if let Some(first) = app.browser.first_song(&want.record) {
-                    want.song = first.to_path_buf();
+                if let Some(songs) = app.browser.samples(&want.record) {
+                    want.songs = songs.to_vec();
                 }
             }
             self.gallery.want(wants);
         }
         app.hits = hits;
-    }
-
-    /// The window with the sleeve where the view has a place for it.
-    fn scene(&self, app: &App, window: Rect) -> Scene {
-        let cell = self.pictures.cell();
-        let [wide, high] = [cell.width, cell.height].map(u32::from);
-        // The whole sleeve, whatever the shape of a cell, at the right.
-        let corner = |area: Rect| {
-            let side = (u32::from(area.width) * wide).min(u32::from(area.height) * high);
-            Corner {
-                x: u32::from(area.right()) * wide - side,
-                y: u32::from(area.y) * high,
-                side,
-            }
-        };
-        Scene {
-            width: u32::from(window.width) * wide,
-            height: u32::from(window.height) * high,
-            shaded: app.settings.theme.background == Paint::Cover,
-            sleeve: app.placed.area(Pane::Cover).map(corner),
-            grain: self.pictures.are_placed(),
-        }
     }
 }
 

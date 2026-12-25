@@ -44,26 +44,6 @@ pub fn fit(s: &str, max: usize) -> String {
     out
 }
 
-/// A text letter by letter, each with the signs that belong to it.
-pub fn letters(s: &str) -> impl Iterator<Item = &str> {
-    const JOINER: char = '\u{200d}';
-    let mut rest = s;
-    std::iter::from_fn(move || {
-        let mut chars = rest.char_indices();
-        let (_, mut last) = chars.next()?;
-        let end = chars.find(|(at, c)| {
-            // A sign takes no room of its own, or changes the letter before it.
-            let goes_on =
-                last == JOINER || width(&rest[..*at]) == width(&rest[..at + c.len_utf8()]) || *c == '\u{fe0f}';
-            last = *c;
-            !goes_on
-        });
-        let (letter, after) = rest.split_at(end.map_or(rest.len(), |(at, _)| at));
-        rest = after;
-        Some(letter)
-    })
-}
-
 /// 75 -> "1:15", 3725 -> "1:02:05".
 pub fn clock(secs: f64) -> String {
     let t = secs.max(0.0).floor() as u64;
@@ -173,15 +153,6 @@ mod tests {
                 )) <= room
             );
         }
-    }
-
-    #[test]
-    fn letters_keep_their_signs() {
-        let all = |s| letters(s).collect::<Vec<_>>();
-        assert_eq!(all("ab"), ["a", "b"]);
-        assert_eq!(all("e\u{301}デ"), ["e\u{301}", "デ"]);
-        assert_eq!(all("\u{2764}\u{fe0f}!"), ["\u{2764}\u{fe0f}", "!"]);
-        assert!(all("").is_empty());
     }
 
     #[test]

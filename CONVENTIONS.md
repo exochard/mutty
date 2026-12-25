@@ -25,4 +25,4 @@ These apply to every change in this repository.
 
 `tests/pty.rs` runs the real program in a fake terminal and reads the screen back. A change to behaviour comes with a case there or beside the code it concerns. For a bug, write the case that fails first.
 
-A fake terminal shows no pictures. After a visible change, look at it in a real one: a full screen, half of one, and a small window. Claims about speed need a measurement from before and after.
+A fake terminal does not tell how a screen looks. After a visible change, look at it in a real one: a full screen, half of one, and a small window. Claims about speed need a measurement from before and after.

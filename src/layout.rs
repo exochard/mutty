@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
-use ratatui::layout::{Constraint, Layout, Rect, Size};
+use ratatui::layout::{Constraint, Layout, Margin, Rect, Size};
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,9 @@ pub struct Drawing {
     gap: u16,
     #[serde(default)]
     gap_rows: u16,
+    /// Lines around everything that is drawn, instead of the gaps.
+    #[serde(default)]
+    lines: bool,
     /// Lists that are only there while the cursor is in them.
     #[serde(default)]
     drawers: String,
@@ -115,6 +118,7 @@ struct Grid {
     rows: Vec<Extent>,
     gap: u16,
     gap_rows: u16,
+    has_lines: bool,
     drawers: Vec<Pane>,
     areas: Vec<Area>,
     small: Option<((u16, u16), String)>,
@@ -137,11 +141,14 @@ pub struct Room<'a> {
     pub hidden: &'a Hidden,
     /// The drawer that is open; `None` opens all of them.
     pub cursor: Option<Pane>,
+    /// There are lines around it already.
+    pub is_framed: bool,
     /// How many rows a list needs, by its name in the drawing, where it can have
-    /// so many.
-    pub rows: &'a dyn Fn(Pane, &str, u16) -> u16,
-    /// How many columns the text of a title needs, by its name in the drawing.
-    pub columns: &'a dyn Fn(&str) -> u16,
+    /// so many, and whether there are lines around it for its heading.
+    pub rows: &'a dyn Fn(Pane, &str, u16, bool) -> u16,
+    /// How many columns the text of a title needs, by its name in the drawing, and
+    /// whether there are lines around it.
+    pub columns: &'a dyn Fn(&str, bool) -> u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,19 +159,35 @@ pub struct Spot {
     pub area: Rect,
     /// It has just the rows it needs.
     pub fits: bool,
+    /// There are lines around it.
+    pub is_framed: bool,
+}
+
+impl Spot {
+    /// Its area together with the lines around it.
+    pub fn with_lines(&self) -> Rect {
+        match self.is_framed {
+            true => self.area.outer(Margin::new(1, 1)),
+            false => self.area,
+        }
+    }
 }
 
 /// Where everything on a screen goes, left to right and top to bottom.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Placed(pub Vec<Spot>);
+pub struct Placed {
+    pub spots: Vec<Spot>,
+    /// What has lines around it.
+    pub frames: Vec<Rect>,
+}
 
 impl Placed {
     pub fn area(&self, pane: Pane) -> Option<Rect> {
-        Some(self.0.iter().find(|spot| spot.pane == pane)?.area)
+        Some(self.spots.iter().find(|spot| spot.pane == pane)?.area)
     }
 
     pub fn lists(&self) -> impl Iterator<Item = &Spot> {
-        self.0.iter().filter(|spot| spot.pane.is_list())
+        self.spots.iter().filter(|spot| spot.pane.is_list())
     }
 }
 
@@ -298,8 +321,10 @@ impl Grid {
         Ok(Grid {
             columns,
             rows,
-            gap: drawing.gap,
-            gap_rows: drawing.gap_rows,
+            // A line takes the place of a gap.
+            gap: if drawing.lines { 1 } else { drawing.gap },
+            gap_rows: if drawing.lines { 1 } else { drawing.gap_rows },
+            has_lines: drawing.lines,
             drawers: drawing.drawers.split_whitespace().map(drawer).collect::<Result<_>>()?,
             areas: spans.into_values().collect(),
             small,
@@ -361,7 +386,7 @@ impl Views {
             self.place_into(name, &room, &mut out, &mut empty);
             // A view with nothing left in it goes too, which moves the others.
             if empty.iter().all(|view| *view == name) {
-                out.0.sort_by_key(|spot| (spot.area.y, spot.area.x));
+                out.spots.sort_by_key(|spot| (spot.area.y, spot.area.x));
                 return out;
             }
             hidden.extend(empty);
@@ -385,11 +410,21 @@ impl Views {
         let (gone, shown): (Vec<&Area>, Vec<&Area>) = grid.areas.iter().partition(|a| {
             let is_shut = |pane: Pane| grid.drawers.contains(&pane) && room.cursor.is_some_and(|open| open != pane);
             let is_hidden = hidden.contains(&a.name) || hidden.iter().any(|name| is_form(&a.name, name));
-            is_hidden || a.pane.is_some_and(is_shut)
+            // Where rows fit what is in them, a queue without a song has none.
+            let is_empty = |pane: Pane| {
+                let fits = grid.rows.iter().any(|row| matches!(row, Extent::Fit));
+                pane == Pane::Queue && fits && (room.rows)(pane, &a.name, area.height, grid.has_lines) == 0
+            };
+            is_hidden || a.pane.is_some_and(|pane| is_shut(pane) || is_empty(pane))
         });
         if shown.is_empty() {
             return empty.push(name.to_string());
         }
+        // Its own lines are those that are there already.
+        let area = match grid.has_lines && !room.is_framed {
+            true => area.inner(Margin::new(1, 1)),
+            false => area,
+        };
         let spans = |areas: &[&Area], of: fn(&Area) -> (usize, usize)| areas.iter().map(|a| of(a)).collect::<Vec<_>>();
         let gives: Vec<bool> = grid.columns.iter().map(Extent::is_flexible).collect();
         let columns = open(&gives, &spans(&gone, |a| a.columns), &spans(&shown, |a| a.columns));
@@ -401,7 +436,10 @@ impl Views {
             _ => {
                 let alone = shown.iter().filter(|a| a.columns == (*x, x + 1));
                 let titles = alone.filter(|a| a.pane == Some(Pane::Title));
-                let needs = titles.map(|a| (room.columns)(&a.name)).max().unwrap_or(0);
+                let needs = titles
+                    .map(|a| (room.columns)(&a.name, grid.has_lines))
+                    .max()
+                    .unwrap_or(0);
                 Constraint::Length(needs.min(area.width))
             }
         });
@@ -426,11 +464,15 @@ impl Views {
             }
             Extent::Fit => {
                 let queue = shown.iter().find(|a| a.pane == Some(Pane::Queue));
-                let queue = queue.map_or(0, |a| (room.rows)(Pane::Queue, &a.name, left / 2).min(left / 2));
+                let queue = queue.map_or(0, |a| {
+                    (room.rows)(Pane::Queue, &a.name, left / 2, grid.has_lines).min(left / 2)
+                });
                 let needs = |a: &&Area| match a.pane? {
                     // Nobody else wants what the records would leave.
                     Pane::Records if queue == 0 => Some(left),
-                    Pane::Records => Some((room.rows)(Pane::Records, &a.name, left - queue).min(left - queue)),
+                    Pane::Records => {
+                        Some((room.rows)(Pane::Records, &a.name, left - queue, grid.has_lines).min(left - queue))
+                    }
                     _ => Some(queue),
                 };
                 let alone = shown.iter().filter(|a| a.rows == (*y, y + 1));
@@ -450,15 +492,26 @@ impl Views {
                 width,
                 height: bottom.bottom().saturating_sub(top.y),
             };
+            if grid.has_lines && !rect.is_empty() {
+                out.frames.push(rect);
+            }
             match a.pane {
                 _ if rect.is_empty() => {}
-                Some(pane) => out.0.push(Spot {
+                Some(pane) => out.spots.push(Spot {
                     pane,
                     name: a.name.clone(),
                     area: rect,
                     fits: a.rows.1 == a.rows.0 + 1 && matches!(grid.rows[a.rows.0], Extent::Fit),
+                    is_framed: grid.has_lines,
                 }),
-                None => self.place_into(&a.name, &Room { area: rect, ..*room }, out, empty),
+                None => {
+                    let inner = Room {
+                        area: rect,
+                        is_framed: grid.has_lines,
+                        ..*room
+                    };
+                    self.place_into(&a.name, &inner, out, empty);
+                }
             }
         }
     }
@@ -519,11 +572,12 @@ mod tests {
             cell: Size::new(1, 2),
             hidden: &hidden.iter().map(|n| n.to_string()).collect(),
             cursor: Some(cursor),
-            rows: &|_, _, room| 6.min(room),
-            columns: &|name| name.len() as u16,
+            is_framed: false,
+            rows: &|_, _, room, _| 6.min(room),
+            columns: &|name, _| name.len() as u16,
         };
         let placed = views.place("main", &room);
-        placed.0.into_iter().map(|spot| (spot.pane, spot.area)).collect()
+        placed.spots.into_iter().map(|spot| (spot.pane, spot.area)).collect()
     }
 
     #[test]
@@ -556,6 +610,55 @@ mod tests {
     }
 
     #[test]
+    fn views_with_lines_share_them() {
+        let v = views(
+            r#"
+            [main]
+            lines = true
+            columns = "10 1fr"
+            draw = "index right"
+            [right]
+            lines = true
+            rows = "3 1fr"
+            draw = """
+            title
+            plain
+            """
+            [plain]
+            draw = """
+            records
+            line
+            """
+            "#,
+        )
+        .unwrap();
+        let room = Room {
+            area: Rect::new(0, 0, 40, 20),
+            cell: Size::new(1, 2),
+            hidden: &Hidden::new(),
+            cursor: None,
+            is_framed: false,
+            rows: &|_, _, room, _| room,
+            columns: &|_, _| 0,
+        };
+        let placed = v.place("main", &room);
+        // The view within has no second line around it.
+        let areas: Vec<_> = placed.spots.iter().map(|s| (s.pane, s.area, s.is_framed)).collect();
+        assert_eq!(areas[0], (Pane::Index, Rect::new(1, 1, 10, 18), true));
+        assert_eq!(areas[1], (Pane::Title, Rect::new(12, 1, 27, 3), true));
+        // What a view without lines holds has none, but the view itself has.
+        assert_eq!(areas[2], (Pane::Records, Rect::new(12, 5, 27, 7), false));
+        let frames = [(1, 1, 10, 18), (12, 1, 27, 18), (12, 1, 27, 3), (12, 5, 27, 14)];
+        for (x, y, width, height) in frames {
+            assert!(
+                placed.frames.contains(&Rect::new(x, y, width, height)),
+                "{:?}",
+                placed.frames
+            );
+        }
+    }
+
+    #[test]
     fn a_square_row_follows_the_width() {
         let v = views(
             "[main]\ncolumns = \"20 1fr\"\nrows = \"1fr square\"\ndraw = \"\"\"\nindex records\ncover records\"\"\"",
@@ -585,11 +688,24 @@ mod tests {
                 cell: Size::new(1, 2),
                 hidden: &hidden.iter().map(|name| name.to_string()).collect(),
                 cursor: None,
-                rows: &|pane, _, _| if pane == Pane::Queue { needs } else { 10 },
-                columns: &|_| 0,
+                is_framed: false,
+                rows: &|pane, _, _, _| if pane == Pane::Queue { needs } else { 10 },
+                columns: &|_, _| 0,
             };
             assert_eq!(v.place("main", &room).area(Pane::Records).unwrap().height, rows);
         }
+        // Without a song in it there is no line around nothing.
+        let v = views("[main]\nlines = true\nrows = \"fit 1fr\"\ndraw = \"\"\"\nrecords\nqueue\"\"\"").unwrap();
+        let room = Room {
+            area: Rect::new(0, 0, 80, 20),
+            cell: Size::new(1, 2),
+            hidden: &Hidden::new(),
+            cursor: None,
+            is_framed: false,
+            rows: &|_, _, _, _| 0,
+            columns: &|_, _| 0,
+        };
+        assert_eq!(v.place("main", &room).frames, [Rect::new(1, 1, 78, 18)]);
         let error = error("[a]\nrows = \"1fr fit\"\ndraw = \"\"\"\nqueue\nindex\"\"\"");
         assert!(error.contains("a row can only fit the queue or the records"), "{error}");
     }

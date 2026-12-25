@@ -7,13 +7,13 @@ mod command;
 mod config;
 mod cover;
 mod desktop;
+mod dots;
 mod engine;
 mod gallery;
 mod layout;
 mod library;
 mod mpv;
 mod notes;
-mod pictures;
 mod queue;
 mod resume;
 mod template;
@@ -31,19 +31,16 @@ use crossterm::execute;
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Size;
 use ratatui::style::Color;
-use ratatui_image::picker::cap_parser::QueryStdioOptions;
-use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use app::{App, Msg, Next};
-use config::{Paint, Source};
+use config::Source;
+use dots::Way;
 use engine::Engine;
 use gallery::Gallery;
 use library::Song;
-use pictures::Pictures;
 
 const HELP: &str = "\
 mutty plays music in the terminal.
@@ -122,31 +119,9 @@ fn check(source: &Source) -> Result<()> {
     let output = settings.audio.output.as_str();
     engine::check_output(output)?;
     println!("sound     {}", if output.is_empty() { "chosen by mpv" } else { output });
-    let picker = ask_terminal().unwrap_or_else(|_| Picker::halfblocks());
-    let mut pictures = pictures(&picker);
-    pictures.set_way(settings.pictures);
-    let way = if pictures.are_placed() { "kitty" } else { "blocks" };
-    println!("covers    {way}");
-    println!("large     {}", if has_large_text(&picker) { "yes" } else { "no" });
+    let has_dots = settings.pictures.cell() == Way::Dots.cell();
+    println!("pictures  {}", if has_dots { "dots" } else { "blocks" });
     Ok(())
-}
-
-/// What the terminal can show, in its own words.
-fn ask_terminal() -> Result<Picker, ratatui_image::errors::Errors> {
-    Picker::from_query_stdio_with_options(QueryStdioOptions {
-        text_sizing_protocol: true,
-        ..QueryStdioOptions::default()
-    })
-}
-
-fn has_large_text(picker: &Picker) -> bool {
-    // tmux passes the question on, but not the large letters.
-    std::env::var_os("TMUX").is_none() && picker.capabilities().contains(&Capability::TextSizingProtocol)
-}
-
-fn pictures(picker: &Picker) -> Pictures {
-    let cell = Size::new(picker.font_size().width, picker.font_size().height);
-    Pictures::new(picker.protocol_type() == ProtocolType::Kitty, cell)
 }
 
 /// What to open first: a folder, or files to play.
@@ -195,17 +170,15 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     let engine = Engine::start(&settings.audio, tx.clone())?;
     watch_signals(tx.clone())?;
 
-    // The terminal answers this at once, or is one that shows no pictures.
-    let picker = ask_terminal().unwrap_or_else(|_| Picker::halfblocks());
     let news = tx.clone();
     // Without a main loop there is no screen to draw them on.
     let gallery = Gallery::open(move || drop(news.send(Msg::Ready)));
-    let screen = ui::Screen::new(pictures(&picker), gallery);
+    let screen = ui::Screen::new(gallery);
     let session = term::Session::enter(settings.mouse)?;
     read_input(tx.clone())?;
     watch_settings(source.path.clone(), seen, tx.clone())?;
 
-    let mut app = App::new(settings, source, start.here, engine, has_large_text(&picker), tx);
+    let mut app = App::new(settings, source, start.here, engine, tx);
     if start.files.is_empty() {
         app.resume();
     } else {
@@ -226,26 +199,18 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut background = Color::Reset;
     loop {
-        let wanted = match app.settings.theme.background {
-            Paint::Fixed(color) => color,
-            // The shade of a record comes out of the dark.
-            Paint::Cover => Color::Rgb(0, 0, 0),
-        };
-        if std::mem::replace(&mut background, wanted) != wanted {
-            session.paint(background)?;
-        }
         session.mouse(app.settings.mouse)?;
         // Before it is drawn, so that what they have to say shows.
         app.tend_desktop();
         let due = app.tend_stand();
         execute!(stdout(), BeginSynchronizedUpdate)?;
         terminal.draw(|frame| screen.draw(frame, app))?;
-        let trouble = screen.hang(&mut stdout())?;
-        execute!(stdout(), EndSynchronizedUpdate)?;
-        if let Some(why) = trouble {
-            app.complain(why);
-            continue;
+        // What the cells leave of the window goes with them.
+        let wanted = screen.ground(app);
+        if std::mem::replace(&mut background, wanted) != wanted {
+            session.paint(background)?;
         }
+        execute!(stdout(), EndSynchronizedUpdate)?;
 
         let waits = [due, screen.next_change(app)];
         let until = waits.into_iter().flatten().min().map(|wait| Instant::now() + wait);
@@ -271,7 +236,6 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
                     // would ask the terminal a question that the input thread
                     // takes the answer to.
                     terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-                    screen.forget();
                 }
             }
         }

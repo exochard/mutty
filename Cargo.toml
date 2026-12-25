@@ -3,7 +3,7 @@ name = "mutty"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-license = "MIT"
+license = "MIT AND OFL-1.1"
 description = "A music player for the terminal"
 publish = false
 
@@ -16,7 +16,6 @@ libc = "0.2"
 lofty = "0.26"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
-ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 realfft = "3"
 serde = { version = "1", features = ["derive", "rc"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }

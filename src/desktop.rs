@@ -71,8 +71,8 @@ pub struct Facts {
     pub volume: f64,
     pub is_shuffled: bool,
     pub repeat: Repeat,
-    /// The song that has the cover of its record.
-    pub cover: Option<PathBuf>,
+    /// Songs of its record, to tell the cover by.
+    pub cover: Option<Vec<PathBuf>>,
 }
 
 /// Where a song was at some moment, and whether it has gone on since.
@@ -96,8 +96,8 @@ impl Clock {
 
 enum News {
     Now(Facts, Clock),
-    /// The picture that a song has, if it has one.
-    Cover(PathBuf, Option<Vec<u8>>),
+    /// The picture that these songs have, if they have one.
+    Cover(Vec<PathBuf>, Option<Vec<u8>>),
     /// A disk is back, and there may be a cover where there was none.
     Again,
     End,
@@ -171,8 +171,8 @@ type Ask = Box<dyn Fn(Wish) + Send + Sync>;
 struct Shared {
     facts: Facts,
     clock: Clock,
-    /// The song whose cover was looked for, and the address of what was found.
-    cover: Option<(PathBuf, Option<String>)>,
+    /// The songs whose cover was looked for, and the address of what was found.
+    cover: Option<(Vec<PathBuf>, Option<String>)>,
 }
 
 impl Shared {
@@ -227,10 +227,10 @@ impl Shared {
         }
     }
 
-    /// The song whose cover has yet to be looked for.
-    fn missing(&self) -> Option<PathBuf> {
-        let found = self.cover.as_ref().map(|(song, _)| song);
-        self.facts.cover.clone().filter(|song| Some(song) != found)
+    /// The songs whose cover has yet to be looked for.
+    fn missing(&self) -> Option<Vec<PathBuf>> {
+        let found = self.cover.as_ref().map(|(songs, _)| songs);
+        self.facts.cover.clone().filter(|songs| Some(songs) != found)
     }
 
     fn can_seek(&self) -> bool {
@@ -319,12 +319,12 @@ fn serve(news: &Receiver<News>, mut covers: Covers, ask: Ask) -> zbus::Result<()
                 sought = (is_same && is_elsewhere).then_some(clock.now());
                 (shared.facts, shared.clock) = (facts, clock);
             }
-            Ok(News::Cover(song, picture)) => {
+            Ok(News::Cover(songs, picture)) => {
                 covers.is_seeking = false;
                 // Another song may be on by now.
-                if shared().facts.cover.as_ref() == Some(&song) {
+                if shared().facts.cover.as_ref() == Some(&songs) {
                     let address = picture.and_then(|picture| covers.keep(&picture));
-                    shared().cover = Some((song, address));
+                    shared().cover = Some((songs, address));
                 }
             }
             Ok(News::Again) => {
@@ -373,18 +373,18 @@ struct Covers {
 }
 
 impl Covers {
-    /// Look for the cover of a song, one at a time. It has a thread of its own,
+    /// Look for the cover of a record, one at a time. It has a thread of its own,
     /// for a disk that is away can take minutes to say so.
-    fn seek(&mut self, song: Option<PathBuf>) {
-        let Some(song) = song.filter(|_| !self.is_seeking) else {
+    fn seek(&mut self, songs: Option<Vec<PathBuf>>) {
+        let Some(songs) = songs.filter(|_| !self.is_seeking) else {
             return;
         };
         self.is_seeking = true;
         let news = self.news.clone();
         let look = move || {
-            let picture = cover::picture(&song);
+            let picture = cover::of_record(&songs);
             // At the end of the program nobody waits for it any more.
-            let _ = news.send(News::Cover(song, picture));
+            let _ = news.send(News::Cover(songs, picture));
         };
         // Without a thread for it there is no cover, and all else goes on.
         let _ = std::thread::Builder::new().name("panel-cover".into()).spawn(look);
