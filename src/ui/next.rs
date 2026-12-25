@@ -3,15 +3,14 @@
 
 use ratatui::layout::Rect;
 
-use super::bold;
 use super::canvas::{Canvas, Cells, Stretch};
-use super::counted;
 use super::index::title;
+use super::{Notes, bold, counted, which_added};
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
 use crate::layout::Pane;
 use crate::queue::{Coming, Queue};
-use crate::text::clock;
+use crate::text::{clock, width};
 
 /// Rows for the heading, the line and a free one.
 const HEAD: u16 = 3;
@@ -21,22 +20,43 @@ const RECORD: u16 = 3;
 const NAMES: u16 = 9;
 /// Cells at the end for how long something is.
 const TIME: u16 = 9;
-/// Cells from which there is a column for artists.
-const WIDE: u16 = 60;
 
-/// Where each part stands, in rows from the first, and how many rows there are.
-/// The songs of the record that plays stand below its name, which is row 0.
-fn places(parts: &[Coming]) -> (Vec<u16>, u16) {
-    let songs = parts.iter().take_while(|part| !part.is_record).count();
-    let mut places: Vec<u16> = (1..).take(songs).collect();
-    // Beside its sleeve there are at least as many rows as that is high.
-    let mut end = if songs > 0 { (songs as u16 + 1).max(RECORD) } else { 0 };
-    for _ in songs..parts.len() {
-        let top = end + u16::from(end > 0);
-        places.push(top);
-        end = top.saturating_add(RECORD);
+/// Where each part stands, in rows from the first.
+struct Places {
+    parts: Vec<u16>,
+    /// The name of the record that plays, above what is left of it.
+    name: Option<u16>,
+    rows: u16,
+}
+
+impl Places {
+    fn of(parts: &[Coming]) -> Self {
+        let mut places = Places {
+            parts: Vec::with_capacity(parts.len()),
+            name: None,
+            rows: 0,
+        };
+        for (i, part) in parts.iter().enumerate() {
+            let is_left = !part.is_added && !part.is_record;
+            let begins = is_left && places.name.is_none();
+            let is_apart = part.is_record || begins || parts[i.saturating_sub(1)].is_record;
+            if !is_left && let Some(name) = places.name {
+                // Beside its sleeve there are at least as many rows as that is high.
+                places.rows = places.rows.max(name + RECORD);
+            }
+            places.rows += u16::from(i > 0 && is_apart);
+            if begins {
+                places.name = Some(places.rows);
+                places.rows += 1;
+            }
+            places.parts.push(places.rows);
+            places.rows = places.rows.saturating_add(if part.is_record { RECORD } else { 1 });
+        }
+        if let Some(name) = places.name {
+            places.rows = places.rows.max(name + RECORD);
+        }
+        places
     }
-    (places, end)
 }
 
 /// How many rows the whole of it takes.
@@ -44,7 +64,7 @@ pub fn rows(queue: &Queue) -> u16 {
     if queue.len() == 0 {
         return 0;
     }
-    HEAD.saturating_add(places(&queue.coming()).1)
+    HEAD.saturating_add(Places::of(&queue.coming()).rows)
 }
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
@@ -73,27 +93,40 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let Some(last) = parts.len().checked_sub(1) else { return };
 
     let focused = app.focus == Pane::Queue;
+    let at_part = app.coming_at();
     let here = parts
         .iter()
-        .position(|part| part.songs.contains(&app.queue_at))
+        .position(|part| Some(part) == at_part.as_ref())
         .unwrap_or(0);
-    let mut line = Vec::new();
+    // What is left of the record that plays is one piece of the line.
+    let mut line: Vec<Stretch> = Vec::new();
+    let is_left = |part: &Coming| !part.is_added && !part.is_record;
     for (i, part) in parts.iter().enumerate() {
-        let mut songs = part.songs.clone().filter_map(|i| app.queue.song(i)).peekable();
-        let Some(first) = songs.peek() else { continue };
-        let color = match focused && i == here {
-            true => c.colors.bright,
-            false => c.accent(first),
+        let Some(first) = app.queue.song(part.songs.start) else {
+            continue;
         };
-        line.extend(songs.map(|song| Stretch {
-            secs: song.secs,
-            color,
-            lit: None,
-        }));
+        let goes_on = is_left(part) && i.checked_sub(1).is_some_and(|before| is_left(&parts[before]));
+        let is_here = focused && i == here;
+        match line.last_mut().filter(|_| goes_on) {
+            Some(piece) => {
+                piece.secs += secs(part);
+                if is_here {
+                    piece.color = c.colors.bright;
+                }
+            }
+            None => {
+                let accent = c.accent(first);
+                line.push(Stretch {
+                    secs: secs(part),
+                    color: if is_here { c.colors.bright } else { accent },
+                    lit: None,
+                });
+            }
+        }
     }
     c.stretches(at, y + 1, app.settings.symbols.line, &line);
 
-    let (places, end) = places(&parts);
+    let places = Places::of(&parts);
     let first = y + i32::from(HEAD);
     let room = i32::from(area.bottom()) - first;
     if room < 1 {
@@ -101,74 +134,112 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     }
     // Left to itself it shows what is heard first.
     let here = if focused { here.min(last) } else { 0 };
-    let bottom = i32::from(places[here]) + i32::from(if parts[here].is_record { RECORD } else { 1 });
-    let top = (bottom + 1 - room).min(i32::from(end) - room).max(0);
+    let bottom = i32::from(places.parts[here]) + i32::from(if parts[here].is_record { RECORD } else { 1 });
+    let top = (bottom + 1 - room).min(i32::from(places.rows) - room).max(0);
     c.clip = Rect {
         y: first as u16,
         height: room as u16,
         ..area
     };
-    let wide = if at.width < WIDE { 0 } else { at.width * 28 / 100 };
-    let names = at.within(NAMES, TIME + wide);
-    let artists = at.within(at.width - TIME - wide, TIME);
-    if let Some(song) = parts
-        .first()
-        .filter(|part| !part.is_record)
-        .and_then(|part| app.queue.song(part.songs.start))
-    {
-        c.sleeve(song, at.x, first - top, RECORD, false);
-        c.text(names, first - top, title(&song.album), bold(c.colors.text));
-        c.text(artists, first - top, &song.album_artist, c.colors.quiet);
+    let names = at.within(NAMES, TIME);
+    let plays_on = parts.iter().find(|part| !part.is_added && !part.is_record);
+    let song = plays_on.and_then(|part| app.queue.song(part.songs.start));
+    if let (Some(song), Some(name)) = (song, places.name) {
+        let y = first + i32::from(name) - top;
+        c.sleeve(song, at.x, y, RECORD, false);
+        c.text(names, y, title(&song.album), bold(c.colors.text));
     }
-    for (i, (part, row)) in parts.iter().zip(places).enumerate() {
+    let notes = Notes::of(app);
+    let mut which = 1;
+    for (i, (part, row)) in parts.iter().zip(places.parts).enumerate() {
         let y = first + i32::from(row) - top;
+        let added = part.is_added.then_some(which);
+        which += part.songs.len();
         if y >= c.clip.bottom().into() {
             break;
         }
-        let is_here = focused && i == here;
         let height = if part.is_record { RECORD } else { 1 };
         // Half a record would be a name without its artist.
         if y + i32::from(height) > c.clip.bottom().into() || y < c.clip.y.into() {
             continue;
         }
-        let Some(song) = app.queue.song(part.songs.start) else {
-            continue;
+        let row = match part.is_record || part.is_added {
+            true => ground,
+            false => ground.within(NAMES, 0),
         };
-        let row = if part.is_record {
-            ground
-        } else {
-            ground.within(NAMES, 0)
+        let is_here = focused && i == here;
+        if is_here {
+            c.cursor(row, y, height, names.x);
+        }
+        let entry = Entry {
+            app,
+            part,
+            which: added,
+            notes: &notes,
+            is_here,
+        };
+        entry.draw(c, at, names, y);
+        if let Some(id) = app.queue.id(part.songs.start) {
+            c.hit(row, y, height, Hit::Queued(id));
+        }
+    }
+}
+
+struct Entry<'a> {
+    app: &'a App,
+    part: &'a Coming,
+    /// Which of the added songs its first one is.
+    which: Option<usize>,
+    notes: &'a Notes<'a>,
+    is_here: bool,
+}
+
+impl Entry<'_> {
+    fn draw(&self, c: &mut Canvas, at: Cells, names: Cells, y: i32) {
+        let Entry { app, part, .. } = self;
+        let Some(song) = app.queue.song(part.songs.start) else {
+            return;
         };
         let cursor = c.colors.cursor();
-        if is_here {
-            c.fill(row, y, height, cursor);
-        }
-        let (name, quiet) = match is_here {
-            true => (cursor, cursor),
-            false => (c.colors.text.into(), c.colors.quiet),
+        let (name, quiet) = match self.which {
+            _ if self.is_here => (bold(cursor), cursor),
+            Some(_) => (bold(c.colors.bright), c.colors.quiet),
+            None => (c.colors.text.into(), c.colors.quiet),
         };
+        let sign = self.which.map(|which| format!("{}  ", which_added(which)));
+        let sign = sign.as_deref().unwrap_or_default();
         if part.is_record {
             c.sleeve(song, at.x, y, RECORD, false);
-            // One song of a record goes by its own name.
-            let lines = match part.songs.len() {
-                1 => [&song.title, &song.artist, title(&song.album)].map(str::to_string),
-                count => [
-                    title(&song.album).to_string(),
-                    song.album_artist.clone(),
-                    counted(count, "song"),
-                ],
+            c.text(names, y, title(&song.album), bold(name));
+            c.text(names, y + 1, &song.album_artist, quiet);
+            // One song of a record is told by its name.
+            let (told, look) = match part.songs.len() {
+                1 => (song.title.clone(), name),
+                count => (counted(count, "song"), quiet),
             };
-            c.text(names, y, &lines[0], bold(name));
-            c.text(names, y + 1, &lines[1], quiet);
-            c.text(names, y + 2, &lines[2], quiet);
+            c.text(names, y + 2, sign, name);
+            c.text(names.within(width(sign) as u16, 0), y + 2, &told, look);
         } else {
-            c.text(names, y, &song.title, if is_here { bold(name) } else { name });
+            c.text(at, y, sign, name);
+            c.text(names, y, &song.title, name);
+            if self.which.is_some() {
+                let artist = names.within(width(&song.title) as u16 + 2, 0);
+                c.text(artist, y, &song.artist, quiet);
+            }
         }
-        let long = secs(part);
+        let songs = || part.songs.clone().filter_map(|i| app.queue.song(i));
+        if songs().all(|song| self.notes.is_marked(song)) {
+            let place = Cells {
+                x: names.x - 2,
+                width: 1,
+            };
+            let look = if self.is_here { name } else { bold(c.colors.bright) };
+            c.text(place, y, self.notes.sign, look);
+        }
+        let long: f64 = songs().map(|song| song.secs).sum();
         if long > 0.0 {
             c.at_right(at, y, &clock(long), quiet);
         }
-        c.hit(row, y, height, Hit::Queued(part.songs.start));
     }
 }
 
@@ -178,18 +249,23 @@ mod tests {
 
     #[test]
     fn records_stand_apart_from_the_songs_before_them() {
-        let part = |start: usize, is_record| Coming {
-            songs: start..start + 1,
-            is_record,
+        // `a` is a song that was added, `A` a record, `s` a song that is left of
+        // the record that plays, `R` a record of the list.
+        let of = |kinds: &str| {
+            let part = |(i, kind): (usize, char)| Coming {
+                songs: i..i + 1,
+                is_added: kind.eq_ignore_ascii_case(&'a'),
+                is_record: kind.is_uppercase(),
+            };
+            let places = Places::of(&kinds.chars().enumerate().map(part).collect::<Vec<_>>());
+            (places.name, places.parts, places.rows)
         };
-        let of = |songs: usize, records: usize| {
-            let parts: Vec<Coming> = (0..songs + records).map(|i| part(i, i >= songs)).collect();
-            places(&parts)
-        };
-        assert_eq!(of(3, 2), (vec![1, 2, 3, 5, 9], 12));
+        assert_eq!(of("sssRR"), (Some(0), vec![1, 2, 3, 5, 9], 12));
         // A single song still has a whole sleeve beside it.
-        assert_eq!(of(1, 1), (vec![1, 4], 7));
-        assert_eq!(of(0, 2), (vec![0, 4], 7));
-        assert_eq!(of(0, 0), (vec![], 0));
+        assert_eq!(of("sR"), (Some(0), vec![1, 4], 7));
+        assert_eq!(of("RR"), (None, vec![0, 4], 7));
+        assert_eq!(of("aaAass"), (Some(9), vec![0, 1, 3, 7, 10, 11], 12));
+        assert_eq!(of("aR"), (None, vec![0, 2], 5));
+        assert_eq!(of(""), (None, vec![], 0));
     }
 }

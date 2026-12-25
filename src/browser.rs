@@ -6,7 +6,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::library::{Library, Song};
+use crate::command::Scope;
+use crate::library::{Library, Listed, Song};
 use crate::text::{clean, fold};
 
 /// A row of a list by how many there are; negative steps go up.
@@ -246,6 +247,25 @@ impl Browser {
         {
             self.go_to_place(place);
             self.go_to_song(&song.path);
+        }
+    }
+
+    /// The songs of the open place that are like this one, or all there are where
+    /// it is not from there.
+    pub fn alike(&self, song: &Arc<Song>, scope: Scope) -> Vec<Arc<Song>> {
+        let one = Listed::new(song.clone());
+        let is_like = |other: &&Listed| match scope {
+            Scope::Chosen => other.song.path == song.path,
+            Scope::Album => one.same_record(other),
+            Scope::Artist => one.same_owner(other),
+        };
+        let songs = |listed: &mut dyn Iterator<Item = &Listed>| -> Vec<Arc<Song>> {
+            listed.filter(is_like).map(|other| other.song.clone()).collect()
+        };
+        let here = songs(&mut self.shown.iter().map(|&i| &self.library.0[i]));
+        match here.iter().any(|other| other.path == song.path) {
+            true => here,
+            false => songs(&mut self.library.0.iter()),
         }
     }
 

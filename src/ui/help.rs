@@ -50,6 +50,7 @@ pub fn draw(c: &mut Canvas, app: &mut App, window: Rect) {
     let page = page.unwrap_or_else(|| Page::over(whole, TIGHT, groups, &c.colors));
     let top = app.help.unwrap_or(0).min(page.hidden());
     app.help = Some(top);
+    c.step_back(app.placed.lists().map(|spot| spot.area), None);
     page.draw(c, top);
 }
 

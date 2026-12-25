@@ -138,7 +138,7 @@ pub struct Listed {
 }
 
 impl Listed {
-    fn new(song: Arc<Song>) -> Self {
+    pub fn new(song: Arc<Song>) -> Self {
         Listed {
             haystack: fold(&format!(
                 "{} {} {} {}",

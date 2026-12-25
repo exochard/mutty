@@ -47,6 +47,17 @@ pub enum ViewChoice {
     Cycle(Step),
 }
 
+/// Which songs a command is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Those that are marked, else what the cursor is on.
+    Chosen,
+    /// The whole record of the song under the cursor.
+    Album,
+    /// Every song of whose record that is.
+    Artist,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Move the cursor by rows; negative is up.
@@ -58,13 +69,17 @@ pub enum Command {
     View(ViewChoice),
     /// Switch a view or pane on the screen off or on.
     Toggle(String),
-    Play,
-    Add,
-    AddNext,
+    Play(Scope),
+    Add(Scope),
+    AddNext(Scope),
     Remove,
     Clear,
     /// Carry the queued song under the cursor along by rows.
     Move(i32),
+    Mark(Scope),
+    Show(Scope),
+    Menu,
+    Undo,
     Locate,
     Pause,
     Skip(Step),
@@ -91,8 +106,13 @@ impl Command {
             s if s >= 60.0 && s % 60.0 == 0.0 => format!("{} min", s / 60.0),
             s => format!("{s} s"),
         };
+        let of = |what: &str, scope: &Scope| match scope {
+            Scope::Chosen => what.to_string(),
+            Scope::Album => format!("{what}: album"),
+            Scope::Artist => format!("{what}: artist"),
+        };
         match self {
-            Command::Play => "play".into(),
+            Command::Play(scope) => of("play", scope),
             Command::Pause => "pause, resume".into(),
             Command::Skip(Step::Next) => "next song".into(),
             Command::Skip(Step::Previous) => "restart, previous song".into(),
@@ -105,11 +125,15 @@ impl Command {
             Command::Mute => "mute".into(),
             Command::Shuffle => "shuffle".into(),
             Command::Repeat => "repeat all, one, off".into(),
-            Command::Add => "add last".into(),
-            Command::AddNext => "add next".into(),
+            Command::Add(scope) => of("add to queue", scope),
+            Command::AddNext(scope) => of("play next", scope),
             Command::Remove => "remove".into(),
             Command::Move(_) => "move".into(),
             Command::Clear => "clear".into(),
+            Command::Mark(scope) => of("mark", scope),
+            Command::Show(scope) => of("show", scope),
+            Command::Menu => "menu".into(),
+            Command::Undo => "undo".into(),
             Command::Search => "search".into(),
             Command::Locate => "playing song".into(),
             Command::Rescan => "rescan folders".into(),
@@ -145,6 +169,7 @@ const fn spec(name: &'static str, takes: &'static [&'static str], is: Test) -> S
     Spec { name, takes, is }
 }
 
+const ALIKE: &[&str] = &["album", "artist"];
 const SIDES: &[&str] = &["up", "down"];
 const PANES: &[&str] = &["left", "right", "up", "down", "next", "previous"];
 
@@ -153,7 +178,10 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
     (
         "Playing",
         &[
-            spec("play", &[], |c| matches!(c, Command::Play)),
+            spec("play", &[], |c| matches!(c, Command::Play(Scope::Chosen))),
+            spec("play", ALIKE, |c| {
+                matches!(c, Command::Play(Scope::Album | Scope::Artist))
+            }),
             spec("pause", &[], |c| matches!(c, Command::Pause)),
             spec("next", &[], |c| matches!(c, Command::Skip(Step::Next))),
             spec("previous", &[], |c| matches!(c, Command::Skip(Step::Previous))),
@@ -167,11 +195,23 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
     (
         "Queue",
         &[
-            spec("add", &[], |c| matches!(c, Command::Add)),
-            spec("add next", &[], |c| matches!(c, Command::AddNext)),
+            spec("add", &[], |c| matches!(c, Command::Add(Scope::Chosen))),
+            spec("add next", &[], |c| matches!(c, Command::AddNext(Scope::Chosen))),
+            spec("add", ALIKE, |c| {
+                matches!(c, Command::Add(Scope::Album | Scope::Artist))
+            }),
+            spec("add next", ALIKE, |c| {
+                matches!(c, Command::AddNext(Scope::Album | Scope::Artist))
+            }),
+            spec("mark", &[], |c| matches!(c, Command::Mark(Scope::Chosen))),
+            spec("mark", ALIKE, |c| {
+                matches!(c, Command::Mark(Scope::Album | Scope::Artist))
+            }),
+            spec("menu", &[], |c| matches!(c, Command::Menu)),
             spec("remove", &[], |c| matches!(c, Command::Remove)),
             spec("move", SIDES, |c| matches!(c, Command::Move(_))),
             spec("clear", &[], |c| matches!(c, Command::Clear)),
+            spec("undo", &[], |c| matches!(c, Command::Undo)),
         ],
     ),
     (
@@ -179,6 +219,7 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
         &[
             spec("search", &[], |c| matches!(c, Command::Search)),
             spec("locate", &[], |c| matches!(c, Command::Locate)),
+            spec("show", ALIKE, |c| matches!(c, Command::Show(_))),
             spec("rescan", &[], |c| matches!(c, Command::Rescan)),
         ],
     ),
@@ -218,6 +259,15 @@ impl Spec {
         let bare = takes.is_empty().then(|| self.name.to_string());
         bare.into_iter()
             .chain(takes.iter().map(|t| format!("{} {}", self.name, t.as_ref())))
+    }
+}
+
+fn scope(words: &[&str]) -> Option<Scope> {
+    match words {
+        [] => Some(Scope::Chosen),
+        ["album"] => Some(Scope::Album),
+        ["artist"] => Some(Scope::Artist),
+        _ => None,
     }
 }
 
@@ -275,7 +325,7 @@ impl FromStr for Command {
     fn from_str(line: &str) -> Result<Self, String> {
         let words: Vec<&str> = line.split_whitespace().collect();
         let parsed = match words[..] {
-            ["play"] => Some(Command::Play),
+            ["play", ref of @ ..] => scope(of).map(Command::Play),
             ["pause"] => Some(Command::Pause),
             ["next"] => Some(Command::Skip(Step::Next)),
             ["previous"] => Some(Command::Skip(Step::Previous)),
@@ -284,8 +334,12 @@ impl FromStr for Command {
             ["mute"] => Some(Command::Mute),
             ["shuffle"] => Some(Command::Shuffle),
             ["repeat"] => Some(Command::Repeat),
-            ["add"] => Some(Command::Add),
-            ["add", "next"] => Some(Command::AddNext),
+            ["add", "next", ref of @ ..] => scope(of).map(Command::AddNext),
+            ["add", ref of @ ..] => scope(of).map(Command::Add),
+            ["mark", ref of @ ..] => scope(of).map(Command::Mark),
+            ["show", of] => scope(&[of]).map(Command::Show),
+            ["menu"] => Some(Command::Menu),
+            ["undo"] => Some(Command::Undo),
             ["remove"] => Some(Command::Remove),
             ["clear"] => Some(Command::Clear),
             ["move", to] => up_or_down(to).map(Command::Move),

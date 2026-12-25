@@ -344,7 +344,7 @@ fn an_output_that_does_not_work_is_not_the_songs_fault() {
     t.see("Orchard");
     t.keys("g\r");
     t.see("audio.output: \"nonsense\" does not work");
-    let text = t.see("0:00 / 0:01");
+    let text = t.see("1/4");
     assert!(text.contains("Harbour  "), "{text}");
     // Mended, it plays from the same song.
     settings(&t.home, "");
@@ -457,30 +457,135 @@ fn a_new_music_folder_is_read_without_a_restart() {
     t.see("Orchard");
 }
 
+/// What stands below "Next", without the pictures.
+fn next(text: &str) -> Vec<String> {
+    let after = text.lines().skip_while(|line| !line.contains("  Next")).skip(2);
+    let words = after.map(|line| {
+        line.trim_start_matches([' ', '▀'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    words.filter(|line| !line.is_empty()).collect()
+}
+
 #[test]
-fn the_queue_can_be_built_and_changed() {
+fn what_is_added_comes_next_and_can_be_taken_back() {
     let mut t = Term::start("queue", &[music()]);
-    t.see("Orchard");
-    // Below the records there is what comes next.
-    let next = |t: &Term| {
-        let text = t.text();
-        text.split_once("  Next")
-            .map_or(String::new(), |(_, next)| next.to_string())
+    let comes = |t: &Term, wanted: &[&str]| {
+        t.until(&format!("{wanted:?} next"), |text| {
+            let next = next(text);
+            wanted
+                .iter()
+                .enumerate()
+                .all(|(i, wanted)| next.get(i).is_some_and(|line| line.starts_with(wanted)))
+        })
     };
-    t.keys("aaa");
-    t.until("three songs", |_| next(&t).contains("Orchard"));
-    t.keys("ld");
-    t.until("two songs", |_| {
-        let next = next(&t);
-        next.contains("Lantern") && !next.contains("Harbour")
-    });
-    t.keys("J");
-    t.until("the first song below the second", |_| {
-        let next = next(&t);
-        next.find("Orchard").is_some_and(|at| next.find("Lantern") > Some(at))
-    });
+    t.see("Orchard");
+    t.keys("G\r");
+    t.see("4/4");
+    // One behind the other, and one before both of them.
+    t.keys("gaa");
+    t.see("Lantern added, +2");
+    comes(&t, &["+1 Harbour Mina 0:01", "+2 Lantern Mina 0:01"]);
+    t.keys("A");
+    t.see("Orchard plays next");
+    let text = comes(&t, &["+1 Orchard Otto 0:01", "+2 Harbour", "+3 Lantern"]);
+    // The record shows it too.
+    assert!(text.contains(" 1 +1  Orchard"), "{text}");
+    // They stay when something else is played, before the rest of that list.
+    t.keys("g\r");
+    t.see("1/6");
+    comes(&t, &["+1 Orchard", "+2 Lantern", "Tides", "Lantern"]);
+    // In the queue a song moves instead of being there twice.
+    t.keys("lja");
+    comes(&t, &["+1 Orchard", "+2 Lantern"]);
+    t.keys("kJ");
+    comes(&t, &["+1 Lantern", "+2 Orchard"]);
+    t.keys("d");
+    t.see("Orchard removed");
+    comes(&t, &["+1 Lantern", "Tides"]);
+    t.keys("uu");
+    t.see("Undone: Orchard moved");
+    comes(&t, &["+1 Orchard", "+2 Lantern"]);
+    // Everything goes, and then the music too.
     t.keys("C");
-    t.until("nothing", |text| !text.contains("  Next"));
+    t.see("Cleared what comes next");
+    t.until("nothing", |text| {
+        next(text).iter().all(|line| line.starts_with("Cleared"))
+    });
+    t.keys("u");
+    comes(&t, &["+1 Orchard"]);
+}
+
+#[test]
+fn a_song_cut_off_by_mistake_goes_on_where_it_was() {
+    let mut t = Term::start("undo", &[music()]);
+    t.see("Orchard");
+    t.keys("u");
+    t.see("Nothing to undo");
+    t.keys("G\r");
+    t.see("4/4");
+    t.keys(":seek 30\r");
+    t.see("0:31 / 1:00");
+    t.keys("g\r");
+    t.see("Harbour  Mina");
+    t.keys("u");
+    t.see("4/4  0:3");
+    // The same for one that was stopped, and one that was paused.
+    t.keys(" ");
+    t.see("paused");
+    t.keys("CC");
+    t.until("silence", |text| !text.contains("4/4"));
+    t.keys("u");
+    t.see("paused  4/4  0:3");
+}
+
+#[test]
+fn the_menu_does_what_its_rows_say() {
+    let mut t = Term::start("menu", &[music()]);
+    t.see("Orchard");
+    t.keys("x");
+    let text = t.see("Add to queue");
+    let rows = |text: &str, label: &str| text.lines().filter(|line| line.contains(label)).count();
+    // For the song, its record and its artist.
+    assert_eq!((rows(&text, "Play next"), rows(&text, "Show")), (3, 1), "{text}");
+    // The key of a row works while the menu is open.
+    t.keys("a");
+    t.see("Harbour added, +1");
+    // Down to the record: play it next.
+    t.keys("xjjjjjj\r");
+    t.see("Tides, 2 songs plays next");
+    // The second mouse button asks for it where it points.
+    let row = t.find("Long[31m Way");
+    t.keys(&format!("\x1b[<2;{};{}M", row.0 + 1, row.1 + 1));
+    t.see("Add to queue");
+    let play = t.find("Play  ");
+    t.click(play);
+    t.see("4/7");
+    // Any other key and any other place close it.
+    for close in ["x\x1b", "xh", "x\x1b[<0;2;2M\x1b[<0;2;2m"] {
+        t.keys(close);
+        t.until("no menu", |text| !text.contains("Add to queue"));
+    }
+}
+
+#[test]
+fn marked_songs_go_together() {
+    let mut t = Term::start("marks", &[music()]);
+    t.see("Orchard");
+    t.keys("vjv");
+    let text = t.see("2 songs marked  0:02");
+    assert!(text.contains(" 1 ✓   Orchard"), "{text}");
+    t.keys("a");
+    t.see("2 songs added, +1");
+    t.until("no marks", |text| !text.contains('✓'));
+    t.keys("gV");
+    t.see("2 songs marked");
+    t.keys("\x1b");
+    t.until("no marks", |text| !text.contains("marked") && !text.contains('✓'));
+    t.keys("G:mark artist\r\r");
+    t.until("the marked songs", |text| text.contains("1/3") || text.contains("2/3"));
 }
 
 #[test]
@@ -489,7 +594,7 @@ fn a_queue_plays_from_its_start() {
     t.see("Orchard");
     // The cursor moves on with every song that is added.
     t.keys("Gaakka");
-    t.see("Next");
+    t.see("  Next");
     t.keys(" ");
     t.see("1/3");
     t.see("/ 1:00");
@@ -545,14 +650,14 @@ fn the_page_of_keys_shields_what_it_covers() {
     let mut t = Term::start("help", &[music()]);
     t.see("Orchard");
     t.keys("a?");
-    t.see("add last");
-    t.keys("\raaC?");
-    t.until("the records again", |text| !text.contains("add last"));
+    t.see("add to queue");
+    t.keys("\raaCuv?");
+    t.until("the records again", |text| !text.contains("add to queue"));
     let text = t.see("  Next");
-    assert!(text.split_once("  Next").unwrap().1.contains("Harbour"), "{text}");
+    assert!(next(&text)[0].starts_with("+1 Harbour"), "{text}");
     // A line to type on is worth more than the page.
     t.keys("?");
-    t.see("add last");
+    t.see("add to queue");
     t.keys(":dance\r");
     t.see("dance: no such command");
 }
@@ -617,12 +722,15 @@ fn the_index_opens_beside_the_records_and_can_be_put_away() {
 #[test]
 fn a_song_that_waits_already_shows_itself() {
     let mut t = Term::start("waits", &[music()]);
-    t.see("0:00 / 0:01");
+    // How long it is, and no moment of it.
+    let text = t.until("a title", |text| {
+        text.lines().any(|line| line.contains("  Harbour  Mina   "))
+    });
+    assert!(!text.contains("0:00"), "{text}");
     t.keys("G");
-    t.see("0:00 / 1:00");
     // Its wave comes once the cursor rests, and is more than a line then.
     t.until("a wave", |text| {
-        text.lines().any(|line| line.contains("0:00  ") && line.contains('█'))
+        text.lines().any(|line| line.contains("  1:00") && line.contains('█'))
     });
 }
 

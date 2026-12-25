@@ -8,10 +8,10 @@ use image::RgbaImage;
 use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::Colors;
+use super::{Colors, blend};
 use crate::app::Hit;
 use crate::cover::Tint;
 use crate::gallery::{Cut, Gallery, Want};
@@ -31,6 +31,8 @@ pub struct Canvas<'a, 'f> {
     /// What is on screen of the records, the most important first.
     pub wants: &'a mut Vec<Want>,
     pub hits: &'a mut Vec<(Rect, Hit)>,
+    /// The row under the cursor, and where the name in it begins.
+    pub row: &'a mut Option<(Rect, u16)>,
     pub colors: Colors,
     pub large_text: bool,
     /// Nothing is drawn outside of it.
@@ -124,6 +126,13 @@ impl Canvas<'_, '_> {
         }
     }
 
+    /// The row that the keys act on, with a name that begins there.
+    pub fn cursor(&mut self, at: Cells, y: i32, height: u16, name: u16) {
+        let cursor = self.colors.cursor();
+        self.fill(at, y, height, cursor);
+        *self.row = Some((self.seen(at, y, height), name));
+    }
+
     /// Letters as large as they fit, and how large that is. In the smallest of
     /// the large sizes they are cut.
     pub fn large(&mut self, at: Cells, y: i32, text: &str, size: u16, style: impl Into<Style>) -> u16 {
@@ -166,11 +175,38 @@ impl Canvas<'_, '_> {
         (least..=size).rev().find(fits).unwrap_or(least)
     }
 
+    /// Everything in these areas stands back by half, except for one row. Without
+    /// that, the cursor only rests where it is.
+    pub fn step_back(&mut self, areas: impl Iterator<Item = Rect>, but: Option<Rect>) {
+        self.pictures.dim_sleeves(self.f.buffer_mut());
+        let ground = self.colors.ground();
+        let (cursor, resting) = (self.colors.cursor(), self.colors.resting());
+        let window = self.f.area();
+        let buffer = self.f.buffer_mut();
+        for place in areas.flat_map(|area| area.intersection(window).positions()) {
+            if but.is_some_and(|row| row.contains(place)) {
+                continue;
+            }
+            let cell = &mut buffer[place];
+            if but.is_none() && cursor.bg == Some(cell.bg) {
+                cell.set_style(resting.fg(self.colors.text));
+            }
+            let below = if cell.bg == Color::Reset { ground } else { cell.bg };
+            match (cell.fg, below) {
+                (Color::Rgb(..), Color::Rgb(..)) => cell.fg = blend(cell.fg, below, 0.5),
+                _ => cell.modifier.insert(Modifier::DIM),
+            }
+        }
+    }
+
     /// Make room for something that lies over the rest. A large letter is there
     /// as a whole or not at all.
     pub fn clear(&mut self, area: Rect, style: Style) {
         let window = self.f.area();
         let area = area.intersection(window);
+        if style.bg.is_none_or(|ground| ground == Color::Reset) {
+            self.pictures.uncover(area);
+        }
         let buffer = self.f.buffer_mut();
         for place in window.positions() {
             let cell = &buffer[place];

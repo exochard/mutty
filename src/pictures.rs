@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use image::RgbaImage;
+use image::{Rgba, RgbaImage};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Rect, Size};
 use ratatui::style::Color;
@@ -34,6 +34,7 @@ pub enum Layer {
     Sleeve,
     Line,
     Mark,
+    Shade,
 }
 
 /// Which part of a picture shows, in pixels, and how many of them it is moved
@@ -74,6 +75,10 @@ pub struct Pictures {
     placed: HashMap<(u32, u32), Place>,
     files: Vec<PathBuf>,
     is_lost: bool,
+    /// Half black, as large as the largest sleeve it had to cover.
+    shade: Option<Arc<RgbaImage>>,
+    /// Where sleeves were painted with cells.
+    painted: Vec<Rect>,
 }
 
 impl Pictures {
@@ -91,6 +96,8 @@ impl Pictures {
             placed: HashMap::new(),
             files: Vec::new(),
             is_lost: false,
+            shade: None,
+            painted: Vec::new(),
         }
     }
 
@@ -130,6 +137,9 @@ impl Pictures {
             return;
         }
         if !self.are_placed() {
+            if layer == Layer::Sleeve {
+                self.painted.push(covered);
+            }
             return paint(buffer, image, covered, part);
         }
         // It only shows below cells without a ground.
@@ -145,8 +155,53 @@ impl Pictures {
         self.wanted.push((image.clone(), place));
     }
 
+    /// Let the sleeves step back behind something that lies over the rest.
+    pub fn dim_sleeves(&mut self, buffer: &mut Buffer) {
+        let half = |color| super::ui::blend(color, Color::Rgb(0, 0, 0), 0.5);
+        for place in self.painted.iter().flat_map(|area| area.positions()) {
+            let cell = &mut buffer[place];
+            (cell.fg, cell.bg) = (half(cell.fg), half(cell.bg));
+        }
+        let is_sleeve = |(_, place): &&(_, Place)| place.layer == Layer::Sleeve;
+        let sleeves: Vec<Place> = self.wanted.iter().filter(is_sleeve).map(|(_, place)| *place).collect();
+        let sides = sleeves.iter().map(|place| place.part.width.max(place.part.height));
+        let Some(side) = sides.max() else { return };
+        let shade = match self.shade.take() {
+            Some(shade) if shade.width() >= side => shade,
+            _ => Arc::new(RgbaImage::from_pixel(side, side, Rgba([0, 0, 0, 128]))),
+        };
+        self.wanted.extend(sleeves.into_iter().map(|place| {
+            let part = Part {
+                x: 0,
+                y: 0,
+                ..place.part
+            };
+            let layer = Layer::Shade;
+            (shade.clone(), Place { part, layer, ..place })
+        }));
+        self.shade = Some(shade);
+    }
+
+    /// Take away what would show through cells without a ground.
+    pub fn uncover(&mut self, area: Rect) {
+        let cell = self.cell;
+        self.wanted.retain(|(_, place)| {
+            let Part {
+                width, height, right, ..
+            } = place.part;
+            let covered = Rect {
+                x: place.x,
+                y: place.y,
+                width: (width + u32::from(right)).div_ceil(cell.width.max(1).into()) as u16,
+                height: height.div_ceil(cell.height.max(1).into()) as u16,
+            };
+            !covered.intersects(area)
+        });
+    }
+
     /// Bring the terminal from what the last drawing had to what this one wants.
     pub fn hang(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.painted.clear();
         let mut orders = Vec::new();
         if std::mem::take(&mut self.is_lost) && !self.sent.is_empty() {
             orders.extend(b"\x1b_Ga=d,d=A,q=2\x1b\\");
@@ -298,8 +353,6 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use image::Rgba;
-
     use super::*;
 
     fn pictures(way: Way) -> (Pictures, Buffer) {
@@ -372,6 +425,28 @@ mod tests {
         assert_eq!(buffer[(7, 2)].bg, Color::Rgb(0, 9, 0));
         // Nothing is painted past the edge, nor where the picture is clear.
         assert_eq!(buffer[(5, 1)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn sleeves_step_back_and_the_ground_does_not() {
+        for way in [Way::Kitty, Way::Blocks] {
+            let (mut p, mut buffer) = pictures(way);
+            let image = Arc::new(RgbaImage::from_pixel(2, 4, Rgba([100, 80, 60, 255])));
+            p.lay(&mut buffer, &image, (0, 0), whole(&image), Layer::Ground);
+            p.lay(&mut buffer, &image, (4, 0), whole(&image), Layer::Sleeve);
+            p.dim_sleeves(&mut buffer);
+            if way == Way::Blocks {
+                assert_eq!(buffer[(0, 0)].bg, Color::Rgb(100, 80, 60));
+                assert_eq!(buffer[(4, 0)].bg, Color::Rgb(50, 40, 30));
+                continue;
+            }
+            // The shade lies over the sleeve alone.
+            let shades: Vec<&Place> = p.wanted.iter().map(|(_, place)| place).collect();
+            assert_eq!((shades.len(), shades[2].x, shades[2].layer), (3, 4, Layer::Shade));
+            // Something without a ground of its own takes away what is there.
+            p.uncover(Rect::new(4, 0, 1, 1));
+            assert_eq!(p.wanted.len(), 1);
+        }
     }
 
     #[test]

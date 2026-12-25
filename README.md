@@ -31,12 +31,17 @@ mutty --check
 | `j` `k` `h` `l` | move in a list, and between index, records and queue |
 | `/` | search as you type; `Enter` goes to the song |
 | `o` | back to the song that plays |
-| `a` `A` | add to the queue, or right after this song |
+| `a` `A` | add to the queue, or play next |
+| `x` | everything you can do with a song, its record and its artist |
+| `v` `V` | mark a song, or a whole record |
+| `u` | undo the last change to the queue |
 | `s` `r` | shuffle, repeat |
 | `b` | put the index away, or back |
 | `?` | every key and command |
 
-`:` takes the same commands by name, such as `:seek 1:30` or `:theme nord`. The mouse works too: a click chooses a song or a record, a double click plays it, and a click on the wave goes to that moment.
+`:` takes the same commands by name, such as `:seek 1:30` or `:theme nord`. Songs you add come right after the one that plays, before the rest of the list, and carry `+1`, `+2` in the queue and in their record. They stay when you start another record.
+
+The mouse works too: a click chooses a song or a record, a double click plays it, the right button opens the menu, and a click on the wave goes to that moment.
 
 ## Make it yours
 

@@ -84,7 +84,7 @@ draw = """
 """
 
 [view.lists-half]
-columns = "3 32 3 3 1fr 3"
+columns = "3 39 3 3 1fr 3"
 rows = "fit 2 1fr"
 draw = """
 . index . records-half records-half records-half
@@ -133,19 +133,20 @@ draw = ". index ."
 #   Fields: title artist album year format state elapsed length left volume
 #   shuffle repeat number
 # columns: no mark title artist album year date genre format kbps khz size time
-#   file, with a size as in a view. mark shows what plays. While a title has too
-#   little room, those that matter least step aside.
+#   file, with a size as in a view. mark shows what plays, what was added to the
+#   queue and what is marked. While a title has too little room, those that
+#   matter least step aside.
 # found: the same for what a search finds.
 # sleeve: rows of a sleeve. name: how many times as large the name of a record is.
 
 [pane.title]
-text = ["6x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | *{state}*"]
+text = ["6x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | ~{shuffle}  {repeat}~  *{state}*"]
 
 [pane.title-half]
-text = ["4x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | *{state}*"]
+text = ["4x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | ~{shuffle}  {repeat}~  *{state}*"]
 
 [pane.title-small]
-text = ["2x *{title}*", "^{artist}^", "{year}  {album} | *{state}*"]
+text = ["2x *{title}*", "^{artist}^", "{year}  {album} | ~{shuffle}  {repeat}~  *{state}*"]
 
 # Above the line, or at both ends of it in a row of its own.
 [pane.wave]
@@ -181,7 +182,7 @@ title = "Next"
 # accent               names and marks of records. "cover": each from its own
 # line                 the part of a song that is still to come
 # cursor               the row that the keys act on
-# panel                the page of keys
+# panel                the menu and the page of keys
 # background           below everything. "cover": the shade of what plays
 # error
 
@@ -190,6 +191,7 @@ title = "Next"
 [symbols]
 playing = "▶"
 paused = "⏸"
+marked = "✓"
 record = "■"
 line = "━"
 # From lowest to full, for the song's line in terminals without pictures.
@@ -231,6 +233,10 @@ d = "remove"
 C = "clear"
 J = "move down"
 K = "move up"
+u = "undo"
+v = "mark"
+V = "mark album"
+x = "menu"
 o = "locate"
 
 space = "pause"

@@ -22,12 +22,12 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `config.rs`: `default.toml` with the user's file merged over it, then checked. Themes are in `themes.toml`.
 - `layout.rs`: views drawn as text, turned into rectangles. What is hidden gives its columns and rows to the rest. A row can be as high as the list in it needs.
 - `template.rs`: lines of text with `{fields}` and marks for bold, quiet and accent.
-- `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, and what comes next as the screen shows it.
+- `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, what was added by hand, and what comes next as the screen shows it.
 - `library.rs`: songs, their sorting, the scan and its cache.
 - `cover.rs`: the cover of a song, the colours in it, and what is made from both: sleeves, and the scene behind everything. `gallery.rs`: makes them in the background, the first on screen first, and keeps them while there is room.
 - `pictures.rs`: brings pictures to the terminal. Each is sent once in a file and then only placed. Without kitty's protocol, cells are painted instead, two pixels each.
 - `app.rs`: what each key, click and message does.
-- `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/stage.rs` has the title and the wave, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
+- `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/stage.rs` has the title and the wave, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.
 - `analysis.rs`: how loud a song is, 30 times a second.
 - `term.rs`: terminal modes, the window background, Ctrl-Z, and giving the terminal back.
@@ -36,6 +36,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 ## Invariants
 
 - mpv's playlist holds the song that plays and the one after it. That is what makes the change between them gapless. Everything else about order belongs to `Queue`. Changes to what comes next go through `App::reorder`, which first catches up with mpv and then tells it.
+- Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. A copy of the queue is kept before each change, which is all that undo needs.
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.

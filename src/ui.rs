@@ -4,12 +4,15 @@
 mod canvas;
 mod help;
 mod index;
+mod menu;
 mod next;
 mod records;
 mod stage;
 mod table;
 
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +28,9 @@ use crate::config::{self, Paint};
 use crate::cover::{Corner, Scene, Tint};
 use crate::gallery::{Cut, Gallery, Want};
 use crate::layout::Pane;
+use crate::library::Song;
 use crate::pictures::{Layer, Part, Pictures};
-use crate::text::width;
+use crate::text::{clock, width};
 use canvas::{Canvas, Cells};
 
 /// The theme with the colours of the record that plays worked out.
@@ -75,6 +79,14 @@ impl Colors {
         match self.background {
             Paint::Fixed(color) => color,
             Paint::Cover => self.now.ground(),
+        }
+    }
+
+    /// Around something that lies over the rest.
+    fn night(&self) -> Color {
+        match self.background {
+            Paint::Fixed(color) => color,
+            Paint::Cover => Color::Rgb(1, 1, 1),
         }
     }
 
@@ -133,9 +145,45 @@ pub fn rows(app: &App, pane: Pane, name: &str, room: u16) -> u16 {
     }
 }
 
-fn row(area: Rect, y: u16) -> Rect {
-    let y = area.y.saturating_add(y);
-    Rect { y, height: 1, ..area }.intersection(area)
+/// What has been done with songs by hand: added to the queue, or marked.
+struct Notes<'a> {
+    /// Which of the added songs it is, counted from 1.
+    added: HashMap<&'a Path, usize>,
+    marked: HashSet<&'a Path>,
+    sign: &'a str,
+}
+
+impl<'a> Notes<'a> {
+    fn of(app: &'a App) -> Self {
+        let paths = app.queue.added().map(|song| song.path.as_path());
+        Notes {
+            // One that was added twice goes by the first time.
+            added: paths.zip(1..).collect::<Vec<_>>().into_iter().rev().collect(),
+            marked: app.marked.iter().map(|song| song.path.as_path()).collect(),
+            sign: &app.settings.symbols.marked,
+        }
+    }
+
+    fn is_added(&self, song: &Song) -> bool {
+        self.added.contains_key(song.path.as_path())
+    }
+
+    fn is_marked(&self, song: &Song) -> bool {
+        self.marked.contains(song.path.as_path())
+    }
+
+    /// What stands beside the song.
+    fn beside(&self, song: &Song) -> Option<String> {
+        match self.is_marked(song) {
+            true => Some(self.sign.to_string()),
+            false => self.added.get(song.path.as_path()).map(|which| which_added(*which)),
+        }
+    }
+}
+
+/// Which of the added songs one is, in the three cells there are for it.
+fn which_added(which: usize) -> String {
+    if which < 100 { format!("+{which}") } else { "+".into() }
 }
 
 /// What stays between drawings.
@@ -246,13 +294,14 @@ impl Screen {
             }
         }
 
-        let mut hits = Vec::new();
+        let (mut hits, mut row) = (Vec::new(), None);
         let mut canvas = Canvas {
             f,
             pictures: &mut self.pictures,
             gallery: &self.gallery,
             wants: &mut wants,
             hits: &mut hits,
+            row: &mut row,
             colors,
             large_text: app.large_text,
             clip: area,
@@ -280,14 +329,20 @@ impl Screen {
         canvas.clip = area;
         // Typing must show even in a view that leaves no room for it.
         let has_line = app.placed.area(Pane::Line).is_some();
-        if !has_line && area.height > 0 && (is_typing_below(app) || app.message.is_some()) {
-            let last = row(area, area.height - 1);
+        if !has_line && area.height > 0 && (is_typing_below(app) || app.message.is_some() || !app.marked.is_empty()) {
+            let last = Rect {
+                y: area.bottom() - 1,
+                height: 1,
+                ..area
+            };
             canvas.f.render_widget(Clear, last);
             line(&mut canvas, app, last);
         }
+        app.row = canvas.row.take();
         if app.help.is_some() {
             help::draw(&mut canvas, app, area);
         }
+        menu::draw(&mut canvas, app, area);
         // Where the next record will be, before it plays.
         let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
         if let (Some(song), Some(scene)) = (next, subject.map(|_| self.scene(app, area))) {
@@ -379,6 +434,16 @@ fn line(c: &mut Canvas, app: &App, area: Rect) {
             c.colors.bright
         };
         return c.text(at, y, &message.text, color);
+    }
+    if !app.marked.is_empty() {
+        let long = app.marked.iter().map(|song| song.secs).sum();
+        c.text(
+            at,
+            y,
+            &format!("{} marked  {}", counted(app.marked.len(), "song"), clock(long)),
+            c.colors.bright,
+        );
+        return;
     }
     let (read, all) = app.reading.values().fold((0, 0), |sum, (r, a)| (sum.0 + r, sum.1 + a));
     if !app.reading.is_empty() && read > 0 {

@@ -50,7 +50,8 @@ fn slot(app: &App, slot: Slot) -> String {
             let on: Vec<&str> = states.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
             Some(on.join("  "))
         }
-        Slot::Elapsed => song.map(|_| clock(p.position())),
+        // Before it plays there is no moment to tell.
+        Slot::Elapsed => p.is_playing().then(|| clock(p.position())),
         Slot::Length => song.map(|_| clock(app.length())),
         Slot::Left => song.map(|_| clock(app.length() - p.position())),
         Slot::Volume => Some(format!("{:.0}%", app.volume)),
@@ -165,10 +166,8 @@ impl Wave {
             let size = line.size.min(area.height.saturating_sub(place.height).max(1));
             words(c, app, Cells::of(area), area.y.into(), size, left, right);
         }
-        let share = match app.length() {
-            length if length > 0.0 => (app.playback.position() / length).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
+        let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_playing());
+        let share = length.map(|length| (app.playback.position() / length).clamp(0.0, 1.0));
         let levels = levels(app.analysis.as_deref(), app.length(), place.width.into());
         // Stopped or paused, all of it is unlit.
         let lit = match app.playback.is_running() {
@@ -184,7 +183,7 @@ impl Wave {
         }
     }
 
-    fn lay(&mut self, c: &mut Canvas, app: &App, area: Rect, levels: &[f32], share: f64, lit: Color) {
+    fn lay(&mut self, c: &mut Canvas, app: &App, area: Rect, levels: &[f32], share: Option<f64>, lit: Color) {
         let Some(song) = app.subject() else { return };
         let cell = c.pictures.cell();
         let heard = app.analysis.as_ref().map_or(0, |a| a.powers().len());
@@ -204,7 +203,7 @@ impl Wave {
         let Some(drawn) = &self.drawn else { return };
         let (width, height) = (drawn.image.width(), drawn.image.height() / 2);
         self.steps = width;
-        let past = (share * f64::from(width)) as u32;
+        let past = (share.unwrap_or(0.0) * f64::from(width)) as u32;
         // Both parts meet at the edge of a cell, which the mark covers.
         let met = past / u32::from(cell.width) * u32::from(cell.width);
         let part = |x, y, width| Part {
@@ -217,6 +216,9 @@ impl Wave {
         let at = |x: u32| (area.x + (x / u32::from(cell.width)) as u16, area.y);
         c.lay(&drawn.image, (area.x, area.y), part(0, 0, met), Layer::Line);
         c.lay(&drawn.image, at(met), part(met, height, width - met), Layer::Line);
+        if share.is_none() {
+            return;
+        }
         let now = match &self.now {
             Some((color, image)) if *color == c.colors.bright && image.height() == height => image.clone(),
             _ => Arc::new(RgbaImage::from_pixel(NOW, height, pixel(c.colors.bright))),
@@ -294,13 +296,13 @@ fn bars(levels: &[f32], [cell, height]: [u32; 2], colors: [Color; 2]) -> RgbaIma
 }
 
 /// The same with the terminal's own letters.
-fn letters(c: &mut Canvas, app: &App, area: Rect, levels: &[f32], share: f64, lit: Color) {
-    let past = (share * f64::from(area.width)) as u16;
+fn letters(c: &mut Canvas, app: &App, area: Rect, levels: &[f32], share: Option<f64>, lit: Color) {
+    let past = share.map(|share| (share * f64::from(area.width)) as u16);
     let bars = app.settings.symbols.bars;
     for (x, level) in (0..area.width).zip(levels) {
         let color = match x {
-            _ if x == past => c.colors.bright,
-            _ if x < past => lit,
+            _ if Some(x) == past => c.colors.bright,
+            _ if past.is_some_and(|past| x < past) => lit,
             _ => c.colors.line,
         };
         let filled = 1 + (level * (f32::from(area.height) * 8.0 - 1.0)).round() as u16;

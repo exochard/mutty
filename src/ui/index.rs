@@ -1,12 +1,13 @@
 //! The places songs come from, and every record under whose it is, each with a
 //! mark in its own colour.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use ratatui::layout::Rect;
 
-use super::bold;
 use super::canvas::{Canvas, Cells};
+use super::{bold, which_added};
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
 use crate::layout::Pane;
@@ -33,20 +34,16 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         y += 1;
         let is_open = i == app.browser.open_place();
         let is_here = focused && app.at_places && is_open;
-        let look = if is_here {
-            c.colors.cursor()
-        } else {
-            c.colors.text.into()
-        };
         // With one place there is nothing to tell apart.
-        let look = if is_open && app.browser.places().len() > 1 {
-            bold(look)
-        } else {
-            look
+        let is_one_of_many = is_open && app.browser.places().len() > 1;
+        let look = match is_open {
+            true if is_here => bold(c.colors.cursor()),
+            true if is_one_of_many => bold(c.colors.bright),
+            _ => c.colors.text.into(),
         };
         let count = if is_here { look } else { c.colors.quiet };
         if is_here {
-            c.fill(at, y, 1, look);
+            c.cursor(at, y, 1, at.x + INDENT);
         }
         c.text(at.within(INDENT, COUNT), y, &place.label, look);
         c.at_right(at.within(0, 1), y, &place.songs.to_string(), count);
@@ -62,6 +59,11 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         c.at_right(at.within(0, 1), y, &count, c.colors.quiet);
     }
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
+    // Which of the added songs is the first of its record.
+    let mut added = HashMap::new();
+    for (which, song) in (1..).zip(app.queue.added()) {
+        added.entry(song.record()).or_insert(which);
+    }
     let rows = rows(app, height);
     let shown = window(&rows, open, height);
     for row in &rows[shown] {
@@ -73,12 +75,17 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                     c.text(at, y, &song.album_artist, c.colors.quiet);
                 }
             }
-            Row::Record(i) => record(c, app, *i, at, y, focused && !app.at_places),
+            Row::Record(i) => {
+                let song = app.browser.song(records[*i].start);
+                let which = song.and_then(|song| added.get(&song.record()).copied());
+                record(c, app, *i, at, y, which);
+            }
         }
     }
 }
 
-fn record(c: &mut Canvas, app: &App, i: usize, at: Cells, y: i32, focused: bool) {
+fn record(c: &mut Canvas, app: &App, i: usize, at: Cells, y: i32, which: Option<usize>) {
+    let focused = app.focus == Pane::Index && !app.at_places;
     let Some(song) = app.browser.song(app.browser.records()[i].start) else {
         return;
     };
@@ -92,15 +99,24 @@ fn record(c: &mut Canvas, app: &App, i: usize, at: Cells, y: i32, focused: bool)
         true => (accent.into(), c.colors.bright.into()),
         false => (accent.into(), c.colors.text.into()),
     };
-    if is_open {
-        c.fill(at, y, 1, if focused { cursor } else { c.colors.resting() });
+    match is_open {
+        true if focused => c.cursor(at, y, 1, at.x + MARKED),
+        true => c.fill(at, y, 1, c.colors.resting()),
+        false => {}
     }
     let symbols = &app.settings.symbols;
     c.text(at.within(INDENT, 0), y, &symbols.record.to_string(), mark);
     let name = if is_open || plays { bold(name) } else { name };
     c.text(at.within(MARKED, COUNT - 2), y, title(&song.album), name);
     if plays {
-        c.at_right(at.within(0, 1), y, app.mark(), mark);
+        c.at_right(at.within(0, 1), y, app.sign(), mark);
+    } else if let Some(which) = which {
+        let look = if is_open && focused {
+            cursor
+        } else {
+            bold(c.colors.bright)
+        };
+        c.at_right(at.within(0, 1), y, &which_added(which), look);
     }
     c.hit(at, y, 1, Hit::Record(i));
 }
