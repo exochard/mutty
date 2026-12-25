@@ -92,6 +92,7 @@ pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
 pub struct Page {
     top: i32,
     open: Option<usize>,
+    height: u16,
 }
 
 impl Page {
@@ -110,10 +111,11 @@ impl Page {
         }
         let row = app.browser.at() - records[open].start;
         let cursor = i32::from(shape.pad + shape.songs) + row as i32;
-        // One that the cursor did not walk into begins at the top.
-        // So does every one where the page ends with a record.
+        // One that the cursor did not walk into begins at the top. So does every
+        // one in a window of a new size, and where the page ends with a record.
         let is_far = self.open.replace(open).is_none_or(|before| before.abs_diff(open) > 1);
-        if is_far || spot.fits {
+        let is_new = std::mem::replace(&mut self.height, area.height) != area.height;
+        if is_far || is_new || spot.fits {
             self.top = tops[open];
         }
         let place = (tops[open], shape.height(records[open].len()));
@@ -229,8 +231,8 @@ impl Record<'_> {
         c.hit(at, y, all, Hit::Song(self.songs.start));
     }
 
-    /// What there is to say of all songs, each fact where the numbers of the
-    /// songs end. What is left of the row is for the artist.
+    /// What there is to say of all songs, each fact where the numbers behind
+    /// their titles end. What is left of the row is for the artist.
     fn facts(&self, c: &mut Canvas, columns: &[(Field, Cells)], text: Cells, y: i32) -> Cells {
         let songs = || self.songs.clone().filter_map(|i| self.app.browser.song(i));
         let years = songs().next().and_then(|song| song.year());
@@ -242,7 +244,8 @@ impl Record<'_> {
         let numbers = columns
             .iter()
             .rev()
-            .filter(|(field, _)| field.is_number() && *field != Field::No);
+            .take_while(|(field, _)| *field != Field::Title)
+            .filter(|(field, _)| field.is_number());
         let mut free = text;
         for (fact, (_, column)) in facts.iter().zip(numbers) {
             c.at_right(*column, y, fact, c.colors.quiet);

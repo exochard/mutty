@@ -499,6 +499,11 @@ fn the_menu_plays_what_a_search_has_found() {
 fn new_settings_show_at_once_and_mistakes_do_no_harm() {
     let mut t = Term::start("settings", &[music()]);
     t.see("Orchard");
+    // Numbers before the titles leave the artist all of the row.
+    settings(&t.home, "[pane.records-small]\ncolumns = \"no:2 time:6 title:1fr\"");
+    t.until("the artist", |text| {
+        !text.contains("kbps") && text.contains("   Otto   ")
+    });
     settings(&t.home, "[pane.records-small]\ncolumns = \"title:1fr album:20\"");
     t.see("album");
     settings(&t.home, "mouse = \"wobbly\"");
