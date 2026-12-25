@@ -9,9 +9,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::canvas::{Canvas, Cells, Stretch};
-use super::index::title;
 use super::table::{columns, fact};
-use super::{Notes, blend, bold, counted, typed};
+use super::{Marks, blend, bold, counted, typed};
 use crate::app::{App, Hit};
 use crate::config::{Field, PaneStyle};
 use crate::layout::{Pane, Spot};
@@ -127,7 +126,7 @@ impl Page {
             tops[records.len()] - 1,
         );
         let (first, last) = (i32::from(area.y), i32::from(area.bottom()));
-        let notes = Notes::of(app);
+        let marks = Marks::of(app);
         for (i, songs) in records.iter().enumerate() {
             let y = first + tops[i] - self.top;
             let room = if i == open { 1 } else { SCRAP };
@@ -138,7 +137,7 @@ impl Page {
                     shape,
                     songs: songs.clone(),
                     cursor: (i == open).then(|| app.browser.at()),
-                    notes: &notes,
+                    marks: &marks,
                 };
                 record.draw(c, Cells::of(area), y);
             }
@@ -171,7 +170,7 @@ struct Record<'a> {
     songs: Range<usize>,
     /// The song under the cursor, in the record that is open.
     cursor: Option<usize>,
-    notes: &'a Notes<'a>,
+    marks: &'a Marks<'a>,
 }
 
 impl Record<'_> {
@@ -203,7 +202,7 @@ impl Record<'_> {
         let scrolled = if is_open && held > 0 { (edge - y).max(0) } else { 0 };
         let head = top + scrolled;
         let name = if is_open { c.colors.bright } else { c.colors.text };
-        c.large(text, head, title(&first.album), shape.name, bold(name));
+        c.large(text, head, first.album_name(), shape.name, bold(name));
 
         let columns = columns(&self.style.columns, text);
         let below = head + i32::from(shape.name);
@@ -264,7 +263,7 @@ impl Record<'_> {
                 secs: song.secs,
                 color: match () {
                     _ if self.cursor == Some(i) => c.colors.bright,
-                    _ if self.notes.is_added(song) => blend(accent, c.colors.ground(), 0.15),
+                    _ if self.marks.is_added(song) => blend(accent, c.colors.ground(), 0.15),
                     _ => c.colors.line,
                 },
                 lit: app.plays(song).then_some((share, accent)),
@@ -286,7 +285,7 @@ impl Record<'_> {
         // While searching, the cursor is on what was found.
         let is_chosen = is_here && self.app.focus == Pane::Records && self.app.browser.search.is_none();
         let plays = self.app.plays(song);
-        let note = self.notes.beside(song);
+        let note = self.marks.beside(song);
         let cursor = c.colors.cursor();
         let name = columns.iter().find(|(field, _)| *field == Field::Title);
         match is_here {
@@ -312,7 +311,7 @@ impl Record<'_> {
             let style = if is_loud { bold(style) } else { style };
             let told = match field {
                 // Marks are for what is done next, so they go before the rest.
-                Field::Mark if plays && !self.notes.is_marked(song) => self.app.sign().to_string(),
+                Field::Mark if plays && !self.marks.is_marked(song) => self.app.sign().to_string(),
                 Field::Mark => note.clone().unwrap_or_default(),
                 field => fact(*field, song),
             };
@@ -390,7 +389,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             shape,
             songs: songs.clone(),
             cursor: Some(song),
-            notes: &Notes::of(app),
+            marks: &Marks::of(app),
         };
         record.draw(c, Cells::of(area), y + 1);
     }

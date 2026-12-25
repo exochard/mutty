@@ -438,10 +438,7 @@ fn a_click_beside_what_was_found_ends_the_search() {
     t.see("+1    ");
     t.keys("/orch");
     t.see("/ orch");
-    // The wheel turns the list below it, and a search has only one.
     let queued = t.find("+1       Harbour ");
-    t.keys(&format!("\x1b[<65;{};{}M", queued.0 + 1, queued.1 + 1));
-    t.see("/ orch");
     t.click(queued);
     t.until("the records again", |text| !text.contains("/ orch"));
     // The records are shorter than what was found. One click more, long after
@@ -454,6 +451,48 @@ fn a_click_beside_what_was_found_ends_the_search() {
     t.click(queued);
     t.click(queued);
     t.see("Harbour  Mina");
+}
+
+#[test]
+fn a_search_keeps_the_cursor_until_it_ends() {
+    let mut t = Term::start("search-cursor", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rga");
+    t.see("+1    ");
+    t.keys("/orch");
+    t.see("/ orch");
+    // The wheel turns the list below it, and a search has only one.
+    let queued = t.find("+1       Harbour ");
+    t.keys(&format!("\x1b[<65;{};{}M", queued.0 + 1, queued.1 + 1));
+    t.keys("\ra");
+    t.see("Orchard added, +2");
+    // Another place is searched next, unless a menu is asked for there.
+    t.resize(150, 60);
+    t.see("Places");
+    t.keys("/way");
+    t.see("  1 song");
+    let empty = t.find("empty ");
+    t.click(empty);
+    t.see("  0 songs");
+    let all = t.find("All songs ");
+    t.click(all);
+    t.see("  1 song");
+    t.keys(&format!("\x1b[<2;{};{}M", all.0 + 1, all.1 + 1));
+    let text = t.see("Play next");
+    assert!(text.contains("4 songs") && !text.contains("/ way"), "{text}");
+}
+
+#[test]
+fn the_menu_plays_what_a_search_has_found() {
+    let mut t = Term::start("search-menu", &[music()]);
+    t.see("Orchard");
+    t.keys("G/harb");
+    t.see("  1 song");
+    let found = t.find("Harbour ");
+    t.keys(&format!("\x1b[<2;{};{}M", found.0 + 1, found.1 + 1));
+    t.see("Play next");
+    t.keys("\r");
+    t.see("1/4");
 }
 
 #[test]
@@ -566,6 +605,23 @@ fn the_cursor_stays_at_the_end_when_the_last_song_goes() {
 }
 
 #[test]
+fn the_cursor_never_goes_where_there_is_no_row() {
+    let mut t = Term::start("queue-empty", &[music()]);
+    t.see("Orchard");
+    // With nothing queued the next list is the index, which opens for it.
+    t.keys("\t");
+    t.see("Places");
+    t.keys("\tG\rga\tC");
+    t.see("4/4");
+    // What was to come is gone, so the cursor is back on the record it left.
+    t.until("an empty queue", |text| {
+        !text.contains("+1") && !text.contains("Places")
+    });
+    t.keys("\r");
+    t.see("2/4");
+}
+
+#[test]
 fn a_song_cut_off_by_mistake_goes_on_where_it_was() {
     let mut t = Term::start("undo", &[music()]);
     t.see("Orchard");
@@ -589,6 +645,92 @@ fn a_song_cut_off_by_mistake_goes_on_where_it_was() {
 }
 
 #[test]
+fn a_song_of_the_queue_played_by_mistake_is_taken_back() {
+    let mut t = Term::start("undo-queue", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r");
+    t.see("4/4");
+    t.keys(":seek 30\rga");
+    t.see("Harbour added, +1");
+    t.keys("\t\r");
+    t.see("Harbour  Mina");
+    t.keys("u");
+    let text = t.see("Undone: Harbour");
+    assert!(text.contains("4/5") && text.contains("0:3"), "{text}");
+    assert!(next(&text)[0].starts_with("+1 Harbour"), "{text}");
+}
+
+#[test]
+fn taking_back_what_was_added_never_stops_the_music() {
+    let mut t = Term::start("undo-add", &[music()]);
+    t.see("Orchard");
+    t.keys("g\rGa");
+    t.see("added, +1");
+    // It begins by itself.
+    t.see("Long[31m Way  Otto");
+    t.keys(":seek 30\ru");
+    t.see("Undone: Long[31m Way");
+    t.see("0:32");
+}
+
+#[test]
+fn nothing_is_taken_back_where_nothing_changed() {
+    let mut t = Term::start("undo-nothing", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rgaa");
+    t.see("Lantern added, +2");
+    // The first cannot go up, and it is the next one already.
+    t.keys("\tgKA");
+    t.see("Harbour plays next");
+    t.keys("u");
+    t.see("Undone: Lantern");
+}
+
+#[test]
+fn the_cursor_of_the_queue_stays_on_its_song() {
+    let mut t = Term::start("queue-cursor", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rgaaa\tgj");
+    t.see("Orchard added, +3");
+    // A song goes that is above it, taken out from the record.
+    t.keys("\x1b[Zgd");
+    t.see("Harbour removed");
+    t.keys("\td");
+    t.see("Lantern removed");
+    // The same for marked ones, and the cursor is below them.
+    t.keys("uugvvd");
+    t.see("Tides, 2 songs removed");
+    t.keys("d");
+    t.see("Orchard removed");
+}
+
+#[test]
+fn marked_rows_of_the_queue_move() {
+    let mut t = Term::start("queue-marks", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rgaaa\tgjvvA");
+    t.see("2 songs play next");
+    let queue = next(&t.text());
+    assert_eq!(queue.iter().filter(|row| row.starts_with('+')).count(), 3, "{queue:?}");
+    for (row, name) in queue.iter().zip(["+1 Lantern", "+2 Orchard", "+3 Harbour"]) {
+        assert!(row.starts_with(name), "{queue:?}");
+    }
+}
+
+#[test]
+fn the_menu_goes_with_its_song() {
+    let mut t = Term::start("menu-song", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rgaa");
+    t.see("Lantern added, +2");
+    t.keys(":seek 58\r\tgx");
+    t.see("Move down");
+    // Its song begins to play.
+    let text = t.until("no menu", |text| !text.contains("Move down"));
+    assert!(next(&text)[0].starts_with("+1 Lantern"), "{text}");
+}
+
+#[test]
 fn the_menu_does_what_its_rows_say() {
     let mut t = Term::start("menu", &[music()]);
     t.see("Orchard");
@@ -602,7 +744,7 @@ fn the_menu_does_what_its_rows_say() {
     t.see("Harbour added, +1");
     // Down to the record: play it next.
     t.keys("xjjjjjj\r");
-    t.see("Tides, 2 songs plays next");
+    t.see("Tides, 2 songs play next");
     // The second mouse button asks for it where it points.
     let row = t.find("Long[31m Way");
     t.keys(&format!("\x1b[<2;{};{}M", row.0 + 1, row.1 + 1));
@@ -611,7 +753,9 @@ fn the_menu_does_what_its_rows_say() {
     t.click(play);
     t.see("4/7");
     // Any other key and any other place close it.
-    for close in ["x\x1b", "xh", "x\x1b[<0;2;2M\x1b[<0;2;2m"] {
+    for close in ["\x1b", "h", "Z", "\x1b[<0;2;2M\x1b[<0;2;2m"] {
+        t.keys("x");
+        t.see("Add to queue");
         t.keys(close);
         t.until("no menu", |text| !text.contains("Add to queue"));
     }
@@ -670,6 +814,30 @@ fn marked_songs_go_together() {
     t.until("no marks", |text| !text.contains("marked") && !text.contains('✓'));
     t.keys("G:mark artist\r\r");
     t.until("the marked songs", |text| text.contains("1/3") || text.contains("2/3"));
+}
+
+#[test]
+fn marks_stay_until_they_are_used_or_let_go() {
+    let mut t = Term::start("marks-stay", &[music()]);
+    t.see("Orchard");
+    // They are told of at once, whatever was told before.
+    let since = Instant::now();
+    t.keys("av");
+    t.see("1 song marked");
+    assert!(since.elapsed() < Duration::from_secs(4));
+    for close in ["Z", "\x1b"] {
+        t.keys("x");
+        t.see("Let go");
+        t.keys(close);
+        t.until("no menu", |text| !text.contains("Let go"));
+        t.see("1 song marked");
+    }
+    // A double click is about the row below it.
+    let row = t.find("Long[31m Way");
+    t.click(row);
+    t.click(row);
+    let text = t.see("▶   Long[31m Way");
+    assert!(text.contains("1 song marked"), "{text}");
 }
 
 #[test]

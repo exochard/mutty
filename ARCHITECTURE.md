@@ -36,8 +36,8 @@ Workers report through one channel. The main loop draws, waits for a message or 
 
 ## Invariants
 
-- mpv's playlist holds the song that plays and the one after it. That is what makes the change between them gapless. Everything else about order belongs to `Queue`. Changes to what comes next go through `App::reorder`, which first catches up with mpv and then tells it.
-- Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. A copy of the queue is kept before each change, which is all that undo needs.
+- mpv's playlist holds the song that plays and the one after it. That is what makes the change between them gapless. Everything else about order belongs to `Queue`. Changes to what comes next go through `App::alter`, which first catches up with mpv, then tells it, and keeps a copy of the queue from before if something changed.
+- Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. Undo goes back to such a copy. Where the change had cut off a song, that song goes on; otherwise the one that plays does, and what has been heard since stays heard.
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.

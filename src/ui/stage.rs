@@ -92,9 +92,16 @@ pub fn columns(app: &App, style: &PaneStyle) -> u16 {
     let lines = style.text.iter().map(|line| {
         let sizes = if app.large_text { line.sizes } else { [1; 2] };
         let (left, right) = line.text.fill(|s| slot(app, s));
-        let long = |side: Filled, size| side.iter().map(|(_, text)| cells(text, size)).sum::<u16>();
+        let long = |side: Filled, size| {
+            let cells = side.iter().map(|(_, text)| cells(text, size));
+            cells.fold(0, u16::saturating_add)
+        };
         let (left, right) = (long(left, sizes[0]), long(right, sizes[1]));
-        left + if right > 0 { 2 * sizes[0] + right } else { 0 }
+        left.saturating_add(if right > 0 {
+            right.saturating_add(2 * sizes[0])
+        } else {
+            0
+        })
     });
     lines.max().unwrap_or(0)
 }

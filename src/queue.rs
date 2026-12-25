@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::command::Step;
@@ -51,6 +51,17 @@ pub struct Coming {
     pub is_record: bool,
 }
 
+/// What is told about a queue, worked out once until something changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Told {
+    coming: Vec<Coming>,
+    /// Which of the added songs each is, counted from 1. One that was added
+    /// twice goes by the first time.
+    added: HashMap<PathBuf, usize>,
+    /// How many of them are on each record.
+    records: HashMap<String, usize>,
+}
+
 /// The songs of a list from the one that was chosen, and those added by hand.
 /// The added ones always come right after the song that plays, and stay when
 /// another list takes the place of this one.
@@ -62,24 +73,18 @@ pub struct Queue {
     numbers: u32,
     pub shuffled: bool,
     pub repeat: Repeat,
-    /// What `coming` tells, until something changes.
-    coming: OnceCell<Vec<Coming>>,
+    told: OnceCell<Told>,
 }
 
 impl Queue {
     /// The entries, for something that changes them.
     fn change(&mut self) -> &mut Vec<Entry> {
-        self.coming.take();
+        self.told.take();
         &mut self.entries
     }
 
     /// Take over what has been read about songs since they were queued.
-    pub fn renew(&mut self, songs: &[Arc<Song>]) {
-        if self.entries.is_empty() {
-            return;
-        }
-        let read = songs.iter().filter(|s| s.secs > 0.0);
-        let read: HashMap<&Path, &Arc<Song>> = read.map(|s| (s.path.as_path(), s)).collect();
+    pub fn renew(&mut self, read: &HashMap<&Path, &Arc<Song>>) {
         for entry in self.change() {
             if let Some(song) = read.get(entry.song.path.as_path()) {
                 entry.song = Arc::clone(song);
@@ -119,6 +124,16 @@ impl Queue {
         let from = self.ahead();
         let count = self.entries[from..].iter().take_while(|e| e.is_added).count();
         self.entries[from..from + count].iter().map(|e| &e.song)
+    }
+
+    /// Which of the added songs this one is, counted from 1.
+    pub fn which_added(&self, song: &Path) -> Option<usize> {
+        self.told().added.get(song).copied()
+    }
+
+    /// How many of the added songs are on a record.
+    pub fn added_on(&self, record: &str) -> usize {
+        self.told().records.get(record).copied().unwrap_or(0)
     }
 
     fn number(&mut self) -> u32 {
@@ -200,6 +215,23 @@ impl Queue {
         self.put_added(songs, first)
     }
 
+    /// Put these songs among the added ones. Those that are to come move there,
+    /// each by itself.
+    pub fn gather(&mut self, songs: &[Arc<Song>], first: bool) -> usize {
+        let from = self.ahead();
+        let mut waiting: HashMap<PathBuf, Vec<Entry>> = HashMap::new();
+        for entry in self.extract(from, songs, |_| true) {
+            waiting.entry(entry.song.path.clone()).or_default().push(entry);
+        }
+        let mut all = Vec::new();
+        for song in songs {
+            let waited = waiting.remove(&song.path);
+            all.extend(waited.unwrap_or_else(|| self.entries([song.clone()])));
+        }
+        all.iter_mut().for_each(|entry| entry.piece = 0);
+        self.put_added(all, first)
+    }
+
     pub fn clear(&mut self) {
         self.change().clear();
         self.at = None;
@@ -214,9 +246,25 @@ impl Queue {
     /// What comes next: what was added, the rest of the record that plays song
     /// by song, then record by record.
     pub fn coming(&self) -> &[Coming] {
-        let coming = self.coming.get_or_init(|| self.parts());
-        debug_assert_eq!(*coming, self.parts());
-        coming
+        &self.told().coming
+    }
+
+    fn told(&self) -> &Told {
+        let tell = || {
+            let (mut added, mut records) = (HashMap::new(), HashMap::new());
+            for (song, which) in self.added().zip(1..) {
+                added.entry(song.path.clone()).or_insert(which);
+                *records.entry(song.record()).or_insert(0) += 1;
+            }
+            Told {
+                coming: self.parts(),
+                added,
+                records,
+            }
+        };
+        let told = self.told.get_or_init(tell);
+        debug_assert_eq!(*told, tell());
+        told
     }
 
     fn parts(&self) -> Vec<Coming> {
@@ -250,20 +298,29 @@ impl Queue {
         parts
     }
 
-    /// Take songs out that are still to come.
-    pub fn remove(&mut self, songs: Range<usize>) {
-        if songs.start >= self.ahead() && songs.end <= self.entries.len() {
-            self.change().drain(songs);
+    /// Take songs out that are still to come: the places they had.
+    pub fn remove(&mut self, songs: Range<usize>) -> Vec<usize> {
+        if songs.start < self.ahead() || songs.end > self.entries.len() {
+            return Vec::new();
         }
+        self.change().drain(songs.clone());
+        songs.collect()
     }
 
     /// Take these songs out wherever they are still to come, or only where they
-    /// were added: how many there were.
-    pub fn take_out(&mut self, songs: &[Arc<Song>], only_added: bool) -> usize {
-        let paths: HashSet<&Path> = songs.iter().map(|song| song.path.as_path()).collect();
-        let goes = |entry: &mut Entry| (entry.is_added || !only_added) && paths.contains(entry.song.path.as_path());
+    /// were added: the places they had.
+    pub fn take_out(&mut self, songs: &[Arc<Song>], only_added: bool) -> Vec<usize> {
         let from = self.ahead();
-        self.change().extract_if(from.., goes).count()
+        let places: HashMap<u32, usize> = self.entries.iter().map(|entry| entry.id).zip(0..).collect();
+        let gone = self.extract(from, songs, |entry| entry.is_added || !only_added);
+        gone.iter().map(|entry| places[&entry.id]).collect()
+    }
+
+    /// Take out the entries of these songs from a place on, where one may go.
+    fn extract(&mut self, from: usize, songs: &[Arc<Song>], may_go: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+        let paths: HashSet<&Path> = songs.iter().map(|song| song.path.as_path()).collect();
+        let goes = |entry: &mut Entry| may_go(entry) && paths.contains(entry.song.path.as_path());
+        self.change().extract_if(from.., goes).collect()
     }
 
     /// Let a part of what comes next change places with the one before or after
@@ -308,20 +365,47 @@ impl Queue {
         self.entries.iter().position(|entry| entry.id == id)
     }
 
-    /// Go back to an earlier queue. The song that plays goes on if it is in
-    /// there too: whether it is.
-    pub fn restore(&mut self, before: Queue) -> bool {
-        let now = self.at.and_then(|at| self.id(at));
+    /// Whether it holds the same in the same order.
+    pub fn is_like(&self, other: &Queue) -> bool {
+        let tell = |entry: &Entry| (entry.id, entry.is_added, entry.piece);
+        (self.at, self.shuffled) == (other.at, other.shuffled)
+            && self.entries.iter().map(tell).eq(other.entries.iter().map(tell))
+    }
+
+    /// Go back to an earlier queue, exactly as it was.
+    pub fn restore(&mut self, before: Queue) {
         *self = Queue {
             numbers: self.numbers,
             repeat: self.repeat,
             ..before
         };
-        let place = now.and_then(|id| self.place(id));
-        if let Some(place) = place {
-            self.jump(place);
+    }
+
+    /// Go back to an earlier queue while the song that plays goes on, whether it
+    /// was in there or not. What has been heard since then does not wait again.
+    pub fn restore_around(&mut self, before: Queue) {
+        let mut since = std::mem::take(self);
+        (self.numbers, self.repeat) = (since.numbers, since.repeat);
+        self.restore(before);
+        let Some(at) = since.at else { return };
+        let heard: HashSet<u32> = since.entries.iter().filter(|e| !e.is_added).map(|e| e.id).collect();
+        let turn = self.at.map_or(0, |at| self.entries[at].turn);
+        for entry in self.change() {
+            if entry.is_added && heard.contains(&entry.id) {
+                (entry.is_added, entry.turn) = (false, turn);
+            }
         }
-        place.is_some()
+        let added = self.take_added();
+        let plays = since.entries.swap_remove(at);
+        self.at = self.place(plays.id).or_else(|| {
+            // Behind the last of those that were before it.
+            let past = since.entries[..at].iter().rev();
+            let place = past.filter_map(|entry| self.place(entry.id)).next();
+            let place = place.map_or(0, |place| place + 1);
+            self.entries.insert(place, plays);
+            Some(place)
+        });
+        self.put_added(added, true);
     }
 
     /// The place that follows when the listener asks for it.
@@ -401,6 +485,7 @@ mod tests {
     #[test]
     fn a_queued_song_learns_what_is_read_later() {
         let mut q = queue(3, 2);
+        let renew = |q: &mut Queue, song: Arc<Song>| q.renew(&HashMap::from([(song.path.as_path(), &song)]));
         let named = |title: &str, secs| {
             Arc::new(Song {
                 title: title.into(),
@@ -408,10 +493,7 @@ mod tests {
                 ..(*song(2)).clone()
             })
         };
-        q.renew(&[named("Lantern", 9.0)]);
-        assert_eq!(q.current().unwrap().title, "Lantern");
-        // What has not been read knows less than what is there.
-        q.renew(&[named("02 lantern final", 0.0)]);
+        renew(&mut q, named("Lantern", 9.0));
         assert_eq!(q.current().unwrap().title, "Lantern");
     }
 
@@ -555,8 +637,8 @@ mod tests {
             (order(&q), parts(&q)[0].clone()),
             (vec![1, 4, 5, 9, 2, 7, 8, 3, 6], (1..3, true))
         );
-        assert_eq!(q.take_out(&[on("a", 3), on("b", 4)], true), 1);
-        assert_eq!(q.take_out(&[on("a", 3), on("a", 1)], false), 1);
+        assert_eq!(q.take_out(&[on("a", 3), on("b", 4)], true), [1]);
+        assert_eq!(q.take_out(&[on("a", 3), on("a", 1)], false), [6]);
         assert_eq!(order(&q), [1, 5, 9, 2, 7, 8, 6]);
         assert!(q.clear_coming() && !q.clear_coming());
         assert_eq!(order(&q), [1]);
@@ -567,14 +649,59 @@ mod tests {
         let mut q = records();
         let before = q.clone();
         q.add([song(7)], false, false);
-        q.jump(1);
+        assert!(!q.is_like(&before));
+        q.jump(3);
+        q.restore(before.clone());
+        assert!(q.is_like(&before));
+        assert_eq!((order(&q), q.at()), (vec![1, 2, 3, 4, 5, 6], Some(0)));
+    }
+
+    #[test]
+    fn the_song_that_plays_goes_on_in_an_earlier_queue() {
+        let now = |q: &Queue| (order(q), q.current().unwrap().no, added(q));
+        // It was there before too.
+        let mut q = records();
+        let before = q.clone();
+        q.add([song(7)], false, false);
         q.jump(2);
-        // The song that plays now was there before too.
-        assert!(q.restore(before.clone()));
-        assert_eq!((order(&q), q.current().unwrap().no), (vec![1, 2, 3, 4, 5, 6], 2));
-        q.replace([song(1)], 0);
-        assert!(!q.restore(before));
-        assert_eq!((q.at(), q.len()), (Some(0), 6));
+        q.restore_around(before.clone());
+        assert_eq!(now(&q), (vec![1, 2, 3, 4, 5, 6], 2, vec![]));
+
+        // It is the very one that was added.
+        let mut q = before.clone();
+        q.add([song(7), song(8)], false, false);
+        q.jump(1);
+        q.restore_around(before);
+        assert_eq!(now(&q), (vec![1, 7, 2, 3, 4, 5, 6], 7, vec![]));
+
+        // What was added earlier has been heard since, but for one.
+        let mut q = records();
+        q.add([song(7), song(8), song(9)], false, false);
+        let before = q.clone();
+        q.take_out(&[on("c", 6)], false);
+        for _ in 0..3 {
+            q.jump(q.at().unwrap() + 1);
+        }
+        q.carry(5, Step::Previous);
+        q.restore_around(before.clone());
+        assert_eq!(now(&q), (vec![1, 7, 8, 9, 2, 3, 4, 5, 6], 9, vec![]));
+        let mut q = before.clone();
+        q.jump(1);
+        q.restore_around(before);
+        assert_eq!(now(&q), (vec![1, 7, 8, 9, 2, 3, 4, 5, 6], 7, vec![8, 9]));
+    }
+
+    #[test]
+    fn marked_songs_of_the_queue_move_among_the_added_ones() {
+        let mut q = records();
+        q.add([song(7)], false, false);
+        assert_eq!(q.gather(&[on("b", 4), on("a", 3), song(9)], false), 2);
+        assert_eq!((order(&q), added(&q)), (vec![1, 7, 4, 3, 9, 2, 5, 6], vec![7, 4, 3, 9]));
+        assert_eq!(q.gather(&[on("a", 3)], true), 1);
+        assert_eq!(added(&q), [3, 7, 4, 9]);
+        let which = |no: u16| q.which_added(&song(no).path);
+        assert_eq!([which(3), which(4), which(5)], [Some(1), Some(3), None]);
+        assert_eq!(q.added_on(&on("a", 1).record()), 1);
     }
 
     #[test]

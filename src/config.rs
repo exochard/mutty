@@ -204,6 +204,7 @@ struct File {
     mouse: bool,
     views: Vec<String>,
     hide: Hidden,
+    show: Hidden,
     pictures: Way,
     view: BTreeMap<String, Drawing>,
     pane: BTreeMap<String, Table>,
@@ -367,6 +368,9 @@ fn text_line(line: &str) -> Result<TextLine> {
 
 /// No window has more rows for a sleeve than this.
 const TALLEST: u16 = 500;
+
+/// Panes that stay away until they are asked for.
+const EXTRAS: [Pane; 1] = [Pane::Notes];
 
 /// What can be set for a pane.
 fn takes(pane: Pane) -> &'static [&'static str] {
@@ -618,6 +622,22 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
     if let Some(name) = file.hide.iter().find(|name| !parts.contains(name.as_str())) {
         bail!("hide lists {name:?}, which is not part of any view");
     }
+    if let Some(name) = file
+        .show
+        .iter()
+        .find(|name| !EXTRAS.iter().any(|pane| pane.name() == **name))
+    {
+        bail!(
+            "show lists {name:?}, which is no extra; there is {}",
+            EXTRAS.map(Pane::name).join(", ")
+        );
+    }
+    let extras = EXTRAS.iter().map(|pane| pane.name().to_string());
+    let hide = file
+        .hide
+        .into_iter()
+        .chain(extras.filter(|name| !file.show.contains(name)))
+        .collect();
     let is_drawn = |name: &str| views.contains(name) || parts.contains(name) || Pane::named(name).is_some();
     let keys = Keys::parse(&file.keys)?;
     for (key, command) in &keys.0 {
@@ -640,7 +660,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         mouse: file.mouse,
         pictures: file.pictures,
         tabs: file.views,
-        hide: file.hide,
+        hide,
         views,
         theme: theme(theme_name.unwrap_or(&file.theme), &file.colors)?,
         symbols: file.symbols,
@@ -722,6 +742,14 @@ mod tests {
     }
 
     #[test]
+    fn extras_stay_away_until_they_are_asked_for() {
+        let hidden = |text: &str| Vec::from_iter(parse("config.toml", text, None).unwrap().hide);
+        assert_eq!(hidden(""), ["notes"]);
+        assert_eq!(hidden("hide = [\"index\"]"), ["index", "notes"]);
+        assert_eq!(hidden("hide = [\"index\"]\nshow = [\"notes\"]"), ["index"]);
+    }
+
+    #[test]
     fn the_built_in_settings_pass_their_own_checks() {
         let s = parse("config.toml", "", None).unwrap();
         assert_eq!(s.tabs, ["player"]);
@@ -779,6 +807,7 @@ mod tests {
         assert!(error("[colors]\nbackground = \"blue\"").contains("colors.background: \"blue\" is not #rrggbb"));
         assert!(error("[pane.title]\ntext = \"{mood}\"").contains("{mood}"));
         assert!(error("hide = [\"indxe\"]").contains("hide lists \"indxe\""));
+        assert!(error("show = [\"index\"]").contains("show lists \"index\", which is no extra; there is notes"));
         assert!(error("[keys]\nz = \"toggle indxe\"").contains("keys.z: \"indxe\" is neither"));
         parse("config.toml", "[keys]\nz = \"toggle records-small\"", None).unwrap();
         assert!(error("colour = 1").contains("colour"));

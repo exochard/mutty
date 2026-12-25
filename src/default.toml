@@ -18,8 +18,12 @@ views = ["player"]
 
 # Views and panes that are switched off when mutty starts, each with all of its
 # forms: records means records-small too. A key bound to `toggle NAME` brings one
-# back; `b` does that for the index and `N` for the notes.
-hide = ["notes"]
+# back; `b` does that for the index.
+hide = []
+
+# Extras that are there from the start. The one there is, the notes of the song,
+# otherwise waits for `N`.
+show = []
 
 # ── Screens ────────────────────────────────────────────────────────────────
 # Draw a view with words, one per cell. A name repeated over neighbouring cells

@@ -4,9 +4,8 @@
 use ratatui::layout::Rect;
 
 use super::canvas::{Canvas, Cells, Stretch};
-use super::index::title;
 use super::table::{columns, fact};
-use super::{Notes, bold, counted, which_added};
+use super::{Marks, bold, counted, which_added};
 use crate::app::{App, Hit};
 use crate::config::{Field, PaneStyle};
 use crate::layout::Pane;
@@ -140,7 +139,11 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     // Left to itself it shows what is heard first.
     let here = if focused { here.min(last) } else { 0 };
     let bottom = places.parts[here] + i32::from(if parts[here].is_record { RECORD } else { 1 });
-    let top = (bottom + 1 - room).min(places.rows - room).max(0);
+    // With room for no more than a part of its row, that begins with its name.
+    let top = (bottom + 1 - room)
+        .min(places.rows - room)
+        .min(places.parts[here])
+        .max(0);
     c.clip = Rect {
         y: first as u16,
         height: room as u16,
@@ -152,9 +155,9 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     if let (Some(song), Some(name)) = (song, places.name) {
         let y = first + name - top;
         c.sleeve(song, at.x, y, RECORD, false);
-        c.text(names, y, title(&song.album), bold(c.colors.text));
+        c.text(names, y, song.album_name(), bold(c.colors.text));
     }
-    let notes = Notes::of(app);
+    let marks = Marks::of(app);
     let mut which = 1;
     for (i, (part, row)) in parts.iter().zip(places.parts).enumerate() {
         let y = first + row - top;
@@ -165,14 +168,14 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         }
         let height = if part.is_record { RECORD } else { 1 };
         // Half a record would be a name without its artist.
-        if y + i32::from(height) > c.clip.bottom().into() || y < c.clip.y.into() {
+        let is_here = focused && i == here;
+        if !is_here && (y + i32::from(height) > c.clip.bottom().into() || y < c.clip.y.into()) {
             continue;
         }
         let row = match part.is_record || part.is_added {
             true => ground,
             false => ground.within(NAMES, 0),
         };
-        let is_here = focused && i == here;
         if is_here {
             c.cursor(row, y, height, names.x);
         }
@@ -181,7 +184,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             style,
             part,
             which: added,
-            notes: &notes,
+            marks: &marks,
             is_here,
         };
         entry.draw(c, at, names, y);
@@ -197,7 +200,7 @@ struct Entry<'a> {
     part: &'a Coming,
     /// Which of the added songs its first one is.
     which: Option<usize>,
-    notes: &'a Notes<'a>,
+    marks: &'a Marks<'a>,
     is_here: bool,
 }
 
@@ -217,7 +220,7 @@ impl Entry<'_> {
         let sign = sign.as_deref().unwrap_or_default();
         if part.is_record {
             c.sleeve(song, at.x, y, RECORD, false);
-            c.text(names, y, title(&song.album), bold(name));
+            c.text(names, y, song.album_name(), bold(name));
             c.text(names, y + 1, &song.album_artist, quiet);
             // One song of a record is told by its name.
             let (told, look) = match part.songs.len() {
@@ -238,13 +241,13 @@ impl Entry<'_> {
             }
         }
         let songs = || part.songs.clone().filter_map(|i| app.queue.song(i));
-        if songs().all(|song| self.notes.is_marked(song)) {
+        if songs().all(|song| self.marks.is_marked(song)) {
             let place = Cells {
                 x: names.x.saturating_sub(2),
                 width: 1,
             };
             let look = if self.is_here { name } else { bold(c.colors.bright) };
-            c.text(place, y, self.notes.sign, look);
+            c.text(place, y, self.marks.sign, look);
         }
         let long: f64 = songs().map(|song| song.secs).sum();
         if long > 0.0 {

@@ -466,20 +466,30 @@ fn joined(notes: Vec<(Note, bool)>) -> Vec<Note> {
     out.into_iter().map(|(note, _)| note).collect()
 }
 
+/// Moments that notes are looked up by.
+const STRETCH: usize = 256;
+
 /// Something right beside a stronger note, while that sounds, is no note.
 fn without_shadows(mut notes: Vec<Note>) -> Vec<Note> {
     let strong = |note: &Note| note.peak() * (note.pitch.len() as f32).sqrt();
     notes.sort_by_cached_key(|note| std::cmp::Reverse((strong(note) * 1000.0) as u32));
     let mut kept: Vec<Note> = Vec::new();
+    // Which of them sound in each stretch of the song: only those can hide one.
+    let mut during: Vec<Vec<usize>> = Vec::new();
     for note in notes {
         let pitch = mean(&note.pitch);
+        let stretches = note.start / STRETCH..note.end().div_ceil(STRETCH);
+        if during.len() < stretches.end {
+            during.resize_with(stretches.end, Vec::new);
+        }
         let hides = |other: &Note| {
             let (from, to) = (note.start.max(other.start), note.end().min(other.end()));
             to > from
                 && (to - from) as f32 > 0.35 * note.pitch.len() as f32
                 && (mean(&other.pitch[from - other.start..to - other.start]) - pitch).abs() < SEMITONE * 1.6
         };
-        if !kept.iter().any(hides) {
+        if !during[stretches.clone()].iter().flatten().any(|i| hides(&kept[*i])) {
+            during[stretches].iter_mut().for_each(|sounds| sounds.push(kept.len()));
             kept.push(note);
         }
     }

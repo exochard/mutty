@@ -11,7 +11,7 @@ mod records;
 mod stage;
 mod table;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +31,7 @@ use crate::gallery::{Cut, Gallery, Want};
 use crate::layout::Pane;
 use crate::library::Song;
 use crate::pictures::{Layer, Part, Pictures};
+use crate::queue::Queue;
 use crate::term::Session;
 use crate::text::{clock, width};
 use canvas::{Canvas, Cells};
@@ -168,26 +169,23 @@ pub fn columns(app: &App, name: &str) -> u16 {
 }
 
 /// What has been done with songs by hand: added to the queue, or marked.
-struct Notes<'a> {
-    /// Which of the added songs it is, counted from 1.
-    added: HashMap<&'a Path, usize>,
+struct Marks<'a> {
+    queue: &'a Queue,
     marked: HashSet<&'a Path>,
     sign: &'a str,
 }
 
-impl<'a> Notes<'a> {
+impl<'a> Marks<'a> {
     fn of(app: &'a App) -> Self {
-        let paths = app.queue.added().map(|song| song.path.as_path());
-        Notes {
-            // One that was added twice goes by the first time.
-            added: paths.zip(1..).collect::<Vec<_>>().into_iter().rev().collect(),
+        Marks {
+            queue: &app.queue,
             marked: app.marked.iter().map(|song| song.path.as_path()).collect(),
             sign: &app.settings.symbols.marked,
         }
     }
 
     fn is_added(&self, song: &Song) -> bool {
-        self.added.contains_key(song.path.as_path())
+        self.queue.which_added(&song.path).is_some()
     }
 
     fn is_marked(&self, song: &Song) -> bool {
@@ -198,7 +196,7 @@ impl<'a> Notes<'a> {
     fn beside(&self, song: &Song) -> Option<String> {
         match self.is_marked(song) {
             true => Some(self.sign.to_string()),
-            false => self.added.get(song.path.as_path()).map(|which| which_added(*which)),
+            false => self.queue.which_added(&song.path).map(which_added),
         }
     }
 }
@@ -289,6 +287,7 @@ impl Screen {
         app.screen = area;
         app.placed = app.place(app.tab, &app.hidden, Some(app.focus));
         app.settle_focus();
+        app.settle_menu();
         self.rest = app.tend_wave();
         app.tend_notes();
         self.roll.rest();

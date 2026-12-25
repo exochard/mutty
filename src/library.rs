@@ -54,6 +54,11 @@ impl Song {
         record_name(&self.owner(), &fold(&self.album))
     }
 
+    /// The name of its record, which not every song tells.
+    pub fn album_name(&self) -> &str {
+        if self.album.is_empty() { "No album" } else { &self.album }
+    }
+
     /// Whose record it is, without case, accents or a leading "the".
     pub fn owner(&self) -> String {
         let name = fold(&self.album_artist);

@@ -1,7 +1,6 @@
 //! The places songs come from, and every record under whose it is, each with a
 //! mark in its own colour.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use ratatui::layout::Rect;
@@ -62,11 +61,6 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         c.at_right(at.within(0, 1), y, &count, c.colors.quiet);
     }
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
-    // How many of the added songs each has.
-    let mut added = HashMap::new();
-    for song in app.queue.added() {
-        *added.entry(song.record()).or_insert(0) += 1;
-    }
     let rows = rows(app, height);
     let shown = window(&rows, open, height);
     for row in &rows[shown] {
@@ -79,15 +73,13 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                 }
             }
             Row::Record(i) => {
-                let song = app.browser.song(records[*i].start);
-                let next = song.and_then(|song| added.get(&song.record()).copied());
-                record(c, app, *i, *i == open, at, y, next);
+                record(c, app, *i, *i == open, at, y);
             }
         }
     }
 }
 
-fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32, next: Option<usize>) {
+fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32) {
     let focused = app.focus == Pane::Index && !app.at_places;
     let Some(song) = app.browser.song(app.browser.records()[i].start) else {
         return;
@@ -109,24 +101,20 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32,
     let symbols = &app.settings.symbols;
     c.text(at.within(INDENT, 0), y, &symbols.record.to_string(), mark);
     let name = if is_open || plays { bold(name) } else { name };
-    let sign = match next {
+    // How many of its songs were added.
+    let sign = match app.queue.added_on(&song.record()) {
         _ if plays => app.sign().to_string(),
-        Some(next) => format!("{next} next"),
-        None => String::new(),
+        0 => String::new(),
+        next => format!("{next} next"),
     };
     let taken = width(&sign) as u16 + 1;
-    c.text(at.within(MARKED, taken + 1), y, title(&song.album), name);
+    c.text(at.within(MARKED, taken + 1), y, song.album_name(), name);
     let look = match plays || is_open && focused {
         true => mark,
         false => bold(c.colors.bright),
     };
     c.at_right(at.within(0, 1), y, &sign, look);
     c.hit(at, y, 1, Hit::Record(i));
-}
-
-/// The name of a record, which its songs may not tell.
-pub fn title(album: &str) -> &str {
-    if album.is_empty() { "No album" } else { album }
 }
 
 /// Every record under its artist, with free rows between them if there is room.

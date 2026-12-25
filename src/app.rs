@@ -1,6 +1,6 @@
 //! All state, and what every key, click and report does to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -96,6 +96,8 @@ pub struct Menu {
     pub at: usize,
     /// The column where the mouse asked for it.
     pub pointer: Option<u16>,
+    /// The part of the queue that it is about.
+    part: Option<u32>,
 }
 
 pub struct Section {
@@ -434,9 +436,15 @@ impl App {
             return;
         }
         if let ScanNews::Reading(songs, _) | ScanNews::Songs(songs) = &scanned.news {
-            self.queue.renew(songs);
+            let read = read(songs);
+            self.queue.renew(&read);
             for before in &mut self.before {
-                before.queue.renew(songs);
+                before.queue.renew(&read);
+            }
+            for song in &mut self.marked {
+                if let Some(read) = read.get(song.path.as_path()) {
+                    *song = Arc::clone(read);
+                }
             }
         }
         match scanned.news {
@@ -447,6 +455,9 @@ impl App {
             }
             ScanNews::Songs(songs) => {
                 self.reading.remove(&scanned.folder);
+                let is_there = |song: &Song| songs.iter().any(|there| there.path == song.path);
+                self.marked
+                    .retain(|song| !song.path.starts_with(&scanned.folder) || is_there(song));
                 self.folders.insert(scanned.folder, songs);
                 self.show_folders();
             }
@@ -667,7 +678,8 @@ impl App {
     /// Play these songs instead of the list there is.
     pub fn play_songs(&mut self, songs: Vec<Arc<Song>>, start: usize) {
         let Some(song) = songs.get(start) else { return };
-        self.remember(&song.title.clone(), self.cut());
+        self.catch_up();
+        self.keep(self.queue.clone(), self.cut(), song.title.clone());
         self.queue.replace(songs, start);
         if let Some(place) = self.queue.at() {
             self.play_place(place);
@@ -740,16 +752,32 @@ impl App {
         }
     }
 
-    /// Keep the queue as it is, before something changes it.
-    fn remember(&mut self, told: &str, sound: Sound) {
+    /// Change what comes when, so that it can be taken back. Moves of one part
+    /// in a row are one change, and what changes nothing is none.
+    fn alter<T>(&mut self, told: String, moved: Option<u32>, change: impl FnOnce(&mut Queue) -> T) -> T {
         self.catch_up();
+        let before = self.queue.clone();
+        let result = change(&mut self.queue);
+        self.follow();
+        let is_kept = moved.is_some() && self.before.last().is_some_and(|before| before.moved == moved);
+        if !is_kept && !self.queue.is_like(&before) {
+            self.keep(before, Sound::Same, told);
+            if let Some(before) = self.before.last_mut() {
+                before.moved = moved;
+            }
+        }
+        result
+    }
+
+    /// Keep a queue to go back to.
+    fn keep(&mut self, queue: Queue, sound: Sound, told: String) {
         if self.before.len() == CHANGES {
             self.before.remove(0);
         }
         self.before.push(Before {
-            queue: self.queue.clone(),
+            queue,
             sound,
-            told: told.to_string(),
+            told,
             moved: None,
         });
     }
@@ -759,11 +787,17 @@ impl App {
             return self.say("Nothing to undo");
         };
         self.catch_up();
-        let goes_on = self.queue.restore(before.queue);
         match before.sound {
-            Sound::Same if goes_on || !self.playback.is_playing() => self.follow(),
-            Sound::Same | Sound::Began => self.halt(),
+            Sound::Same => {
+                self.queue.restore_around(before.queue);
+                self.follow();
+            }
+            Sound::Began => {
+                self.queue.restore(before.queue);
+                self.halt();
+            }
             Sound::Cut { at, paused } => {
+                self.queue.restore(before.queue);
                 self.play_place(self.queue.at().unwrap_or(0));
                 self.playback.wanted = Some(at);
                 self.playback.position = at;
@@ -779,19 +813,29 @@ impl App {
 
     // ── What can be done with songs ────────────────────────────────────────
 
-    /// Play what was chosen. A song of a list is followed by the rest of it.
     fn play(&mut self, scope: Scope) {
-        if scope != Scope::Chosen || !self.marked.is_empty() {
-            let (songs, _) = self.chosen(scope);
-            self.marked.clear();
-            return self.play_songs(songs, 0);
+        if scope != Scope::Chosen {
+            self.play_songs(self.chosen(scope).0, 0);
+        } else if self.marked.is_empty() {
+            self.play_row();
+        } else {
+            let marked = std::mem::take(&mut self.marked);
+            self.play_songs(marked, 0);
+        }
+    }
+
+    /// Play the row under the cursor. A song of a list is followed by the rest
+    /// of it, and one that was found by the rest of the list it stands in.
+    fn play_row(&mut self) {
+        if self.browser.search.is_some() {
+            self.end_search(true);
         }
         let start = match self.focus {
             Pane::Queue => {
                 if let Some(part) = self.coming_at()
                     && let Some(song) = self.queue.song(part.songs.start)
                 {
-                    self.remember(&song.title.clone(), self.cut());
+                    self.keep(self.queue.clone(), self.cut(), song.title.clone());
                     self.play_place(part.songs.start);
                     self.go_to_coming(self.queue.at().map_or(0, |at| at + 1));
                 }
@@ -812,17 +856,19 @@ impl App {
             return;
         }
         let what = told(&songs);
-        self.remember(&what, Sound::Same);
-        let moves = scope == Scope::Chosen && self.focus == Pane::Queue && self.marked.is_empty();
-        let part = self.coming_at().filter(|_| moves);
-        let is_added = part.as_ref().is_some_and(|part| part.is_added);
-        let which = self.reorder(|queue| match part {
+        let in_queue = scope == Scope::Chosen && self.focus == Pane::Queue;
+        let part = self.coming_at().filter(|_| in_queue && self.marked.is_empty());
+        let count = songs.len();
+        let was_added = in_queue && songs.iter().all(|song| self.queue.which_added(&song.path).is_some());
+        let which = self.alter(what.clone(), None, |queue| match part {
             Some(part) => queue.bring(part, first),
+            None if in_queue => queue.gather(&songs, first),
             None => queue.add(songs, first, is_one),
         });
         self.say(match first {
-            true => format!("{what} plays next"),
-            false if is_added => format!("{what} moved, +{which}"),
+            true if count == 1 => format!("{what} plays next"),
+            true => format!("{what} play next"),
+            false if was_added => format!("{what} moved, +{which}"),
             false => format!("{what} added, +{which}"),
         });
         if scope == Scope::Chosen {
@@ -833,30 +879,27 @@ impl App {
     /// Take what was chosen out of the queue. From the library that is only what
     /// was added.
     fn remove(&mut self) {
-        let in_queue = self.focus == Pane::Queue;
         let (songs, _) = self.chosen(Scope::Chosen);
-        let part = self.coming_at().filter(|_| in_queue);
-        let place = part.as_ref().map_or(0, |part| part.songs.start);
-        let part = part.filter(|_| self.marked.is_empty());
         if songs.is_empty() {
             return;
         }
         let what = told(&songs);
-        self.remember(&format!("{what} removed"), Sound::Same);
-        let count = self.reorder(|queue| match part {
-            Some(part) => {
-                queue.remove(part.songs);
-                songs.len()
-            }
-            None => queue.take_out(&songs, !in_queue),
+        let here = self.coming_at().filter(|_| self.focus == Pane::Queue);
+        let part = here.clone().filter(|_| self.marked.is_empty());
+        let gone = self.alter(format!("{what} removed"), None, |queue| match part {
+            Some(part) => queue.remove(part.songs),
+            None => queue.take_out(&songs, here.is_none()),
         });
-        if count == 0 {
-            self.before.pop();
+        if gone.is_empty() {
             return self.say(format!("{what} was not added"));
         }
         self.say(format!("{what} removed"));
         self.marked.clear();
-        self.go_to_coming(place);
+        if let Some(here) = here {
+            // It stays where it was among what is left.
+            let above = gone.iter().filter(|place| **place < here.songs.start).count();
+            self.go_to_coming(here.songs.start - above);
+        }
     }
 
     /// Empty what comes next, and when nothing does the rest of the queue.
@@ -864,19 +907,10 @@ impl App {
         if self.queue.len() == 0 {
             return;
         }
-        self.remember("cleared", Sound::Same);
-        if self.reorder(Queue::clear_coming) {
+        if self.alter("cleared".into(), None, Queue::clear_coming) {
             return self.say("Cleared what comes next");
         }
-        if let Some(before) = self.before.last_mut() {
-            before.sound = match self.playback.is_playing() {
-                true => Sound::Cut {
-                    at: self.playback.position(),
-                    paused: self.playback.paused,
-                },
-                false => Sound::Same,
-            };
-        }
+        self.keep(self.queue.clone(), self.cut(), "cleared".into());
         self.queue.clear();
         self.halt();
     }
@@ -887,14 +921,10 @@ impl App {
             return;
         };
         let id = self.queue.id(part.songs.start);
-        if self.before.last().is_none_or(|before| before.moved != id) {
-            let songs: Vec<_> = part.songs.clone().filter_map(|i| self.queue.song(i).cloned()).collect();
-            self.remember(&format!("{} moved", told(&songs)), Sound::Same);
-            if let Some(before) = self.before.last_mut() {
-                before.moved = id;
-            }
-        }
-        self.reorder(|queue| queue.carry(part.songs.start, step));
+        let songs: Vec<_> = part.songs.clone().filter_map(|i| self.queue.song(i).cloned()).collect();
+        self.alter(format!("{} moved", told(&songs)), id, |queue| {
+            queue.carry(part.songs.start, step);
+        });
         self.queue_at = id.unwrap_or(0);
     }
 
@@ -914,6 +944,8 @@ impl App {
         } else {
             self.marked.extend(news);
         }
+        // The last line tells how many there are.
+        self.message = None;
     }
 
     /// Go to the record of the song under the cursor, or to the first of its
@@ -930,28 +962,18 @@ impl App {
 
     /// Everything that can be done with what the cursor is on.
     fn open_menu(&mut self) {
-        let section = |name: String, what: &[(&'static str, Command)]| Section {
-            name,
-            items: what
-                .iter()
-                .map(|(label, command)| MenuItem {
-                    label,
-                    key: self
-                        .settings
-                        .keys
-                        .bound(|bound| bound == command)
-                        .into_iter()
-                        .next()
-                        .map(|(key, _)| key),
-                    command: command.clone(),
-                })
-                .collect(),
+        let item = |(label, command): (&'static str, Command)| {
+            let bound = self.settings.keys.bound(|bound| *bound == command);
+            // The key to let go of marks closes the menu first.
+            let key = bound.into_iter().next().map(|(key, _)| key);
+            let key = key.filter(|_| command != Command::Back);
+            MenuItem { label, key, command }
         };
         let (songs, is_one) = self.chosen(Scope::Chosen);
         if songs.is_empty() {
             return;
         }
-        let is_queued = |song: &Arc<Song>| self.queue.added().any(|added| added.path == song.path);
+        let is_queued = |song: &Arc<Song>| self.queue.which_added(&song.path).is_some();
         let mut chosen = vec![("Play", Command::Play(Scope::Chosen))];
         let part = self.coming_at();
         match part.filter(|_| self.focus == Pane::Queue && self.marked.is_empty()) {
@@ -975,7 +997,10 @@ impl App {
             }
             None => chosen.extend([
                 ("Play next", Command::AddNext(Scope::Chosen)),
-                ("Add to queue", Command::Add(Scope::Chosen)),
+                match self.focus == Pane::Queue && songs.iter().all(is_queued) {
+                    true => ("Move behind added", Command::Add(Scope::Chosen)),
+                    false => ("Add to queue", Command::Add(Scope::Chosen)),
+                },
             ]),
         }
         if !self.marked.is_empty() {
@@ -986,10 +1011,14 @@ impl App {
         if self.focus == Pane::Queue || songs.iter().any(is_queued) {
             chosen.push(("Remove", Command::Remove));
         }
-        let mut sections = vec![section(told(&songs), &chosen)];
+        let mut sections = Vec::new();
+        let mut about = |name: String, items: Vec<(&'static str, Command)>| {
+            let items = items.into_iter().map(item).collect();
+            sections.push(Section { name, items });
+        };
         if let Some(song) = self.here() {
             let more = |scope| {
-                [
+                vec![
                     ("Play", Command::Play(scope)),
                     ("Play next", Command::AddNext(scope)),
                     ("Add to queue", Command::Add(scope)),
@@ -998,27 +1027,49 @@ impl App {
                 ]
             };
             // A record that is chosen itself needs no second section.
-            if !is_one || !self.marked.is_empty() {
-                let shows = self.focus == Pane::Records && self.browser.search.is_none();
-                let album = more(Scope::Album);
-                sections.push(section(song.album.clone(), &album[..if shows { 4 } else { 5 }]));
+            let show = Command::Show(Scope::Album);
+            if is_one && self.marked.is_empty() {
+                chosen.push(("Show", show));
+                about(told(&songs), chosen);
             } else {
-                sections[0]
-                    .items
-                    .extend(section(String::new(), &more(Scope::Album)[4..]).items);
+                about(told(&songs), chosen);
+                let mut album = more(Scope::Album);
+                // The records show it already.
+                let shows = self.focus == Pane::Records && self.browser.search.is_none();
+                album.retain(|(_, command)| !shows || *command != show);
+                about(song.album_name().to_string(), album);
             }
-            sections.push(section(song.album_artist.clone(), &more(Scope::Artist)));
+            about(song.album_artist.clone(), more(Scope::Artist));
+        } else {
+            about(told(&songs), chosen);
         }
         self.menu = Some(Menu {
             sections,
             at: 0,
             pointer: None,
+            part: self.queued_row(),
         });
+    }
+
+    /// The part of the queue under the cursor, by its first song.
+    fn queued_row(&self) -> Option<u32> {
+        let part = self.coming_at().filter(|_| self.focus == Pane::Queue)?;
+        self.queue.id(part.songs.start)
+    }
+
+    /// The menu goes with its row, for example when that song begins to play.
+    pub fn settle_menu(&mut self) {
+        let row = self.queued_row();
+        self.menu.take_if(|menu| menu.part != row);
     }
 
     /// Keys while the menu is open. Those of its own rows and those for the music
     /// do what they always do, and any other closes it.
-    fn run_in_menu(&mut self, command: &Command) -> Next {
+    fn run_in_menu(&mut self, command: Option<&Command>) -> Next {
+        let Some(command) = command.filter(|command| **command != Command::Back) else {
+            self.menu = None;
+            return Next::Go;
+        };
         let Some(menu) = &mut self.menu else {
             return Next::Go;
         };
@@ -1189,10 +1240,17 @@ impl App {
         i32::from(height / 2).max(1)
     }
 
-    /// The lists of the screen, those in drawers too.
+    /// The lists of the screen that the cursor can go to, those in drawers too.
     fn lists(&self) -> Vec<(Pane, Rect)> {
         let placed = self.place(self.tab, &self.hidden, None);
-        placed.lists().map(|spot| (spot.pane, spot.area)).collect()
+        let lists = placed.lists().filter(|spot| self.has_rows(spot.pane));
+        lists.map(|spot| (spot.pane, spot.area)).collect()
+    }
+
+    /// Whether the cursor would show in a list. The queue has no row until
+    /// something is to come.
+    fn has_rows(&self, list: Pane) -> bool {
+        list != Pane::Queue || !self.queue.coming().is_empty()
     }
 
     fn move_focus(&mut self, to: PaneMove) {
@@ -1222,7 +1280,8 @@ impl App {
 
     /// Keep the cursor in a list that is on screen, and out of one that is not.
     pub fn settle_focus(&mut self) {
-        let lists: Vec<Pane> = self.placed.lists().map(|spot| spot.pane).collect();
+        let lists = self.placed.lists().map(|spot| spot.pane);
+        let lists: Vec<Pane> = lists.filter(|pane| self.has_rows(*pane)).collect();
         if !lists.contains(&self.focus) {
             let records = lists.iter().find(|pane| **pane == Pane::Records);
             self.focus = records.or(lists.first()).copied().unwrap_or(Pane::Wave);
@@ -1321,8 +1380,9 @@ impl App {
     fn key(&mut self, key: KeyEvent) -> Next {
         let command = self.settings.keys.command(key).cloned();
         if self.menu.is_some() {
-            let close = Command::Back;
-            return self.run_in_menu(command.as_ref().unwrap_or(&close));
+            self.catch_up();
+            self.settle_menu();
+            return self.run_in_menu(command.as_ref());
         }
         if self.typing.is_some() {
             return self.type_key(key);
@@ -1441,6 +1501,8 @@ impl App {
         let at = Position::new(mouse.column, mouse.row);
         let hit = self.hits.iter().find(|(r, _)| r.contains(at)).copied();
         if self.menu.is_some() && matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.catch_up();
+            self.settle_menu();
             return match hit {
                 Some((_, Hit::Item(row))) => self.choose(row),
                 _ => {
@@ -1452,6 +1514,9 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) if self.help.is_none() => {
                 if let Some((_, hit)) = hit.filter(|(_, hit)| hit.is_row()) {
+                    if !matches!(hit, Hit::Found(_)) {
+                        self.end_search(false);
+                    }
                     self.go_to_row(hit);
                     self.open_menu();
                     if let Some(menu) = &mut self.menu {
@@ -1473,11 +1538,13 @@ impl App {
                     match again {
                         Some((_, _, row)) => {
                             self.clicked = None;
-                            self.go_to_row(row);
-                            let is_found = matches!(row, Hit::Found(_));
-                            self.end_search(is_found);
-                            if !is_found {
-                                self.play(Scope::Chosen);
+                            if matches!(row, Hit::Found(_)) {
+                                self.go_to_row(row);
+                                self.end_search(true);
+                            } else {
+                                self.end_search(false);
+                                self.go_to_row(row);
+                                self.play_row();
                             }
                         }
                         None => self.go_to_row(hit),
@@ -1503,6 +1570,7 @@ impl App {
                 match below {
                     // A search has the cursor until it ends.
                     Some(pane) if self.browser.search.is_some() && pane != Pane::Records => {}
+                    Some(pane) if !self.has_rows(pane) => {}
                     Some(pane) => {
                         self.focus = pane;
                         self.step(by);
@@ -1531,7 +1599,10 @@ impl App {
             }
             Hit::Place(row) => {
                 self.open_place(row);
-                Pane::Index
+                match self.browser.search {
+                    Some(_) => Pane::Records,
+                    None => Pane::Index,
+                }
             }
             Hit::Record(row) => {
                 self.open_record(row);
@@ -1601,6 +1672,8 @@ impl App {
         {
             return Next::Go;
         }
+        // What a command is about depends on the song that plays by now.
+        self.catch_up();
         match command {
             Command::Rows(by) => self.step(*by),
             Command::Pages(by) => self.step(by * self.page()),
@@ -1626,8 +1699,7 @@ impl App {
             Command::Volume(volume) => self.turn_volume(*volume),
             Command::Mute => self.mute(),
             Command::Shuffle => {
-                self.remember("shuffle", Sound::Same);
-                self.reorder(Queue::toggle_shuffle);
+                self.alter("shuffle".into(), None, Queue::toggle_shuffle);
                 self.say(if self.queue.shuffled { "Shuffled" } else { "In order" });
             }
             Command::Repeat => self.reorder(|queue| queue.repeat = queue.repeat.cycle()),
@@ -1674,6 +1746,13 @@ impl App {
             .as_ref()
             .map(|m| MESSAGE_FOR.saturating_sub(m.since.elapsed()))
     }
+}
+
+/// Songs by their files. What has not been read yet knows less than what is
+/// there already.
+fn read(songs: &[Arc<Song>]) -> HashMap<&Path, &Arc<Song>> {
+    let read = songs.iter().filter(|song| song.secs > 0.0);
+    read.map(|song| (song.path.as_path(), song)).collect()
 }
 
 /// Some songs by the name that says the most about them.
