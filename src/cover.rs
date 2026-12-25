@@ -55,9 +55,10 @@ impl Tint {
         }
     }
 
-    /// For its name, its mark and its line.
-    pub fn accent(self) -> Color {
-        self.shade(0.76, 1.0)
+    /// For its name, its mark and its line, to be read on a dark or a light
+    /// ground.
+    pub fn accent(self, on_light: bool) -> Color {
+        self.shade(if on_light { 0.5 } else { 0.76 }, 1.0)
     }
 
     /// Below the whole window while the record plays.
@@ -344,8 +345,10 @@ mod tests {
     fn a_cover_gives_its_own_colour() {
         // A black sleeve with a red corner is a red record.
         let red = cover(|x, y| if x < 20 && y < 20 { [200, 20, 30] } else { [8, 8, 8] });
-        let [r, g, b] = channels(red.tint.accent());
+        let [r, g, b] = channels(red.tint.accent(false));
         assert!(r > g + 40.0 && r > b + 30.0, "{r} {g} {b}");
+        let dark = channels(red.tint.accent(true));
+        assert!(dark[0] > dark[1] + 40.0 && dark[0] < r - 50.0, "{dark:?}");
         // One without a colour is lit by a lamp.
         assert_eq!(cover(|x, _| [x as u8 * 3; 3]).tint, Tint::LAMP);
     }

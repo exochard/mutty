@@ -423,6 +423,30 @@ fn the_mouse_chooses_plays_and_seeks() {
 }
 
 #[test]
+fn a_click_beside_what_was_found_ends_the_search() {
+    let mut t = Term::start("search-mouse", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rga");
+    t.see("+1    ");
+    t.keys("/orch");
+    t.see("/ orch");
+    // The wheel turns the list below it, and a search has only one.
+    let queued = t.find("+1    ");
+    t.keys(&format!("\x1b[<65;{};{}M", queued.0 + 1, queued.1 + 1));
+    t.see("/ orch");
+    t.click(queued);
+    t.until("the records again", |text| !text.contains("/ orch"));
+    // One click more, long after the first, plays nothing.
+    std::thread::sleep(Duration::from_millis(450));
+    t.click(queued);
+    std::thread::sleep(Duration::from_millis(450));
+    t.see("4/5");
+    t.click(queued);
+    t.click(queued);
+    t.see("Harbour  Mina");
+}
+
+#[test]
 fn new_settings_show_at_once_and_mistakes_do_no_harm() {
     let mut t = Term::start("settings", &[music()]);
     t.see("Orchard");
@@ -516,6 +540,19 @@ fn what_is_added_comes_next_and_can_be_taken_back() {
     });
     t.keys("u");
     comes(&t, &["+1 Orchard"]);
+}
+
+#[test]
+fn the_cursor_stays_at_the_end_when_the_last_song_goes() {
+    let mut t = Term::start("queue-end", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rgaaa");
+    t.see("Orchard added, +3");
+    t.keys("lGd");
+    t.see("Orchard removed");
+    t.keys("d");
+    t.see("Lantern removed");
+    assert!(next(&t.text())[0].starts_with("+1 Harbour"), "{}", t.text());
 }
 
 #[test]

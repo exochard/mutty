@@ -48,19 +48,36 @@ hide = []
 # `small_under`, columns x rows, the view named by `small` takes over.
 
 [view.player]
-columns = "3 48 4 1fr 4 4 95 3"
-rows = "2 13 5 1 22 1fr 1"
+columns = "3 1fr 4 102"
+rows = "1fr 1"
 draw = """
-. .     .     .       .     cover cover cover
-. title title title   .     cover cover cover
-. wave  wave  wave    .     cover cover cover
-. .     .     .       .     cover cover cover
-. index .     records .     cover cover cover
-. index .     records .     .     queue .
-. line  line  line    line  line  line  .
+. page .    aside
+. line line line
 """
 small_under = "241x56"
 small = "half"
+
+[view.page]
+columns = "48 4 1fr"
+rows = "2 13 5 1 1fr"
+draw = """
+.     .     .
+title title title
+wave  wave  wave
+.     .     .
+index .     records
+"""
+
+[view.aside]
+rows = "43 1fr"
+draw = """
+cover
+next
+"""
+
+[view.next]
+columns = "4 1fr 3"
+draw = ". queue ."
 
 [view.half]
 columns = "3 1fr 3"
@@ -183,7 +200,8 @@ title = "Next"
 # line                 the part of a song that is still to come
 # cursor               the row that the keys act on
 # panel                the menu and the page of keys
-# background           below everything. "cover": the shade of what plays
+# background           below everything: #rrggbb, "terminal", or "cover" for the
+#                      shade of what plays
 # error
 
 [colors]

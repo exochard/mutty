@@ -126,8 +126,8 @@ pub struct Room<'a> {
     pub hidden: &'a Hidden,
     /// The drawer that is open; `None` opens all of them.
     pub cursor: Option<Pane>,
-    /// How many rows a list needs, by its name in the drawing, where so many are
-    /// left for all that have no height of their own.
+    /// How many rows a list needs, by its name in the drawing, where it can have
+    /// so many.
     pub rows: &'a dyn Fn(Pane, &str, u16) -> u16,
 }
 
@@ -394,9 +394,14 @@ impl Views {
                 Constraint::Length((tall as u16).min(area.height / 2))
             }
             Height::Fit => {
+                let queue = shown.iter().find(|a| a.pane == Some(Pane::Queue));
+                let queue = queue.map_or(0, |a| (room.rows)(Pane::Queue, &a.name, left / 2).min(left / 2));
+                let needs = |a: &&Area| match a.pane? {
+                    Pane::Records => Some((room.rows)(Pane::Records, &a.name, left - queue).min(left - queue)),
+                    _ => Some(queue),
+                };
                 let alone = shown.iter().filter(|a| a.rows == (*y, y + 1));
-                let needs = alone.filter_map(|a| Some((room.rows)(a.pane?, &a.name, left)));
-                Constraint::Length(needs.max().unwrap_or(0).min(left))
+                Constraint::Length(alone.filter_map(needs).max().unwrap_or(0))
             }
         };
         let down = Layout::vertical(rows.iter().map(height))
@@ -483,7 +488,7 @@ mod tests {
             cell: Size::new(1, 2),
             hidden: &hidden.iter().map(|n| n.to_string()).collect(),
             cursor: Some(cursor),
-            rows: &|_, _, view| 6.min(view / 2),
+            rows: &|_, _, room| 6.min(room),
         };
         let placed = views.place("main", &room);
         placed.0.into_iter().map(|spot| (spot.pane, spot.area)).collect()
@@ -540,6 +545,18 @@ mod tests {
         // Rows of a set height come first.
         let v = views("[main]\nrows = \"1fr 3 fit\"\ndraw = \"\"\"\nrecords\n.\nqueue\"\"\"").unwrap();
         assert_eq!(place(&v, (50, 11), &[], Pane::Records)[1].1, Rect::new(0, 7, 50, 4));
+        // The records leave it what it needs, as long as it is there.
+        let v = views("[main]\nrows = \"fit 1fr\"\ndraw = \"\"\"\nrecords\nqueue\"\"\"").unwrap();
+        for (hidden, rows) in [(&[][..], 14), (&["queue"], 20)] {
+            let room = Room {
+                area: Rect::new(0, 0, 80, 20),
+                cell: Size::new(1, 2),
+                hidden: &hidden.iter().map(|name| name.to_string()).collect(),
+                cursor: None,
+                rows: &|pane, _, room| if pane == Pane::Queue { 6 } else { room },
+            };
+            assert_eq!(v.place("main", &room).area(Pane::Records).unwrap().height, rows);
+        }
         let error = error("[a]\nrows = \"1fr fit\"\ndraw = \"\"\"\nqueue\nindex\"\"\"");
         assert!(error.contains("a row can only fit the queue or the records"), "{error}");
     }

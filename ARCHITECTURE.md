@@ -25,7 +25,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, what was added by hand, and what comes next as the screen shows it.
 - `library.rs`: songs, their sorting, the scan and its cache.
 - `cover.rs`: the cover of a song, the colours in it, and what is made from both: sleeves, and the scene behind everything. `gallery.rs`: makes them in the background, the first on screen first, and keeps them while there is room.
-- `pictures.rs`: brings pictures to the terminal. Each is sent once in a file and then only placed. Without kitty's protocol, cells are painted instead, two pixels each.
+- `pictures.rs`: brings pictures to the terminal. Each is sent once in a file and then only placed. Without kitty's protocol, or when the terminal leaves the files unread, cells are painted instead, two pixels each.
 - `app.rs`: what each key, click and message does.
 - `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/stage.rs` has the title and the wave, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.

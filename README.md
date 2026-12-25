@@ -8,7 +8,7 @@ mutty ~/Downloads/live
 mutty song.flac other.mp3
 ```
 
-It plays what mpv plays, without a gap between songs. mutty is developed on Linux for kitty, which can lay pictures under the text and write large letters. In other terminals covers are painted with coloured cells.
+It plays what mpv plays, without a gap between songs. mutty is developed on Linux for kitty, which can lay pictures under the text and write large letters. In other terminals, in tmux and over SSH covers are painted with coloured cells.
 
 ## Install
 

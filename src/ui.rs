@@ -30,6 +30,7 @@ use crate::gallery::{Cut, Gallery, Want};
 use crate::layout::Pane;
 use crate::library::Song;
 use crate::pictures::{Layer, Part, Pictures};
+use crate::term::Session;
 use crate::text::{clock, width};
 use canvas::{Canvas, Cells};
 
@@ -70,7 +71,7 @@ impl Colors {
     fn accent(&self, record: Tint) -> Color {
         match self.accent {
             Paint::Fixed(color) => color,
-            Paint::Cover => record.accent(),
+            Paint::Cover => record.accent(is_light(self.ground())),
         }
     }
 
@@ -110,12 +111,19 @@ impl Colors {
     /// The row the keys act on. Without a colour to paint with, the terminal's
     /// own two change places.
     fn cursor(&self) -> Style {
-        let is_light = |r, g, b| u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 1280;
         match self.cursor {
-            Color::Rgb(r, g, b) if is_light(r, g, b) => Style::new().fg(Color::Black).bg(self.cursor),
+            color if is_light(color) => Style::new().fg(Color::Black).bg(color),
             Color::Reset => Style::new().add_modifier(Modifier::REVERSED),
             _ => Style::new().fg(self.bright).bg(self.cursor),
         }
+    }
+}
+
+/// Whether dark letters are the ones to read on it.
+fn is_light(color: Color) -> bool {
+    match color {
+        Color::Rgb(r, g, b) => u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 1280,
+        _ => false,
     }
 }
 
@@ -136,12 +144,11 @@ fn bold(style: impl Into<Style>) -> Style {
     style.into().add_modifier(Modifier::BOLD)
 }
 
-/// How many rows a list needs where the lists have so many to share.
+/// How many rows a list needs where it can have so many.
 pub fn rows(app: &App, pane: Pane, name: &str, room: u16) -> u16 {
-    let queue = next::rows(&app.queue).min(room / 2);
     match pane {
-        Pane::Records => records::rows(app, app.settings.pane(name), room - queue),
-        _ => queue,
+        Pane::Records => records::rows(app, app.settings.pane(name), room),
+        _ => next::rows(&app.queue),
     }
 }
 
@@ -221,6 +228,7 @@ impl Screen {
             app.playback.is_running().then(second),
             self.wave.next_change(app),
             self.rest,
+            self.pictures.next_change(),
             app.message_left(),
         ]
         .into_iter()
@@ -228,8 +236,9 @@ impl Screen {
         .min()
     }
 
-    /// Bring the pictures to where the last drawing wants them.
-    pub fn hang(&mut self, out: &mut impl io::Write) -> io::Result<()> {
+    /// Bring the pictures to where the last drawing wants them, or tell why that
+    /// cannot be.
+    pub fn hang(&mut self, out: &mut impl io::Write) -> io::Result<Option<String>> {
         self.pictures.hang(out)
     }
 
@@ -254,6 +263,9 @@ impl Screen {
             self.pictures.forget();
         }
         self.pictures.set_way(app.settings.pictures);
+        if let Some(cell) = Session::cell() {
+            self.pictures.measure(cell);
+        }
         app.cell = self.pictures.cell();
         app.screen = area;
         app.placed = app.place(app.tab, &app.hidden, Some(app.focus));

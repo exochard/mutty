@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture};
 use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, window_size};
+use ratatui::layout::Size;
 use ratatui::style::Color;
 
 static TAKEN: AtomicBool = AtomicBool::new(false);
@@ -91,6 +92,16 @@ impl Session {
             out.write_all(UNPAINT)?;
         }
         out.flush()
+    }
+
+    /// Pixels of a cell, going by the size of the window.
+    pub fn cell() -> Option<Size> {
+        let window = window_size().ok()?;
+        let cell = Size {
+            width: window.width.checked_div(window.columns)?,
+            height: window.height.checked_div(window.rows)?,
+        };
+        Some(cell).filter(|cell| cell.width > 0 && cell.height > 0)
     }
 
     /// Hand the terminal to the shell and stop until it hands it back.

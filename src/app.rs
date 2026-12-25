@@ -218,8 +218,8 @@ pub struct App {
     pub hits: Vec<(Rect, Hit)>,
     /// The row under the cursor, and where the name in it begins.
     pub row: Option<(Rect, u16)>,
-    /// Where a row was clicked last, and when.
-    clicked: Option<(Position, Instant)>,
+    /// Where and when a row was clicked last, and which one.
+    clicked: Option<(Position, Instant, Hit)>,
 }
 
 /// What a change to the queue did to the music, and so what undoing it does.
@@ -354,7 +354,7 @@ impl App {
         });
     }
 
-    fn complain(&mut self, text: impl Into<String>) {
+    pub fn complain(&mut self, text: impl Into<String>) {
         self.message = Some(Message {
             text: text.into(),
             is_error: true,
@@ -684,10 +684,10 @@ impl App {
 
     /// The part of what comes next that the cursor is on.
     pub fn coming_at(&self) -> Option<Coming> {
-        let mut parts = self.queue.coming();
+        let parts = self.queue.coming();
         let place = self.queue.place(self.queue_at);
-        let here = place.and_then(|place| parts.iter().position(|part| part.songs.contains(&place)));
-        (!parts.is_empty()).then(|| parts.swap_remove(here.unwrap_or(0)))
+        let here = place.and_then(|place| parts.iter().find(|part| part.songs.contains(&place)));
+        here.or(parts.first()).cloned()
     }
 
     /// Put the cursor of the queue on the part with this place, or on the last.
@@ -1411,11 +1411,19 @@ impl App {
                 Some((_, hit)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
                     // The first click may have moved the page. The second is
                     // meant for the row that the first one chose.
-                    let before = self.clicked.replace((at, Instant::now()));
-                    let again = before.is_some_and(|(place, when)| place == at && when.elapsed() < DOUBLE);
-                    match self.row_here().filter(|_| again) {
-                        Some(row) => self.click(row),
-                        None => self.click(hit),
+                    let before = self.clicked.replace((at, Instant::now(), hit));
+                    let again = before.filter(|(place, when, _)| *place == at && when.elapsed() < DOUBLE);
+                    match again {
+                        Some((_, _, row)) => {
+                            self.clicked = None;
+                            self.go_to_row(row);
+                            let is_found = matches!(row, Hit::Found(_));
+                            self.end_search(is_found);
+                            if !is_found {
+                                self.play(Scope::Chosen);
+                            }
+                        }
+                        None => self.go_to_row(hit),
                     }
                 }
                 _ => {}
@@ -1436,6 +1444,8 @@ impl App {
                     .find(|spot| spot.area.contains(at))
                     .map(|spot| spot.pane);
                 match below {
+                    // A search has the cursor until it ends.
+                    Some(pane) if self.browser.search.is_some() && pane != Pane::Records => {}
                     Some(pane) => {
                         self.focus = pane;
                         self.step(by);
@@ -1448,37 +1458,13 @@ impl App {
         Next::Go
     }
 
-    /// The row under the cursor, by what a click on it means.
-    fn row_here(&self) -> Option<Hit> {
-        if let Some(search) = &self.browser.search {
-            return Some(Hit::Found(search.at));
-        }
-        match self.focus {
-            Pane::Index if self.at_places => Some(Hit::Place(self.browser.open_place())),
-            Pane::Index => Some(Hit::Record(self.browser.open_record())),
-            Pane::Records => Some(Hit::Song(self.browser.at())),
-            Pane::Queue => {
-                let part = self.coming_at()?;
-                self.queue.id(part.songs.start).map(Hit::Queued)
-            }
-            _ => None,
-        }
-    }
-
-    /// The first click puts the cursor there, the second plays.
-    fn click(&mut self, hit: Hit) {
-        if self.row_here() != Some(hit) {
-            return self.go_to_row(hit);
-        }
-        self.help = None;
-        match hit {
-            Hit::Found(_) => self.end_search(true),
-            _ => self.play(Scope::Chosen),
-        }
-    }
-
+    /// Put the cursor on a row. One outside of what a search has found ends the
+    /// search, except for a place, which is searched next.
     fn go_to_row(&mut self, hit: Hit) {
         self.help = None;
+        if matches!(hit, Hit::Record(_) | Hit::Song(_) | Hit::Queued(_)) {
+            self.end_search(false);
+        }
         self.focus = match hit {
             Hit::Found(row) => {
                 if let Some(search) = &mut self.browser.search {
@@ -1495,8 +1481,6 @@ impl App {
                 Pane::Index
             }
             Hit::Song(song) => {
-                // The record of a song that was found closes the search.
-                self.end_search(false);
                 self.browser.go_to(song);
                 Pane::Records
             }

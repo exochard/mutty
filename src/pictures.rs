@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use image::{Rgba, RgbaImage};
 use ratatui::buffer::Buffer;
@@ -17,6 +18,8 @@ use serde::Deserialize;
 const UNDER_GROUNDS: i32 = -1_073_741_824;
 /// A cell that is painted has one pixel above another.
 const PAINTED: Size = Size { width: 1, height: 2 };
+/// A terminal that has not read a picture by then never will.
+const READ_WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -65,15 +68,20 @@ struct Sent {
 pub struct Pictures {
     can_place: bool,
     way: Way,
+    /// What was wrong with the last one, and none has been placed since.
+    has_failed: bool,
     /// Pixels of a cell as the terminal has them.
     cell: Size,
+    /// The same as the window's size has it, which is not quite as exact.
+    measured: Option<Size>,
     sent: Vec<Sent>,
     last_id: u32,
     wanted: Vec<(Arc<RgbaImage>, Place)>,
     /// What lies where, by the number of the picture and how many times it had
     /// been placed before.
     placed: HashMap<(u32, u32), Place>,
-    files: Vec<PathBuf>,
+    /// Those the terminal has yet to read, and since when.
+    files: Vec<(PathBuf, Instant)>,
     is_lost: bool,
     /// Half black, as large as the largest sleeve it had to cover.
     shade: Option<Arc<RgbaImage>>,
@@ -89,7 +97,9 @@ impl Pictures {
             // and tmux keeps the text for itself.
             can_place: can_place && ["SSH_CONNECTION", "TMUX"].iter().all(|v| std::env::var_os(v).is_none()),
             way: Way::Auto,
+            has_failed: false,
             cell,
+            measured: None,
             sent: Vec::new(),
             last_id: 0,
             wanted: Vec::new(),
@@ -102,15 +112,31 @@ impl Pictures {
     }
 
     pub fn set_way(&mut self, way: Way) {
-        self.way = way;
+        if std::mem::replace(&mut self.way, way) != way {
+            self.has_failed = false;
+        }
+    }
+
+    /// Letters that change their size take the pictures along.
+    pub fn measure(&mut self, cell: Size) {
+        if self.measured.replace(cell).is_some_and(|before| before != cell) {
+            self.cell = cell;
+        }
     }
 
     pub fn are_placed(&self) -> bool {
-        match self.way {
-            Way::Auto => self.can_place,
-            Way::Kitty => true,
-            Way::Blocks => false,
-        }
+        !self.has_failed
+            && match self.way {
+                Way::Auto => self.can_place,
+                Way::Kitty => true,
+                Way::Blocks => false,
+            }
+    }
+
+    /// How long until a picture should have been read.
+    pub fn next_change(&self) -> Option<Duration> {
+        let (_, since) = self.files.first()?;
+        Some(READ_WITHIN.saturating_sub(since.elapsed()))
     }
 
     /// Width and height of a cell in the pixels of a picture.
@@ -200,8 +226,14 @@ impl Pictures {
     }
 
     /// Bring the terminal from what the last drawing had to what this one wants.
-    pub fn hang(&mut self, out: &mut impl Write) -> io::Result<()> {
+    /// If it cannot have a picture, all are painted from the next drawing on, and
+    /// this is why.
+    pub fn hang(&mut self, out: &mut impl Write) -> io::Result<Option<String>> {
         self.painted.clear();
+        self.files.retain(|(file, _)| file.exists());
+        if self.next_change().is_some_and(|left| left.is_zero()) {
+            return self.give_up(out, "the terminal does not read pictures");
+        }
         let mut orders = Vec::new();
         if std::mem::take(&mut self.is_lost) && !self.sent.is_empty() {
             orders.extend(b"\x1b_Ga=d,d=A,q=2\x1b\\");
@@ -213,7 +245,10 @@ impl Pictures {
             let known = self.sent.iter().find(|sent| sent.image.as_ptr() == Arc::as_ptr(&image));
             let id = match known {
                 Some(sent) => sent.id,
-                None => self.send(&mut orders, &image)?,
+                None => match self.send(&mut orders, &image) {
+                    Ok(id) => id,
+                    Err(why) => return self.give_up(out, &why.to_string()),
+                },
             };
             let turn = (1..).find(|turn| !placed.contains_key(&(id, *turn))).unwrap_or(1);
             if self.placed.get(&(id, turn)) != Some(&place) {
@@ -233,13 +268,32 @@ impl Pictures {
             is_kept
         });
         if orders.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Placing a picture moves the cursor.
         out.write_all(b"\x1b7")?;
         out.write_all(&orders)?;
         out.write_all(b"\x1b8")?;
-        out.flush()
+        out.flush()?;
+        Ok(None)
+    }
+
+    fn give_up(&mut self, out: &mut impl Write, why: &str) -> io::Result<Option<String>> {
+        self.has_failed = true;
+        self.wanted.clear();
+        self.sent.clear();
+        self.placed.clear();
+        self.remove_files();
+        out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\")?;
+        out.flush()?;
+        Ok(Some(format!("Covers are painted with cells: {why}")))
+    }
+
+    /// Those that a terminal never read.
+    fn remove_files(&mut self) {
+        for (file, _) in self.files.drain(..) {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     /// The terminal has dropped its pictures, or is about to: start over.
@@ -249,28 +303,30 @@ impl Pictures {
 
     /// Hand a picture over in a file, which the terminal deletes.
     fn send(&mut self, orders: &mut Vec<u8>, image: &Arc<RgbaImage>) -> io::Result<u32> {
-        self.last_id += 1;
-        let id = self.last_id;
         let memory = PathBuf::from("/dev/shm");
         let folder = if memory.is_dir() { memory } else { std::env::temp_dir() };
-        // kitty asks for this word in the name of a file that it may delete.
-        let file = folder.join(format!("tty-graphics-protocol-mutty-{}-{id}", std::process::id()));
-        self.files.retain(|file| file.exists());
         let mut options = std::fs::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options
-            .write(true)
-            .create_new(true)
-            .open(&file)?
-            .write_all(image.as_raw())?;
+        std::os::unix::fs::OpenOptionsExt::mode(options.write(true).create_new(true), 0o600);
+        let (id, path, mut file) = loop {
+            self.last_id += 1;
+            let id = self.last_id;
+            // kitty asks for these words in the name of a file that it may delete.
+            let path = folder.join(format!("tty-graphics-protocol-mutty-{}-{id}", std::process::id()));
+            match options.open(&path) {
+                // Left there by a program that had our number before.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                file => break (id, path, file?),
+            }
+        };
+        self.files.push((path.clone(), Instant::now()));
+        file.write_all(image.as_raw())?;
         write!(
             orders,
             "\x1b_Ga=t,t=t,f=32,i={id},s={},v={},q=2;{}\x1b\\",
             image.width(),
             image.height(),
-            base64(file.as_os_str().as_encoded_bytes())
+            base64(path.as_os_str().as_encoded_bytes())
         )?;
-        self.files.push(file);
         self.sent.push(Sent {
             image: Arc::downgrade(image),
             id,
@@ -281,10 +337,7 @@ impl Pictures {
 
 impl Drop for Pictures {
     fn drop(&mut self) {
-        // A terminal that never read them leaves them behind.
-        for file in &self.files {
-            let _ = std::fs::remove_file(file);
-        }
+        self.remove_files();
     }
 }
 
@@ -382,10 +435,10 @@ mod tests {
         let part = whole(&image);
         p.lay(&mut buffer, &image, (1, 1), part, Layer::Sleeve);
         let first = hung(&mut p);
-        assert!(
-            first.contains("a=t,t=t") && first.contains("\x1b[2;2H\x1b_Ga=p,i=1,p=1"),
-            "{first:?}"
-        );
+        // Other tests may have taken the first numbers.
+        let id = p.last_id;
+        let place = format!("\x1b[2;2H\x1b_Ga=p,i={id},p=1");
+        assert!(first.contains("a=t,t=t") && first.contains(&place), "{first:?}");
         p.lay(&mut buffer, &image, (1, 1), part, Layer::Sleeve);
         assert_eq!(hung(&mut p), "");
         // The same one twice, and one of them somewhere else.
@@ -396,13 +449,56 @@ mod tests {
             !moved.contains("a=t") && moved.contains("p=1,") && moved.contains("p=2,"),
             "{moved:?}"
         );
-        assert!(hung(&mut p).contains("a=d,d=i,i=1,p=2"));
+        assert!(hung(&mut p).contains(&format!("a=d,d=i,i={id},p=2")));
         drop(image);
-        assert!(hung(&mut p).contains("a=d,d=I,i=1"));
-        let files = p.files.clone();
-        assert!(files.iter().all(|f| f.exists()));
+        assert!(hung(&mut p).contains(&format!("a=d,d=I,i={id}")));
+        let files: Vec<PathBuf> = p.files.iter().map(|(file, _)| file.clone()).collect();
+        assert!(!files.is_empty() && files.iter().all(|f| f.exists()));
         drop(p);
         assert!(!files.iter().any(|f| f.exists()));
+    }
+
+    #[test]
+    fn a_terminal_that_lost_its_pictures_gets_them_again() {
+        let (mut p, mut buffer) = pictures(Way::Kitty);
+        let image = Arc::new(RgbaImage::new(20, 20));
+        for (lost, is_sent) in [(false, true), (true, true), (false, false)] {
+            if lost {
+                p.forget();
+            }
+            p.lay(&mut buffer, &image, (1, 1), whole(&image), Layer::Sleeve);
+            let orders = hung(&mut p);
+            assert_eq!(orders.contains("a=d,d=A"), lost, "{orders:?}");
+            assert_eq!(orders.contains("a=t"), is_sent, "{orders:?}");
+        }
+    }
+
+    #[test]
+    fn pictures_nobody_reads_are_painted() {
+        let (mut p, mut buffer) = pictures(Way::Kitty);
+        let image = Arc::new(RgbaImage::new(20, 20));
+        p.lay(&mut buffer, &image, (1, 1), whole(&image), Layer::Sleeve);
+        hung(&mut p);
+        let (file, since) = p.files[0].clone();
+        assert!(file.exists() && p.next_change().is_some());
+        p.files[0].1 = since.checked_sub(READ_WITHIN).unwrap();
+        let why = p.hang(&mut Vec::new()).unwrap();
+        assert!(why.is_some_and(|why| why.contains("does not read")));
+        assert!(!p.are_placed() && !file.exists() && p.next_change().is_none());
+        // Asked for another way, it tries again.
+        p.set_way(Way::Blocks);
+        p.set_way(Way::Kitty);
+        assert!(p.are_placed());
+    }
+
+    #[test]
+    fn pictures_follow_the_size_of_the_letters() {
+        let mut p = pictures(Way::Kitty).0;
+        // The window's size may not divide evenly; only a change of it counts.
+        for (measured, cell) in [((9, 20), (10, 20)), ((9, 20), (10, 20)), ((14, 30), (14, 30))] {
+            p.measure(measured.into());
+            assert_eq!(p.cell(), cell.into());
+        }
     }
 
     #[test]

@@ -44,6 +44,8 @@ struct State {
     wanted: Vec<Want>,
     /// Records whose cover is being read.
     at_work: HashSet<String>,
+    /// Counts how often everything was forgotten. What was begun before is old.
+    round: u64,
     time: u64,
 }
 
@@ -115,6 +117,7 @@ impl Gallery {
     /// Read every cover again.
     pub fn forget(&self) {
         let mut state = self.0.state();
+        state.round += 1;
         state.tints.clear();
         state.made.clear();
     }
@@ -148,14 +151,14 @@ impl State {
         let mut ages: Vec<(u64, usize)> = all.map(|made| (made.asked, size(made))).collect();
         ages.sort_unstable_by_key(|(asked, _)| std::cmp::Reverse(*asked));
         let mut room = ROOM;
-        let too_old = ages.into_iter().find(|(_, size)| {
+        let too_much = ages.into_iter().find(|(_, size)| {
             let fits = room.checked_sub(*size);
             room = fits.unwrap_or(0);
             fits.is_none()
         });
-        if let Some((oldest, _)) = too_old.filter(|(asked, _)| *asked < self.time) {
+        if let Some((oldest, _)) = too_much {
             for cuts in self.made.values_mut() {
-                cuts.retain(|_, made| made.asked > oldest);
+                cuts.retain(|_, made| made.asked > oldest || made.asked == self.time);
             }
         }
     }
@@ -173,12 +176,15 @@ impl Shared {
                 state = self.news.wait(state).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
+            let round = state.round;
             drop(state);
             let record = &wants[0].record;
             let cover = Cover::of(&wants[0].song);
             {
                 let mut state = self.state();
-                state.tints.insert(record.clone(), cover.tint);
+                if state.round == round {
+                    state.tints.insert(record.clone(), cover.tint);
+                }
             }
             for cut in wants.iter().filter_map(|want| want.cut) {
                 let image = match &cut {
@@ -186,6 +192,9 @@ impl Shared {
                     Cut::Scene(scene) => cover.scene(scene),
                 };
                 let mut state = self.state();
+                if state.round != round {
+                    break;
+                }
                 let made = Made {
                     image: Arc::new(image),
                     asked: state.time,
@@ -255,10 +264,11 @@ mod tests {
         let mut left: Vec<u64> = state.made["a"].values().map(|m| m.asked).collect();
         left.sort();
         assert_eq!(left, [2, 3, 4, 5, 6, 9]);
-        // Too much of it at once stays all the same.
-        state.made.insert("a".into(), cuts([9; 7]).collect());
+        // Too much of it at once stays all the same, and nothing else does.
+        state.made.insert("a".into(), cuts([9, 9, 9, 9, 9, 9, 8]).collect());
+        state.made.insert("b".into(), cuts([9, 7, 6, 5, 4, 3, 2]).collect());
         state.tidy();
-        assert_eq!(state.made["a"].len(), 7);
+        assert_eq!((state.made["a"].len(), state.made["b"].len()), (6, 1));
     }
 
     #[test]

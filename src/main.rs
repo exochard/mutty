@@ -137,7 +137,8 @@ fn ask_terminal() -> Result<Picker, ratatui_image::errors::Errors> {
 }
 
 fn has_large_text(picker: &Picker) -> bool {
-    picker.capabilities().contains(&Capability::TextSizingProtocol)
+    // tmux passes the question on, but not the large letters.
+    std::env::var_os("TMUX").is_none() && picker.capabilities().contains(&Capability::TextSizingProtocol)
 }
 
 fn pictures(picker: &Picker) -> Pictures {
@@ -183,6 +184,8 @@ fn start(paths: &[PathBuf]) -> Result<Start> {
 }
 
 fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
+    // Looked at before it is read, so no change in between goes unseen.
+    let seen = stamp(&source.path);
     let settings = source.load()?;
     let start = start(paths)?;
     let (tx, rx) = channel();
@@ -197,7 +200,7 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     let screen = ui::Screen::new(pictures(&picker), gallery);
     let session = term::Session::enter(settings.mouse)?;
     read_input(tx.clone())?;
-    watch_settings(source.path.clone(), tx.clone())?;
+    watch_settings(source.path.clone(), seen, tx.clone())?;
 
     let mut app = App::new(settings, source, start.here, engine, has_large_text(&picker), tx);
     if !start.files.is_empty() {
@@ -228,8 +231,12 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
         session.mouse(app.settings.mouse)?;
         execute!(stdout(), BeginSynchronizedUpdate)?;
         terminal.draw(|frame| screen.draw(frame, app))?;
-        screen.hang(&mut stdout())?;
+        let trouble = screen.hang(&mut stdout())?;
         execute!(stdout(), EndSynchronizedUpdate)?;
+        if let Some(why) = trouble {
+            app.complain(why);
+            continue;
+        }
 
         let until = screen.next_change(app).map(|wait| Instant::now() + wait);
         let first = match until {
@@ -287,17 +294,20 @@ fn watch_signals(tx: Sender<Msg>) -> Result<()> {
     Ok(())
 }
 
+/// What tells one state of a file from another.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = path.metadata().ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 /// Say so whenever the settings file changes, appears or goes away.
-fn watch_settings(path: PathBuf, tx: Sender<Msg>) -> Result<()> {
-    let stamp = move || -> Option<(SystemTime, u64)> {
-        let meta = path.metadata().ok()?;
-        Some((meta.modified().ok()?, meta.len()))
-    };
-    let mut seen = stamp();
+fn watch_settings(path: PathBuf, mut seen: Stamp, tx: Sender<Msg>) -> Result<()> {
     std::thread::Builder::new().name("settings".into()).spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(300));
-            let now = stamp();
+            let now = stamp(&path);
             if now != seen && tx.send(Msg::Settings).is_err() {
                 return;
             }

@@ -1,5 +1,6 @@
 //! What plays, in which order.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
@@ -61,9 +62,17 @@ pub struct Queue {
     numbers: u32,
     pub shuffled: bool,
     pub repeat: Repeat,
+    /// What `coming` tells, until something changes.
+    coming: OnceCell<Vec<Coming>>,
 }
 
 impl Queue {
+    /// The entries, for something that changes them.
+    fn change(&mut self) -> &mut Vec<Entry> {
+        self.coming.take();
+        &mut self.entries
+    }
+
     /// Take over what has been read about songs since they were queued.
     pub fn renew(&mut self, songs: &[Arc<Song>]) {
         if self.entries.is_empty() {
@@ -71,7 +80,7 @@ impl Queue {
         }
         let read = songs.iter().filter(|s| s.secs > 0.0);
         let read: HashMap<&Path, &Arc<Song>> = read.map(|s| (s.path.as_path(), s)).collect();
-        for entry in &mut self.entries {
+        for entry in self.change() {
             if let Some(song) = read.get(entry.song.path.as_path()) {
                 entry.song = Arc::clone(song);
             }
@@ -133,7 +142,7 @@ impl Queue {
 
     /// The added songs step aside while the list is changed.
     fn take_added(&mut self) -> Vec<Entry> {
-        self.entries.extract_if(.., |entry| entry.is_added).collect()
+        self.change().extract_if(.., |entry| entry.is_added).collect()
     }
 
     /// Put songs in as added ones, first or last of those, and tell which of
@@ -144,7 +153,7 @@ impl Queue {
         }
         let behind = if first { 0 } else { self.added().len() };
         let place = self.ahead() + behind;
-        self.entries.splice(place..place, songs);
+        self.change().splice(place..place, songs);
         behind + 1
     }
 
@@ -183,7 +192,7 @@ impl Queue {
 
     /// Make a part of what comes next one of the added ones, or move it there.
     pub fn bring(&mut self, part: Coming, first: bool) -> usize {
-        let mut songs: Vec<Entry> = self.entries.drain(part.songs).collect();
+        let mut songs: Vec<Entry> = self.change().drain(part.songs).collect();
         if part.is_record && !part.is_added {
             let piece = self.number();
             songs.iter_mut().for_each(|entry| entry.piece = piece);
@@ -192,19 +201,25 @@ impl Queue {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.change().clear();
         self.at = None;
     }
 
     /// Take out all that is still to come: whether there was something.
     pub fn clear_coming(&mut self) -> bool {
         let from = self.ahead();
-        self.entries.drain(from..).len() > 0
+        self.change().drain(from..).len() > 0
     }
 
     /// What comes next: what was added, the rest of the record that plays song
     /// by song, then record by record.
-    pub fn coming(&self) -> Vec<Coming> {
+    pub fn coming(&self) -> &[Coming] {
+        let coming = self.coming.get_or_init(|| self.parts());
+        debug_assert_eq!(*coming, self.parts());
+        coming
+    }
+
+    fn parts(&self) -> Vec<Coming> {
         let mut parts = Vec::new();
         let mut start = self.ahead();
         let list = start + self.added().len();
@@ -238,7 +253,7 @@ impl Queue {
     /// Take songs out that are still to come.
     pub fn remove(&mut self, songs: Range<usize>) {
         if songs.start >= self.ahead() && songs.end <= self.entries.len() {
-            self.entries.drain(songs);
+            self.change().drain(songs);
         }
     }
 
@@ -248,7 +263,7 @@ impl Queue {
         let paths: HashSet<&Path> = songs.iter().map(|song| song.path.as_path()).collect();
         let goes = |entry: &mut Entry| (entry.is_added || !only_added) && paths.contains(entry.song.path.as_path());
         let from = self.ahead();
-        self.entries.extract_if(from.., goes).count()
+        self.change().extract_if(from.., goes).count()
     }
 
     /// Let a part of what comes next change places with the one before or after
@@ -260,22 +275,22 @@ impl Queue {
             Step::Next => Some((here, here.checked_add(1).filter(|i| *i < parts.len())?)),
             Step::Previous => Some((here.checked_sub(1)?, here)),
         });
-        let Some((first, second)) = pair.map(|(a, b)| (&parts[a], &parts[b])) else {
+        let Some((first, second)) = pair.map(|(a, b)| (parts[a].clone(), parts[b].clone())) else {
             return;
         };
         if first.is_added && !second.is_added {
             let piece = if second.is_record { self.number() } else { 0 };
-            for entry in &mut self.entries[second.songs.clone()] {
+            for entry in &mut self.change()[second.songs.clone()] {
                 (entry.is_added, entry.piece) = (true, piece);
             }
         }
-        self.entries[first.songs.start..second.songs.end].rotate_left(first.songs.len());
+        self.change()[first.songs.start..second.songs.end].rotate_left(first.songs.len());
     }
 
     /// Go on from another place. What was added still comes next.
     pub fn jump(&mut self, to: usize) {
         let before = self.at.map_or(0, |at| self.entries[at].turn);
-        let Some(entry) = self.entries.get_mut(to) else {
+        let Some(entry) = self.change().get_mut(to) else {
             return;
         };
         if std::mem::take(&mut entry.is_added) {
@@ -442,8 +457,8 @@ mod tests {
         let q = records();
         let parts: Vec<_> = q
             .coming()
-            .into_iter()
-            .map(|part| (part.songs, part.is_record, part.is_added))
+            .iter()
+            .map(|part| (part.songs.clone(), part.is_record, part.is_added))
             .collect();
         let list = [
             (1..2, false, false),
@@ -519,8 +534,8 @@ mod tests {
         q.add([on("d", 9)], false, false);
         let parts = |q: &Queue| {
             q.coming()
-                .into_iter()
-                .map(|p| (p.songs, p.is_added))
+                .iter()
+                .map(|p| (p.songs.clone(), p.is_added))
                 .collect::<Vec<_>>()
         };
         assert_eq!(parts(&q)[..3], [(1..3, true), (3..4, true), (4..5, false)]);
@@ -534,11 +549,8 @@ mod tests {
             (vec![1, 9, 2, 7, 8], vec![9, 2, 7, 8])
         );
         // A record of the list is brought to the front.
-        let record = q
-            .coming()
-            .into_iter()
-            .find(|part| q.song(part.songs.start).unwrap().no == 4);
-        assert_eq!(q.bring(record.unwrap(), true), 1);
+        let record = q.coming().iter().find(|part| q.song(part.songs.start).unwrap().no == 4);
+        assert_eq!(q.bring(record.unwrap().clone(), true), 1);
         assert_eq!(
             (order(&q), parts(&q)[0].clone()),
             (vec![1, 4, 5, 9, 2, 7, 8, 3, 6], (1..3, true))

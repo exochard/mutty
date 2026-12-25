@@ -20,13 +20,16 @@ const RECORD: u16 = 3;
 const NAMES: u16 = 9;
 /// Cells at the end for how long something is.
 const TIME: u16 = 9;
+/// Cells of the line for each piece with a colour of its own. What is left over
+/// is one more piece, so no cover is read that nobody would see.
+const PIECE: usize = 3;
 
 /// Where each part stands, in rows from the first.
 struct Places {
-    parts: Vec<u16>,
+    parts: Vec<i32>,
     /// The name of the record that plays, above what is left of it.
-    name: Option<u16>,
-    rows: u16,
+    name: Option<i32>,
+    rows: i32,
 }
 
 impl Places {
@@ -42,18 +45,18 @@ impl Places {
             let is_apart = part.is_record || begins || parts[i.saturating_sub(1)].is_record;
             if !is_left && let Some(name) = places.name {
                 // Beside its sleeve there are at least as many rows as that is high.
-                places.rows = places.rows.max(name + RECORD);
+                places.rows = places.rows.max(name + i32::from(RECORD));
             }
-            places.rows += u16::from(i > 0 && is_apart);
+            places.rows += i32::from(i > 0 && is_apart);
             if begins {
                 places.name = Some(places.rows);
                 places.rows += 1;
             }
             places.parts.push(places.rows);
-            places.rows = places.rows.saturating_add(if part.is_record { RECORD } else { 1 });
+            places.rows += i32::from(if part.is_record { RECORD } else { 1 });
         }
         if let Some(name) = places.name {
-            places.rows = places.rows.max(name + RECORD);
+            places.rows = places.rows.max(name + i32::from(RECORD));
         }
         places
     }
@@ -64,7 +67,8 @@ pub fn rows(queue: &Queue) -> u16 {
     if queue.len() == 0 {
         return 0;
     }
-    HEAD.saturating_add(Places::of(&queue.coming()).rows)
+    let rows = i32::from(HEAD) + Places::of(queue.coming()).rows;
+    rows.try_into().unwrap_or(u16::MAX)
 }
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
@@ -100,12 +104,14 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         .unwrap_or(0);
     // What is left of the record that plays is one piece of the line.
     let mut line: Vec<Stretch> = Vec::new();
+    let most = usize::from(at.width) / PIECE;
     let is_left = |part: &Coming| !part.is_added && !part.is_record;
     for (i, part) in parts.iter().enumerate() {
         let Some(first) = app.queue.song(part.songs.start) else {
             continue;
         };
-        let goes_on = is_left(part) && i.checked_sub(1).is_some_and(|before| is_left(&parts[before]));
+        let is_rest = line.len() > most;
+        let goes_on = is_rest || is_left(part) && i.checked_sub(1).is_some_and(|before| is_left(&parts[before]));
         let is_here = focused && i == here;
         match line.last_mut().filter(|_| goes_on) {
             Some(piece) => {
@@ -115,18 +121,19 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                 }
             }
             None => {
-                let accent = c.accent(first);
-                line.push(Stretch {
-                    secs: secs(part),
-                    color: if is_here { c.colors.bright } else { accent },
-                    lit: None,
-                });
+                let color = match line.len() < most {
+                    _ if is_here => c.colors.bright,
+                    true => c.accent(first),
+                    false => c.colors.line,
+                };
+                let secs = secs(part);
+                line.push(Stretch { secs, color, lit: None });
             }
         }
     }
     c.stretches(at, y + 1, app.settings.symbols.line, &line);
 
-    let places = Places::of(&parts);
+    let places = Places::of(parts);
     let first = y + i32::from(HEAD);
     let room = i32::from(area.bottom()) - first;
     if room < 1 {
@@ -134,8 +141,8 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     }
     // Left to itself it shows what is heard first.
     let here = if focused { here.min(last) } else { 0 };
-    let bottom = i32::from(places.parts[here]) + i32::from(if parts[here].is_record { RECORD } else { 1 });
-    let top = (bottom + 1 - room).min(i32::from(places.rows) - room).max(0);
+    let bottom = places.parts[here] + i32::from(if parts[here].is_record { RECORD } else { 1 });
+    let top = (bottom + 1 - room).min(places.rows - room).max(0);
     c.clip = Rect {
         y: first as u16,
         height: room as u16,
@@ -145,14 +152,14 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let plays_on = parts.iter().find(|part| !part.is_added && !part.is_record);
     let song = plays_on.and_then(|part| app.queue.song(part.songs.start));
     if let (Some(song), Some(name)) = (song, places.name) {
-        let y = first + i32::from(name) - top;
+        let y = first + name - top;
         c.sleeve(song, at.x, y, RECORD, false);
         c.text(names, y, title(&song.album), bold(c.colors.text));
     }
     let notes = Notes::of(app);
     let mut which = 1;
     for (i, (part, row)) in parts.iter().zip(places.parts).enumerate() {
-        let y = first + i32::from(row) - top;
+        let y = first + row - top;
         let added = part.is_added.then_some(which);
         which += part.songs.len();
         if y >= c.clip.bottom().into() {
@@ -230,7 +237,7 @@ impl Entry<'_> {
         let songs = || part.songs.clone().filter_map(|i| app.queue.song(i));
         if songs().all(|song| self.notes.is_marked(song)) {
             let place = Cells {
-                x: names.x - 2,
+                x: names.x.saturating_sub(2),
                 width: 1,
             };
             let look = if self.is_here { name } else { bold(c.colors.bright) };

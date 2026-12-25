@@ -11,7 +11,7 @@ use ratatui::style::{Color, Style};
 
 use super::canvas::{Canvas, Cells};
 use super::{blend, bold};
-use crate::analysis::{Analysis, MOMENTS};
+use crate::analysis::MOMENTS;
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
 use crate::pictures::{Layer, Part};
@@ -82,10 +82,9 @@ pub fn title(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
 
 /// Text from both sides. The left gives way when they do not fit.
 fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, size: u16, left: Filled, right: Filled) {
-    let long = |side: &Filled| side.iter().map(|(_, text)| width(text)).sum::<usize>() as u16;
     let all = |side: &Filled| side.iter().map(|(_, text)| text.as_str()).collect::<String>();
     let of_right = c.size_of(&all(&right), size, at.width);
-    let taken = long(&right) * of_right;
+    let taken = cells(&all(&right), of_right);
     let mut place = Cells {
         x: at.end().saturating_sub(taken).max(at.x),
         width: taken.min(at.width),
@@ -96,13 +95,18 @@ fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, size: u16, left: Filled, 
     for (look, text) in left {
         let style = styled(c, app, look);
         c.large(rest, y, &text, of_left, style);
-        rest = rest.within(width(&text) as u16 * of_left, 0);
+        rest = rest.within(cells(&text, of_left), 0);
     }
     for (look, text) in right {
         let style = styled(c, app, look);
         c.large(place, y, &text, of_right, style);
-        place = place.within(width(&text) as u16 * of_right, 0);
+        place = place.within(cells(&text, of_right), 0);
     }
+}
+
+/// How many cells a text takes in some size.
+fn cells(text: &str, size: u16) -> u16 {
+    (width(text) * usize::from(size)).min(u16::MAX.into()) as u16
 }
 
 fn styled(c: &Canvas, app: &App, look: Look) -> Style {
@@ -168,7 +172,10 @@ impl Wave {
         }
         let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_playing());
         let share = length.map(|length| (app.playback.position() / length).clamp(0.0, 1.0));
-        let levels = levels(app.analysis.as_deref(), app.length(), place.width.into());
+        let levels = match &app.analysis {
+            Some(analysis) => levels(&analysis.powers(), app.length(), place.width.into()),
+            None => levels(&[], app.length(), place.width.into()),
+        };
         // Stopped or paused, all of it is unlit.
         let lit = match app.playback.is_running() {
             true => c.colors.accent(c.colors.now),
@@ -248,15 +255,17 @@ fn pixel(color: Color) -> Rgba<u8> {
 
 /// How loud each of so many parts of a song is, from 0 for its quietest to 1.
 /// What has not been heard yet is as flat as silence.
-fn levels(analysis: Option<&Analysis>, length: f64, count: usize) -> Vec<f32> {
+fn levels(powers: &[f32], length: f64, count: usize) -> Vec<f32> {
     let mut levels = vec![0.0; count];
-    let Some(powers) = analysis.map(Analysis::powers).filter(|p| !p.is_empty()) else {
+    if powers.is_empty() {
         return levels;
-    };
+    }
     let all = ((length * MOMENTS as f64) as usize).max(powers.len()).max(1);
     let mean = |i: usize| {
         let from = i * all / count;
         let part = powers.get(from..((i + 1) * all / count).max(from + 1).min(powers.len()))?;
+        // The last one heard can end just where another begins.
+        let part = Some(part).filter(|part| !part.is_empty())?;
         Some((part.iter().sum::<f32>() / part.len() as f32).sqrt())
     };
     let heard: Vec<f32> = (0..count).map_while(mean).collect();
@@ -332,8 +341,22 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_is_half_heard_is_flat_where_it_goes_on() {
+        // It has been heard up to just where one of the parts begins.
+        for heard in 1..=20usize {
+            let powers: Vec<f32> = (0..heard).map(|i| (i % 3) as f32).collect();
+            let levels = levels(&powers, 20.0 / MOMENTS as f64, 10);
+            assert!(levels.iter().all(|level| (0.0..=1.0).contains(level)), "{levels:?}");
+            assert!(
+                levels[heard.div_ceil(2)..].iter().all(|level| *level == 0.0),
+                "{levels:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_song_nobody_has_heard_is_flat() {
-        assert_eq!(levels(None, 60.0, 3), [0.0; 3]);
-        assert!(levels(None, 0.0, 0).is_empty());
+        assert_eq!(levels(&[], 60.0, 3), [0.0; 3]);
+        assert!(levels(&[], 0.0, 0).is_empty());
     }
 }

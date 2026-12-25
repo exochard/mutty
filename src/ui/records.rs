@@ -56,7 +56,8 @@ impl Shape {
 
     /// Rows for a record with so many songs.
     fn height(&self, songs: usize) -> i32 {
-        i32::from(self.sleeve.max(self.songs + songs as u16) + 2 * self.pad)
+        let list = i32::from(self.songs) + songs as i32;
+        list.max(self.sleeve.into()) + 2 * i32::from(self.pad)
     }
 }
 
@@ -166,9 +167,10 @@ impl Record<'_> {
             return;
         };
         let height = shape.height(self.songs.len());
+        let all = height.try_into().unwrap_or(u16::MAX);
         let is_open = self.cursor.is_some();
         if is_open {
-            c.fill(at, y, height as u16, Style::new().bg(c.colors.sheet()));
+            c.fill(at, y, all, Style::new().bg(c.colors.sheet()));
         }
         let accent = c.accent(first);
         let top = y + i32::from(shape.pad);
@@ -206,7 +208,7 @@ impl Record<'_> {
             self.song(c, &columns, song, text, y, accent);
         }
         // What is left of it leads to its first song.
-        c.hit(at, y, height as u16, Hit::Song(self.songs.start));
+        c.hit(at, y, all, Hit::Song(self.songs.start));
     }
 
     /// What there is to say of all songs, each fact where the numbers of the
@@ -317,7 +319,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     // The edges are those of the records.
     let text = Cells::of(area).within(shape.side, shape.side);
     let ground = Cells {
-        x: text.x - 1,
+        x: text.x.saturating_sub(1),
         width: text.width + 2,
     };
     let top = i32::from(area.y);

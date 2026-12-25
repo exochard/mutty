@@ -146,23 +146,30 @@ impl Browser {
 
     /// Show another library and keep the cursor on its song.
     pub fn set_library(&mut self, library: Library) {
-        let kept = self.selected().map(|song| song.path.clone());
+        let kept = self.kept();
         self.first_songs = library.first_songs();
         self.library = library;
         for row in &mut self.places {
             row.songs = self.library.0.iter().filter(|l| row.place.holds(&l.song)).count();
         }
-        self.list(kept.as_deref());
+        self.list(&kept);
     }
 
     /// Open a place. The cursor stays on its song if that is there too.
     pub fn go_to_place(&mut self, place: usize) {
-        let kept = self.selected().map(|song| song.path.clone());
+        let kept = self.kept();
         self.open = place.min(self.places.len().saturating_sub(1));
-        self.list(kept.as_deref());
+        self.list(&kept);
     }
 
-    fn list(&mut self, kept: Option<&Path>) {
+    /// The songs that the two cursors are on: that of the records and that of
+    /// the search.
+    fn kept(&self) -> [Option<PathBuf>; 2] {
+        let found = self.search.as_ref().and_then(Search::hit);
+        [Some(self.at), found].map(|at| Some(self.song(at?)?.path.clone()))
+    }
+
+    fn list(&mut self, [kept, found]: &[Option<PathBuf>; 2]) {
         let everywhere = &Place::Everywhere;
         let place = self.places.get(self.open).map_or(everywhere, |row| &row.place);
         let all = 0..self.library.0.len();
@@ -178,8 +185,11 @@ impl Browser {
         if let Some(path) = kept {
             self.go_to_song(path);
         }
-        if let Some(search) = self.search.take() {
-            self.look_for(&search.text);
+        if let Some(before) = self.search.take() {
+            let mut search = self.search_for(&before.text);
+            let is_kept = |at: &usize| self.song(*at).map(|song| &song.path) == found.as_ref();
+            search.at = search.found.iter().position(is_kept).unwrap_or(0);
+            self.search = Some(search);
         }
     }
 
@@ -271,6 +281,10 @@ impl Browser {
 
     /// Search the open place.
     pub fn look_for(&mut self, text: &str) {
+        self.search = Some(self.search_for(text));
+    }
+
+    fn search_for(&self, text: &str) -> Search {
         let mut search = Search {
             text: text.to_string(),
             ..Search::default()
@@ -280,7 +294,7 @@ impl Browser {
             let all = 0..self.shown.len();
             search.found = all.filter(|&i| self.library.0[self.shown[i]].matches(&words)).collect();
         }
-        self.search = Some(search);
+        search
     }
 }
 
@@ -365,8 +379,13 @@ mod tests {
             path: "/a/9.mp3".into(),
             ..(*more[0]).clone()
         }));
+        // So does that of a search.
+        b.look_for("t");
+        b.search.as_mut().unwrap().at = 1;
         b.set_library(Library::new(more));
         assert_eq!((b.selected().unwrap().title.as_str(), b.at()), ("t1", 2));
+        let search = b.search.as_ref().unwrap();
+        assert_eq!((search.found.len(), search.hit()), (3, Some(2)));
     }
 
     #[test]

@@ -306,6 +306,13 @@ fn theme(name: &str, over: &Table) -> Result<Theme> {
         "cover" => Ok(Paint::Cover),
         name => color(key, name).map(Paint::Fixed),
     };
+    // The window beyond the cells can only be given a colour that is known.
+    let background = paint("background", &p.background)?;
+    ensure!(
+        matches!(background, Paint::Cover | Paint::Fixed(Color::Rgb(..) | Color::Reset)),
+        "colors.background: {:?} is not #rrggbb, \"cover\" or \"terminal\"",
+        p.background
+    );
     let text = color("text", &p.text)?;
     Ok(Theme {
         text,
@@ -319,7 +326,7 @@ fn theme(name: &str, over: &Table) -> Result<Theme> {
         cursor: color("cursor", &p.cursor)?,
         panel: color("panel", &p.panel)?,
         error: color("error", &p.error)?,
-        background: paint("background", &p.background)?,
+        background,
     })
 }
 
@@ -340,11 +347,26 @@ fn text_line(line: &str) -> Result<TextLine> {
     let sized = line
         .split_once("x ")
         .and_then(|(size, text)| Some((size.parse().ok()?, text)));
-    let (size, text) = sized.filter(|(size, _)| (1..=7).contains(size)).unwrap_or((1, line));
+    let (size, text) = sized.unwrap_or((1, line));
+    ensure!((1..=7).contains(&size), "text can be 1x to 7x as large, not {size}x");
     Ok(TextLine {
         text: Template::parse(text)?,
         size,
     })
+}
+
+/// No window has more rows for a sleeve than this.
+const TALLEST: u16 = 500;
+
+/// What can be set for a pane.
+fn takes(pane: Pane) -> &'static [&'static str] {
+    match pane {
+        Pane::Title | Pane::Wave => &["text"],
+        Pane::Index => &["title", "places"],
+        Pane::Records => &["columns", "found", "sleeve", "name"],
+        Pane::Queue => &["title"],
+        Pane::Tabs | Pane::Cover | Pane::Line => &[],
+    }
 }
 
 fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
@@ -359,7 +381,7 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         text: lines.iter().map(|l| text_line(l)).collect::<Result<_>>()?,
         columns: columns(file.columns.as_deref().unwrap_or_default())?,
         found: columns(file.found.as_deref().unwrap_or_default())?,
-        sleeve: file.sleeve.unwrap_or(0),
+        sleeve: file.sleeve.unwrap_or(0).min(TALLEST),
         name: file.name.unwrap_or(1).clamp(1, 7),
     })
 }
@@ -371,10 +393,18 @@ fn pane_styles(tables: &BTreeMap<String, Table>) -> Result<BTreeMap<String, Pane
         .map(|pane| (pane.name().to_string(), PaneStyle::default()))
         .collect();
     for (name, own) in tables {
-        let mut table = match (Pane::named(name), form_of(name)) {
-            (Some(_), _) => Table::new(),
-            (None, Some(pane)) => tables.get(pane.name()).cloned().unwrap_or_default(),
-            (None, None) => bail!("pane.{name}: there is no such pane"),
+        let pane = Pane::named(name).or(form_of(name));
+        let pane = pane.with_context(|| format!("pane.{name}: there is no such pane"))?;
+        if let Some(key) = own.keys().find(|key| !takes(pane).contains(&key.as_str())) {
+            let known = match takes(pane) {
+                [] => "nothing to set".to_string(),
+                known => known.join(", "),
+            };
+            bail!("pane.{name} has no {key:?}; it has {known}");
+        }
+        let mut table = match Pane::named(name) {
+            Some(_) => Table::new(),
+            None => tables.get(pane.name()).cloned().unwrap_or_default(),
         };
         table.extend(own.clone());
         let file: PaneFile = table
@@ -544,11 +574,24 @@ fn parse(origin: &str, text: &str, theme_name: Option<&str>) -> Result<Settings>
     // A wrong name here is not the file's mistake.
     theme_name.map(|name| theme(name, &Table::new())).transpose()?;
     let mut merged = read("default.toml", DEFAULT)?;
-    merge(&mut merged, read(origin, text)?);
+    let panes = |settings: &Table| -> BTreeSet<String> {
+        let panes = settings.get("pane").and_then(Value::as_table);
+        panes.into_iter().flat_map(Table::keys).cloned().collect()
+    };
+    let built_in = panes(&merged);
+    let own = read(origin, text)?;
+    let own_forms: Vec<String> = panes(&own).difference(&built_in).cloned().collect();
+    merge(&mut merged, own);
     let file: File = merged
         .try_into()
         .map_err(|e: toml::de::Error| anyhow!("{origin}: {}", setting_first(&e.to_string())))?;
-    check(file, theme_name).map_err(|e| anyhow!("{origin}: {e:#}"))
+    let settings = check(file, theme_name).map_err(|e| anyhow!("{origin}: {e:#}"))?;
+    let parts = settings.views.parts();
+    let is_lost = |name: &&String| Pane::named(name).is_none() && !parts.contains(name.as_str());
+    match own_forms.iter().find(is_lost) {
+        Some(name) => bail!("{origin}: pane.{name} is not part of any view"),
+        None => Ok(settings),
+    }
 }
 
 fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
@@ -563,7 +606,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
     if let Some(name) = file.hide.iter().find(|name| !parts.contains(name.as_str())) {
         bail!("hide lists {name:?}, which is not part of any view");
     }
-    let is_drawn = |name: &str| views.contains(name) || Pane::named(name).is_some();
+    let is_drawn = |name: &str| views.contains(name) || parts.contains(name) || Pane::named(name).is_some();
     let keys = Keys::parse(&file.keys)?;
     for (key, command) in &keys.0 {
         if let Command::Toggle(name) = command {
@@ -714,11 +757,16 @@ mod tests {
         assert!(error("[keys]\n\"shift-1\" = \"pause\"").contains("\"shift-1\" is not a key"));
         assert!(error("[symbols]\nbars = \"12\"").contains("needs 8 characters"));
         assert!(error("[pane.records]\ncolumns = \"mood:3\"").contains("pane.records: \"mood\" is not a column"));
-        assert!(error("[pane.records]\ncolour = 1").contains("pane.records: unknown field `colour`"));
+        assert!(error("[pane.records]\ncolour = 1").contains("pane.records has no \"colour\"; it has columns, found"));
+        assert!(error("[pane.queue]\ncolumns = \"no\"").contains("pane.queue has no \"columns\"; it has title"));
         assert!(error("[pane.recrods]\nname = 2").contains("pane.recrods: there is no such pane"));
+        assert!(error("[pane.records-smal]\nname = 2").contains("pane.records-smal is not part of any view"));
+        assert!(error("[pane.title]\ntext = \"8x {title}\"").contains("pane.title: text can be 1x to 7x"));
+        assert!(error("[colors]\nbackground = \"blue\"").contains("colors.background: \"blue\" is not #rrggbb"));
         assert!(error("[pane.title]\ntext = \"{mood}\"").contains("{mood}"));
         assert!(error("hide = [\"indxe\"]").contains("hide lists \"indxe\""));
         assert!(error("[keys]\nz = \"toggle indxe\"").contains("keys.z: \"indxe\" is neither"));
+        parse("config.toml", "[keys]\nz = \"toggle records-small\"", None).unwrap();
         assert!(error("colour = 1").contains("colour"));
     }
 
@@ -742,10 +790,7 @@ mod tests {
     #[test]
     fn a_line_of_text_has_its_size_in_front() {
         let size = |line| text_line(line).unwrap().size;
-        assert_eq!(
-            ["3x {title}", "{title}", "9x {title}", "max {volume}", ""].map(size),
-            [3, 1, 1, 1, 1]
-        );
+        assert_eq!(["3x {title}", "{title}", "max {volume}", ""].map(size), [3, 1, 1, 1]);
     }
 
     #[test]
@@ -767,10 +812,8 @@ mod tests {
                 let told = format!("{width}x{height} without {part}");
                 for spot in &after.0 {
                     let was = before.area(spot.pane).unwrap_or_default();
-                    // Where columns are shared, what goes may take its own along.
-                    let own = Pane::named(part).and_then(|pane| before.area(pane)).unwrap_or_default();
                     assert!(
-                        spot.area.width + own.width >= was.width && spot.area.height + own.height >= was.height,
+                        spot.area.width >= was.width && spot.area.height >= was.height,
                         "{told}: {:?} was {was}, is {}",
                         spot.pane,
                         spot.area
