@@ -291,11 +291,11 @@ fn a_folder_is_listed_played_and_left() {
     let rows: Vec<&str> = text.lines().skip_while(|l| !l.contains("0:02")).collect();
     let says = |row: &str, words: &[&str]| assert!(words.iter().all(|w| row.contains(w)), "{words:?} in\n{text}");
     says(rows[0], &["Mina", "2 songs", "0:02"]);
-    says(rows[2], &["kbps", "length"]);
-    says(rows[3], &[" 1    0:01     Harbour"]);
+    says(rows[3], &["length", "kbps"]);
+    says(rows[4], &[" 1    0:01     Harbour"]);
     let rest: Vec<&&str> = rows.iter().skip_while(|l| !l.contains("  Fields")).collect();
     says(rest[1], &["Otto", "2 songs", "1:01"]);
-    says(rest[5], &[" 2    1:00     Long[31m Way"]);
+    says(rest[6], &[" 2    1:00     Long[31m Way"]);
     t.keys("G\r");
     t.see("4/4");
     t.see("0:01 / 1:00");

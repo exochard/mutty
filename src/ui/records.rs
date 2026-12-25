@@ -51,8 +51,9 @@ impl Shape {
             pad,
             side,
             gap,
-            // Below the name are the artist, the line and the headings.
-            songs: name + 3 + u16::from(is_airy),
+            // Below the name are the artist, a free row, the line, and the
+            // headings, which are not to look like a part of it.
+            songs: name + 4 + u16::from(is_airy),
         }
     }
 
@@ -156,9 +157,10 @@ fn scroll(before: i32, room: i32, (top, height): (i32, i32), (cursor, held): (i3
     let scrolled = if height > room {
         // It does not fit: as much of it as possible, around the cursor.
         let around = AROUND.min((room - 1) / 2).max(0);
-        let lowest = top + cursor + around + 1 - room;
+        let bottom = top + height - room;
+        let lowest = (top + cursor + around + 1 - room).min(bottom);
         let highest = (top + cursor - around - held).max(top).max(lowest);
-        before.clamp(top, top + height - room).clamp(lowest, highest)
+        before.clamp(top, bottom).clamp(lowest, highest)
     } else if height * 2 > room {
         // No other would show as a whole.
         top
@@ -219,7 +221,7 @@ impl Record<'_> {
             blend(accent, c.colors.ground(), 0.3)
         };
         c.text(free, below, &first.album_artist, artist);
-        self.line(c, text, below + 1, accent);
+        self.line(c, text, below + 2, accent);
         let rows = head + i32::from(shape.songs);
         if is_open {
             for (field, column) in &columns {
@@ -434,11 +436,11 @@ mod tests {
         assert_eq!(page(0, 180), 140);
         // With less room the open one stands at the top.
         assert_eq!(scroll(0, 30, (60, 20), (7, 0), 200), 60);
-        // One that is too long follows the cursor.
+        // One that is too long follows the cursor, up to its end.
         let long = |before, cursor| scroll(before, 30, (60, 80), (cursor, 0), 200);
         assert_eq!(
             [long(0, 7), long(60, 40), long(110, 40), long(0, 79)],
-            [60, 74, 97, 113]
+            [60, 74, 97, 110]
         );
         // What stays at the top covers no row around the cursor.
         let below = |before, cursor| scroll(before, 30, (60, 80), (cursor, 6), 200);

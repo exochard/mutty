@@ -42,8 +42,10 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             _ => c.colors.text.into(),
         };
         let count = if is_here { look } else { c.colors.quiet };
-        if is_here {
-            c.cursor(at, y, 1, at.x + INDENT);
+        match is_one_of_many {
+            _ if is_here => c.cursor(at, y, 1, at.x + INDENT),
+            true => c.fill(at, y, 1, c.colors.resting()),
+            false => {}
         }
         c.text(at.within(INDENT, COUNT), y, &place.label, look);
         c.at_right(at.within(0, 1), y, &place.songs.to_string(), count);
