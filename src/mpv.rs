@@ -92,7 +92,7 @@ mod ffi {
         pub fn mpv_terminate_destroy(ctx: *mut MpvHandle);
         pub fn mpv_set_option_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
         pub fn mpv_command(ctx: *mut MpvHandle, args: *mut *const c_char) -> c_int;
-        pub fn mpv_command_ret(ctx: *mut MpvHandle, args: *mut *const c_char, result: *mut MpvNode) -> c_int;
+        pub fn mpv_command_node(ctx: *mut MpvHandle, args: *mut MpvNode, result: *mut MpvNode) -> c_int;
         pub fn mpv_free_node_contents(node: *mut MpvNode);
         pub fn mpv_observe_property(
             mpv: *mut MpvHandle,
@@ -207,7 +207,7 @@ impl Mpv {
     /// Put a file on mpv's own playlist and return the entry it became.
     pub fn load(&self, file: &Path, how: Load) -> Result<EntryId, Error> {
         let mode = match how {
-            Load::Now => c"replace",
+            Load::Now | Load::From(_) => c"replace",
             // Should mpv have run out of songs by now, it starts with this one.
             Load::After => c"append-play",
         };
@@ -215,14 +215,40 @@ impl Mpv {
             context: file.display().to_string(),
             message: "contains a NUL byte".into(),
         })?;
-        let owned = [c"loadfile".to_owned(), path, mode.to_owned()];
-        let mut list = null_terminated(&owned);
+        // By their names, since the places of the arguments differ between
+        // versions of mpv.
+        let mut given = vec![
+            (c"name", c"loadfile".to_owned()),
+            (c"url", path),
+            (c"flags", mode.to_owned()),
+        ];
+        if let Load::From(secs) = how {
+            given.push((c"options", cstring(&format!("start={secs}"))?));
+        }
+        let mut keys: Vec<*mut c_char> = given.iter().map(|(key, _)| key.as_ptr().cast_mut()).collect();
+        let text = |(_, text): &(&CStr, CString)| ffi::MpvNode {
+            value: ffi::MpvNodeValue {
+                string: text.as_ptr().cast_mut(),
+            },
+            format: ffi::FORMAT_STRING,
+        };
+        let mut values: Vec<ffi::MpvNode> = given.iter().map(text).collect();
+        let mut list = ffi::MpvNodeList {
+            num: given.len() as c_int,
+            values: values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let mut args = ffi::MpvNode {
+            value: ffi::MpvNodeValue { list: &raw mut list },
+            format: ffi::FORMAT_NODE_MAP,
+        };
         let mut node = ffi::MpvNode {
             value: ffi::MpvNodeValue { int64: 0 },
             format: ffi::FORMAT_NONE,
         };
-        // SAFETY: as in `command`; mpv fills the node on success only.
-        let code = unsafe { ffi::mpv_command_ret(self.raw(), list.as_mut_ptr(), &mut node) };
+        // SAFETY: the map and all it points to outlive the call, which only
+        // reads them; mpv fills the other node on success only.
+        let code = unsafe { ffi::mpv_command_node(self.raw(), &mut args, &mut node) };
         check(code, || file.display().to_string())?;
         let entry = entry_id(&node);
         // SAFETY: the node came from mpv and is not used again.
@@ -364,6 +390,8 @@ pub struct EntryId(i64);
 #[derive(Clone, Copy, Debug)]
 pub enum Load {
     Now,
+    /// At once, from this second.
+    From(f64),
     /// When the current file ends.
     After,
 }

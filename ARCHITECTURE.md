@@ -23,7 +23,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `config.rs`: `default.toml` with the user's file merged over it, then checked. Themes are in `themes.toml`.
 - `layout.rs`: views drawn as text, turned into rectangles. What is hidden gives its columns and rows to the rest. A row can be as high as the list in it needs, a column as wide as the title in it.
 - `template.rs`: lines of text with `{fields}` and marks for bold, quiet and accent.
-- `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, what was added by hand, and what comes next as the screen shows it.
+- `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, what was added by hand, and what comes next as the screen shows it. `resume.rs` keeps both for the next time.
 - `library.rs`: songs, their sorting, the scan and its cache.
 - `cover.rs`: the cover of a song, the colours in it, and what is made from both: sleeves, and the scene behind everything. `gallery.rs`: makes them in the background, the first on screen first, and keeps them while there is room.
 - `pictures.rs`: brings pictures to the terminal. Each is sent once in a file and then only placed. Without kitty's protocol, or when the terminal leaves the files unread, cells are painted instead, two pixels each.
@@ -38,6 +38,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 
 - mpv's playlist holds the song that plays and the one after it. That is what makes the change between them gapless. Everything else about order belongs to `Queue`. Changes to what comes next go through `App::alter`, which first catches up with mpv, then tells it, and keeps a copy of the queue from before if something changed. Starting another song keeps such a copy with what it cut off.
 - Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. Undo goes back to such a copy. Where the change had started a song, the one it cut off goes on, or the music stops if there was none. Otherwise the song that plays goes on, what has been heard since the change does not come again, and all else still does.
+- `Playback::waits` is a song that is on without its file being open: one from the last time, or one whose disk is away. It has a second to go on from and counts as paused, so ask `is_on` where a song is shown or sought, and `is_playing` where mpv has to have it.
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.

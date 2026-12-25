@@ -46,12 +46,12 @@ fn slot(app: &App, slot: Slot) -> String {
         }
         Slot::Format => song.map(|s| s.format.clone()),
         Slot::State => {
-            let states = [(p.is_playing() && p.paused, "paused"), (app.muted, "muted")];
+            let states = [(p.is_on() && p.paused, "paused"), (app.muted, "muted")];
             let on: Vec<&str> = states.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
             Some(on.join("  "))
         }
         // Before it plays there is no moment to tell.
-        Slot::Elapsed => p.is_playing().then(|| clock(p.position())),
+        Slot::Elapsed => p.is_on().then(|| clock(p.position())),
         Slot::Length => song.map(|_| clock(app.length())),
         Slot::Left => song.map(|_| clock(app.length() - p.position())),
         Slot::Volume => Some(format!("{:.0}%", app.volume)),
@@ -200,7 +200,7 @@ impl Wave {
                 .map(|size| size.min(area.height.saturating_sub(place.height).max(1)));
             words(c, app, Cells::of(area), area.y.into(), sizes, (left, right));
         }
-        let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_playing());
+        let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_on());
         let share = length.map(|length| (app.playback.position() / length).clamp(0.0, 1.0));
         let levels = match &app.analysis {
             Some(analysis) => levels(&analysis.powers(), app.length(), place.width.into()),

@@ -175,6 +175,8 @@ pub struct Audio {
 pub struct Settings {
     pub folders: Vec<PathBuf>,
     pub mouse: bool,
+    /// Go on with the queue of the last time.
+    pub resume: bool,
     pub pictures: Way,
     /// Tab order.
     pub tabs: Vec<String>,
@@ -202,6 +204,7 @@ struct File {
     folders: Vec<String>,
     theme: String,
     mouse: bool,
+    resume: bool,
     views: Vec<String>,
     hide: Hidden,
     show: Hidden,
@@ -655,6 +658,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
     Ok(Settings {
         folders,
         mouse: file.mouse,
+        resume: file.resume,
         pictures: file.pictures,
         tabs: file.views,
         hide,

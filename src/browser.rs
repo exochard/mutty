@@ -100,6 +100,8 @@ pub struct Browser {
     records: Vec<Range<usize>>,
     /// The song under the cursor. Its record is the open one.
     at: usize,
+    /// The song the cursor goes to as soon as it has been read.
+    awaited: Option<PathBuf>,
     pub search: Option<Search>,
 }
 
@@ -162,6 +164,18 @@ impl Browser {
         self.list(&kept);
     }
 
+    /// Put the cursor on a song that may not have been read yet, unless it is
+    /// moved before.
+    pub fn wait_for(&mut self, song: PathBuf) {
+        self.awaited = Some(song);
+    }
+
+    /// The song that the cursor of the records is on, or will be.
+    pub fn cursor(&self) -> Option<&Path> {
+        let here = || Some(self.song(self.at)?.path.as_path());
+        self.awaited.as_deref().or_else(here)
+    }
+
     /// The songs that the two cursors are on: that of the records and that of
     /// the search.
     fn kept(&self) -> [Option<PathBuf>; 2] {
@@ -181,10 +195,10 @@ impl Browser {
             start - songs.len()..start
         };
         self.records = self.shown.chunk_by(alike).map(stretch).collect();
-        self.at = 0;
-        if let Some(path) = kept {
-            self.go_to_song(path);
-        }
+        let place_of = |song: &PathBuf| self.place_of(song);
+        let awaited = self.awaited.as_ref().and_then(place_of);
+        self.at = awaited.or(kept.as_ref().and_then(place_of)).unwrap_or(0);
+        self.awaited.take_if(|_| awaited.is_some());
         if let Some(before) = self.search.take() {
             let mut search = self.search_for(&before.text);
             let is_kept = |at: &usize| self.song(*at).map(|song| &song.path) == found.as_ref();
@@ -235,6 +249,7 @@ impl Browser {
     }
 
     pub fn go_to(&mut self, song: usize) {
+        self.awaited = None;
         self.at = song.min(self.shown.len().saturating_sub(1));
     }
 
@@ -242,10 +257,16 @@ impl Browser {
         self.song(self.at)
     }
 
+    fn place_of(&self, path: &Path) -> Option<usize> {
+        self.songs().position(|song| song.path == path)
+    }
+
     /// Whether the song is in the open place, with the cursor on it then.
     fn go_to_song(&mut self, path: &Path) -> bool {
-        let at = self.songs().position(|song| song.path == path);
-        self.at = at.unwrap_or(self.at);
+        let at = self.place_of(path);
+        if let Some(at) = at {
+            self.go_to(at);
+        }
         at.is_some()
     }
 

@@ -14,6 +14,7 @@ mod mpv;
 mod notes;
 mod pictures;
 mod queue;
+mod resume;
 mod template;
 mod term;
 mod text;
@@ -204,10 +205,13 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     watch_settings(source.path.clone(), seen, tx.clone())?;
 
     let mut app = App::new(settings, source, start.here, engine, has_large_text(&picker), tx);
-    if !start.files.is_empty() {
+    if start.files.is_empty() {
+        app.resume();
+    } else {
         app.play_songs(start.files.iter().map(|f| song(f).into()).collect(), 0);
     }
-    show(&mut app, screen, &session, &rx)
+    let shown = show(&mut app, screen, &session, &rx);
+    shown.and(app.keep_stand())
 }
 
 /// A file named on the command line, which stands for itself when unreadable.
@@ -239,7 +243,8 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
             continue;
         }
 
-        let until = screen.next_change(app).map(|wait| Instant::now() + wait);
+        let waits = [app.tend_stand(), screen.next_change(app)];
+        let until = waits.into_iter().flatten().min().map(|wait| Instant::now() + wait);
         let first = match until {
             Some(until) => rx.recv_timeout(until.saturating_duration_since(Instant::now())),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),

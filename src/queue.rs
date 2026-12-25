@@ -7,10 +7,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::command::Step;
 use crate::library::Song;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Repeat {
     #[default]
     Off,
@@ -28,7 +30,7 @@ impl Repeat {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
     song: Arc<Song>,
     /// Its own among all that were ever queued.
@@ -65,20 +67,29 @@ struct Told {
 /// The songs of a list from the one that was chosen, and those added by hand.
 /// The added ones always come right after the song that plays, and stay when
 /// another list takes the place of this one.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Queue {
     entries: Vec<Entry>,
     at: Option<usize>,
     /// The last number given to an entry or a piece.
     numbers: u32,
     /// The songs that were on, by their entries, one after the other.
+    #[serde(skip)]
     began: Vec<u32>,
     pub shuffled: bool,
     pub repeat: Repeat,
+    #[serde(skip)]
     told: OnceCell<Told>,
 }
 
 impl Queue {
+    /// A queue that was kept, with the song it stopped at on again.
+    pub fn resumed(mut self) -> Self {
+        self.at.take_if(|at| *at >= self.entries.len());
+        self.begin();
+        self
+    }
+
     /// The entries, for something that changes them.
     fn change(&mut self) -> &mut Vec<Entry> {
         self.told.take();

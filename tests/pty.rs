@@ -127,7 +127,8 @@ impl Term {
         command.stdin(stdio()).stdout(stdio()).stderr(stdio());
         command
             .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_CACHE_HOME", home.join("cache"));
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("XDG_STATE_HOME", home.join("state"));
         command.env("TERM", "xterm-256color").current_dir(&home);
         // SAFETY: both calls are allowed between fork and exec.
         unsafe {
@@ -168,6 +169,18 @@ impl Term {
             child,
             home,
         }
+    }
+
+    /// Quit, and start once more with what was kept.
+    #[track_caller]
+    fn again(mut self, args: &[&Path]) -> Term {
+        // One that has ended already no longer hears it.
+        let _ = self.keyboard.write_all(b"q");
+        self.ended();
+        let mut command = Command::new(BIN);
+        command.args(args);
+        // Its home stays when this one is dropped.
+        Term::run(std::mem::take(&mut self.home), command)
     }
 
     fn text(&self) -> String {
@@ -1004,6 +1017,140 @@ fn songs_show_even_when_they_cannot_be_remembered() {
     let t = Term::run(home, Command::new(BIN));
     t.see("Harbour");
     t.see("could not be saved");
+}
+
+#[test]
+fn it_goes_on_where_it_was() {
+    let mut t = Term::start("resume", &[music()]);
+    t.see("Orchard");
+    t.keys("G\rga:seek 30\r");
+    t.see("4/5  0:3");
+    let mut t = t.again(&[music()]);
+    let text = t.see("paused  4/5  0:3");
+    assert!(next(&text)[0].starts_with("+1 Harbour"), "{text}");
+    // The cursor is back on its song, too.
+    t.see("Lantern");
+    t.keys("a");
+    t.see("Lantern added, +2");
+    t.keys(" ");
+    t.until("the music", |text| {
+        text.contains("4/6  0:3") && !text.contains("paused")
+    });
+    // The same when the terminal is closed, and for one that is sought first.
+    t.signal(libc::SIGHUP);
+    t.ended();
+    let mut t = t.again(&[music()]);
+    t.see("paused  4/6  0:3");
+    t.keys(":seek 50\r");
+    t.see("paused  4/6  0:50");
+    let mut t = t.again(&[music()]);
+    t.see("paused  4/6  0:50");
+    t.keys(" ");
+    t.see("4/6  0:51");
+    // It is taken back like one that plays.
+    let mut t = t.again(&[music()]);
+    t.see("paused  4/6  0:5");
+    t.keys("g\r");
+    t.see("Harbour  Mina");
+    t.keys("u");
+    t.see("Undone: Harbour");
+    t.see("paused  4/6  0:5");
+}
+
+#[test]
+fn a_song_that_is_gone_is_passed_over_the_next_time() {
+    let home = home("resume-gone");
+    let folder = home.join("songs");
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["1.mp3", "4.opus"] {
+        fs::copy(music().join(name), folder.join(name)).unwrap();
+    }
+    let mut command = Command::new(BIN);
+    command.arg(&folder);
+    let mut t = Term::run(home, command);
+    t.see("Harbour");
+    t.keys("G\rga");
+    t.see("2/3");
+    fs::remove_file(folder.join("4.opus")).unwrap();
+    let mut t = t.again(&[&folder]);
+    t.see("paused  2/3");
+    t.keys(" ");
+    t.see("does not play");
+    t.see("Harbour  Mina");
+}
+
+#[test]
+fn a_disk_that_is_away_keeps_the_place() {
+    let home = home("resume-away");
+    let (disk, away) = (home.join(".disk"), home.join(".away"));
+    fs::create_dir_all(&disk).unwrap();
+    for name in ["2.flac", "3.m4a", "4.opus"] {
+        fs::copy(music().join(name), disk.join(name)).unwrap();
+    }
+    let text = format!("folders = [{disk:?}]\n{TITLE}[audio]\noutput = \"null\"\n");
+    fs::write(home.join("config/mutty/config.toml"), text).unwrap();
+    let mut t = Term::run(home, Command::new(BIN));
+    t.see("Lantern");
+    t.keys("G\rga:seek 30\r");
+    t.see("3/4  0:3");
+    fs::rename(&disk, &away).unwrap();
+    let mut t = t.again(&[]);
+    t.see("No such file or directory");
+    t.see("paused  3/4  0:3");
+    t.keys(" ");
+    t.see("does not play");
+    t.see("paused  3/4  0:3");
+    fs::rename(&away, &disk).unwrap();
+    t.keys(" ");
+    t.until("the music", |text| {
+        text.contains("3/4  0:3") && !text.contains("paused")
+    });
+}
+
+#[test]
+fn only_a_folder_goes_on_and_only_where_that_is_wanted() {
+    let mut t = Term::start("resume-off", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r:seek 30\r");
+    t.see("4/4  0:3");
+    // A file is played for once.
+    let file = music().join("4.opus");
+    let t = t.again(&[&file]);
+    t.see("1/1  0:0");
+    let t = t.again(&[music()]);
+    t.see("paused  4/4  0:3");
+    settings(&t.home, "resume = false");
+    t.see("Settings loaded");
+    let mut t = t.again(&[music()]);
+    let text = t.see("Orchard");
+    assert!(!text.contains("4/4"), "{text}");
+    t.keys("g\r");
+    t.see("/4");
+    settings(&t.home, "resume = true");
+    t.see("Settings loaded");
+}
+
+#[test]
+fn the_open_place_is_open_the_next_time() {
+    let home = home("resume-place");
+    let folders = [("one", "1.mp3"), ("two", "3.m4a")].map(|(folder, name)| {
+        let folder = home.join(".music").join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::copy(music().join(name), folder.join(name)).unwrap();
+        folder
+    });
+    let text = format!("folders = {folders:?}\n[audio]\noutput = \"null\"\n");
+    fs::write(home.join("config/mutty/config.toml"), text).unwrap();
+    let mut t = Term::run(home, Command::new(BIN));
+    t.until("both", |text| text.contains("Harbour") && text.contains("Orchard"));
+    t.keys("hG");
+    t.see("Places");
+    t.keys("gjj");
+    let one = |text: &str| text.contains("Orchard") && !text.contains("Harbour");
+    t.until("the second folder", one);
+    let t = t.again(&[]);
+    t.see("Orchard");
+    t.until("the second folder", one);
 }
 
 #[test]

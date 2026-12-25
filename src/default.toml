@@ -9,6 +9,9 @@ theme = "cover"
 
 mouse = true
 
+# Open with the song, the second and the queue that mutty was closed with, paused.
+resume = true
+
 # How covers are drawn: kitty lays them under the text, blocks paints them with
 # coloured cells, and auto takes the best the terminal can do.
 pictures = "auto"

@@ -144,9 +144,11 @@ impl Engine {
         })
     }
 
-    /// Open a file in place of the song that plays. A paused player stays so.
-    pub fn open(&self, file: &Path) -> Result<EntryId, mpv::Error> {
-        self.mpv.load(file, Load::Now)
+    /// Open a file at some second, in place of the song that plays. A paused
+    /// player stays so.
+    pub fn open(&self, file: &Path, from: f64) -> Result<EntryId, mpv::Error> {
+        let how = if from > 0.0 { Load::From(from) } else { Load::Now };
+        self.mpv.load(file, how)
     }
 
     /// The entry mpv has reached, which its events may still be on their way
