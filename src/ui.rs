@@ -6,6 +6,7 @@ mod help;
 mod index;
 mod menu;
 mod next;
+mod notes;
 mod records;
 mod stage;
 mod table;
@@ -73,6 +74,15 @@ impl Colors {
             Paint::Fixed(color) => color,
             Paint::Cover => record.accent(is_light(self.ground())),
         }
+    }
+
+    /// For a note between the lowest, 0, and the highest, 1, of the song.
+    fn pitch(&self, place: f32) -> Color {
+        let tint = match self.accent {
+            Paint::Fixed(color) => Tint::like(color),
+            Paint::Cover => self.now,
+        };
+        tint.pitch(place, is_light(self.ground()))
     }
 
     /// Around what plays, for colours that lean on it.
@@ -152,6 +162,11 @@ pub fn rows(app: &App, pane: Pane, name: &str, room: u16) -> u16 {
     }
 }
 
+/// How many columns the text of a title needs.
+pub fn columns(app: &App, name: &str) -> u16 {
+    stage::columns(app, app.settings.pane(name))
+}
+
 /// What has been done with songs by hand: added to the queue, or marked.
 struct Notes<'a> {
     /// Which of the added songs it is, counted from 1.
@@ -198,6 +213,7 @@ pub struct Screen {
     pictures: Pictures,
     gallery: Gallery,
     wave: stage::Wave,
+    roll: notes::Roll,
     records: records::Page,
     /// The scene that shows, which stays until the next one has been made.
     scene: Option<(Scene, Arc<RgbaImage>)>,
@@ -213,6 +229,7 @@ impl Screen {
             pictures,
             gallery,
             wave: stage::Wave::default(),
+            roll: notes::Roll::default(),
             records: records::Page::default(),
             scene: None,
             now: Tint::LAMP,
@@ -227,6 +244,7 @@ impl Screen {
         [
             app.playback.is_running().then(second),
             self.wave.next_change(app),
+            self.roll.next_change(app),
             self.rest,
             self.pictures.next_change(),
             app.message_left(),
@@ -267,10 +285,13 @@ impl Screen {
             self.pictures.measure(cell);
         }
         app.cell = self.pictures.cell();
+        app.has_pictures = self.pictures.are_placed();
         app.screen = area;
         app.placed = app.place(app.tab, &app.hidden, Some(app.focus));
         app.settle_focus();
         self.rest = app.tend_wave();
+        app.tend_notes();
+        self.roll.rest();
 
         let subject = app.subject().cloned();
         let mut wants = Vec::new();
@@ -331,6 +352,10 @@ impl Screen {
                 Pane::Cover => {}
                 _ if nothing => {}
                 Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
+                Pane::Notes => {
+                    let scene = self.scene.as_ref().map(|(_, picture)| picture);
+                    self.roll.draw(&mut canvas, app, &style, spot.area, scene);
+                }
                 Pane::Wave => self.wave.draw(&mut canvas, app, &style, spot.area),
                 Pane::Index => index::draw(&mut canvas, app, &style, spot.area),
                 Pane::Records if search => records::found(&mut canvas, app, &style, spot.area),

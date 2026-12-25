@@ -18,8 +18,8 @@ views = ["player"]
 
 # Views and panes that are switched off when mutty starts, each with all of its
 # forms: records means records-small too. A key bound to `toggle NAME` brings one
-# back; `b` does that for the index.
-hide = []
+# back; `b` does that for the index and `N` for the notes.
+hide = ["notes"]
 
 # ── Screens ────────────────────────────────────────────────────────────────
 # Draw a view with words, one per cell. A name repeated over neighbouring cells
@@ -27,6 +27,7 @@ hide = []
 # another view.
 #
 # title    what plays, in the lines of text you give it
+# notes    the notes of the song as they come, in a terminal with pictures
 # wave     how loud the song is from start to end, and where it is now
 # cover    the sleeve of what plays, sinking into the ground
 # index    the places songs come from, and every record
@@ -43,6 +44,7 @@ hide = []
 # is left. A row can also be `square`, as tall as what is drawn there is wide, up
 # to half of the view, or `fit`, as tall as the records or the queue in it need:
 # the queue up to half of the view, and the records up to what the queue leaves.
+# A column can be `fit` too, as wide as the title in it.
 # gap leaves cells between columns, gap_rows lines between rows. The lists named
 # by `drawers` are only there while the cursor is in them. With less room than
 # `small_under`, columns x rows, the view named by `small` takes over.
@@ -59,13 +61,22 @@ small = "half"
 
 [view.page]
 columns = "48 4 1fr"
-rows = "2 13 5 1 1fr"
+rows = "2 7 6 5 1 1fr"
 draw = """
 .     .     .
 title title title
+by    by    by
 wave  wave  wave
 .     .     .
 index .     records
+"""
+
+[view.by]
+columns = "fit 6 1fr"
+rows = "5 1fr"
+draw = """
+title-by . notes
+.        . .
 """
 
 [view.aside]
@@ -92,10 +103,11 @@ small = "small"
 
 [view.head-half]
 columns = "3 1fr 3 43"
-rows = "2 12 5 1fr"
+rows = "2 5 7 5 1fr"
 draw = """
 . .          . cover
 . title-half . cover
+. by         . cover
 . wave       . cover
 . .          . cover
 """
@@ -120,12 +132,21 @@ lists-small lists-small lists-small
 
 [view.head-small]
 columns = "2 1fr 3 18"
-rows = "1 5 1 1fr"
+rows = "1 2 3 1 1fr"
 draw = """
 . .           . cover
 . title-small . cover
-. wave        . cover
+. by-small    . cover
+. wave-small  . cover
 . .           . cover
+"""
+
+[view.by-small]
+columns = "fit 4 1fr"
+rows = "2 1fr"
+draw = """
+title-by-small . notes
+.              . .
 """
 
 [view.lists-small]
@@ -146,7 +167,8 @@ draw = ". index ."
 # title: the heading. places: the one above the places in the index.
 # text: *bold*, ~quiet~, ^accent^. A line that starts with "3x " is three times as
 #   large, up to seven, or as large as it fits. What follows a | goes to the
-#   right. Text between two fields shows while both have something to tell.
+#   right, in a size of its own if it has one. Text between two fields shows
+#   while both have something to tell.
 #   Fields: title artist album year format state elapsed length left volume
 #   shuffle repeat number
 # columns: no mark title artist album year date genre format kbps khz size time
@@ -155,19 +177,32 @@ draw = ". index ."
 #   matter least step aside.
 # found: the same for what a search finds.
 # sleeve: rows of a sleeve. name: how many times as large the name of a record is.
+# speed: cells that the notes move by in a second.
 
 [pane.title]
-text = ["6x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | ~{shuffle}  {repeat}~  *{state}*"]
+text = "6x *{title}*"
 
 [pane.title-half]
-text = ["4x *{title}*", "", "2x ^{artist}^", "", "2x {year}  {album} | ~{shuffle}  {repeat}~  *{state}*"]
+text = "4x *{title}*"
 
 [pane.title-small]
-text = ["2x *{title}*", "^{artist}^", "{year}  {album} | ~{shuffle}  {repeat}~  *{state}*"]
+text = "2x *{title}* | 1x ~{shuffle}  {repeat}~  *{state}*"
+
+[pane.title-by]
+text = ["2x ^{artist}^", "", "2x {year}  {album}"]
+
+[pane.title-by-small]
+text = ["^{artist}^", "{year}  {album}"]
 
 # Above the line, or at both ends of it in a row of its own.
 [pane.wave]
-text = "2x *{elapsed}* | {length}"
+text = "2x *{elapsed}*  *{state}* | ~{shuffle}  {repeat}~  {length}"
+
+[pane.wave-small]
+text = "*{elapsed}* | {length}"
+
+[pane.notes]
+speed = 17
 
 [pane.index]
 places = "Places"
@@ -284,6 +319,7 @@ r = "repeat"
 "[" = "view previous"
 "]" = "view next"
 b = "toggle index"
+N = "toggle notes"
 "/" = "search"
 ":" = "command"
 "?" = "help"

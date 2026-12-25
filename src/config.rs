@@ -110,14 +110,17 @@ pub struct PaneStyle {
     pub sleeve: u16,
     /// How many times as large the name of a record is, at the most.
     pub name: u16,
+    /// Cells that the notes move by in a second.
+    pub speed: u16,
 }
 
 /// A line of a text pane.
 #[derive(Clone, Debug)]
 pub struct TextLine {
     pub text: Template,
-    /// How many times as large, where the terminal can and the text fits.
-    pub size: u16,
+    /// How many times as large each side of it is, where the terminal can and the
+    /// text fits.
+    pub sizes: [u16; 2],
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -220,6 +223,7 @@ struct PaneFile {
     found: Option<String>,
     sleeve: Option<u16>,
     name: Option<u16>,
+    speed: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -344,14 +348,20 @@ fn columns(text: &str) -> Result<Columns> {
 
 /// `3x {title}` is three times as large. kitty goes up to seven.
 fn text_line(line: &str) -> Result<TextLine> {
-    let sized = line
-        .split_once("x ")
-        .and_then(|(size, text)| Some((size.parse().ok()?, text)));
-    let (size, text) = sized.unwrap_or((1, line));
-    ensure!((1..=7).contains(&size), "text can be 1x to 7x as large, not {size}x");
+    let sized = |side: &str| -> Option<(u16, String)> {
+        let (size, text) = side.trim_start().split_once("x ")?;
+        Some((size.parse().ok()?, text.to_string()))
+    };
+    let (left, right) = line.split_once('|').unwrap_or((line, ""));
+    let (size, left) = sized(left).unwrap_or((1, left.to_string()));
+    // Without a size of its own the right side goes with the left one.
+    let (own, right) = sized(right).unwrap_or((size, right.to_string()));
+    for size in [size, own] {
+        ensure!((1..=7).contains(&size), "text can be 1x to 7x as large, not {size}x");
+    }
     Ok(TextLine {
-        text: Template::parse(text)?,
-        size,
+        text: Template::parse(&format!("{left}|{right}"))?,
+        sizes: [size, own],
     })
 }
 
@@ -362,6 +372,7 @@ const TALLEST: u16 = 500;
 fn takes(pane: Pane) -> &'static [&'static str] {
     match pane {
         Pane::Title | Pane::Wave => &["text"],
+        Pane::Notes => &["speed"],
         Pane::Index => &["title", "places"],
         Pane::Records => &["columns", "found", "sleeve", "name"],
         Pane::Queue => &["title"],
@@ -383,6 +394,7 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         found: columns(file.found.as_deref().unwrap_or_default())?,
         sleeve: file.sleeve.unwrap_or(0).min(TALLEST),
         name: file.name.unwrap_or(1).clamp(1, 7),
+        speed: file.speed.unwrap_or(1).clamp(1, 100),
     })
 }
 
@@ -789,8 +801,15 @@ mod tests {
 
     #[test]
     fn a_line_of_text_has_its_size_in_front() {
-        let size = |line| text_line(line).unwrap().size;
-        assert_eq!(["3x {title}", "{title}", "max {volume}", ""].map(size), [3, 1, 1, 1]);
+        let sizes = |line| text_line(line).unwrap().sizes;
+        assert_eq!(
+            ["3x {title}", "{title}", "max {volume}", ""].map(sizes),
+            [[3, 3], [1, 1], [1, 1], [1, 1]]
+        );
+        assert_eq!(
+            ["3x {title} | 1x {state}", "{title} | 2x {state}"].map(sizes),
+            [[3, 1], [1, 2]]
+        );
     }
 
     #[test]
@@ -805,13 +824,15 @@ mod tests {
                         hidden: &hidden,
                         cursor: Some(Pane::Records),
                         rows: &|_, _, view| 12.min(view),
+                        columns: &|_| 60,
                     };
                     s.views.place("player", &room)
                 };
                 let (before, after) = (place(Hidden::new()), place(Hidden::from([part.to_string()])));
                 let told = format!("{width}x{height} without {part}");
                 for spot in &after.0 {
-                    let was = before.area(spot.pane).unwrap_or_default();
+                    let was = before.0.iter().find(|was| was.name == spot.name);
+                    let was = was.map(|was| was.area).unwrap_or_default();
                     assert!(
                         spot.area.width >= was.width && spot.area.height >= was.height,
                         "{told}: {:?} was {was}, is {}",

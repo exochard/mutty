@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use crate::engine;
 use crate::mpv::{EndReason, Event, Load};
 
-const RATE: usize = 22_050;
+pub const RATE: usize = 22_050;
 /// Moments per second.
 pub const MOMENTS: usize = 30;
 const HOP: usize = RATE / MOMENTS;
@@ -76,7 +76,7 @@ impl Analysis {
 }
 
 /// Hear a whole file, left and right, as fast as it can be decoded.
-fn listen(file: &Path, cancelled: &AtomicBool, heard: impl FnMut(&[[f32; 2]]) + Send) -> Result<()> {
+pub fn listen(file: &Path, cancelled: &AtomicBool, heard: impl FnMut(&[[f32; 2]]) + Send) -> Result<()> {
     let (samples, sink) = pipe()?;
     std::thread::scope(|scope| {
         // Ends when the decoder below closes its side of the pipe.

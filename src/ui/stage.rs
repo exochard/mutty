@@ -70,36 +70,57 @@ fn slot(app: &App, slot: Slot) -> String {
 pub fn title(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let mut y = area.y;
     for line in &style.text {
-        let size = if c.large_text { line.size } else { 1 };
-        if y + size > area.bottom() {
+        let sizes = if c.large_text { line.sizes } else { [1; 2] };
+        let high = sizes[0].max(sizes[1]);
+        if y + high > area.bottom() {
             return;
         }
-        let (left, right) = line.text.fill(|s| slot(app, s));
-        words(c, app, Cells::of(area), y.into(), size, left, right);
-        y += size;
+        words(
+            c,
+            app,
+            Cells::of(area),
+            y.into(),
+            sizes,
+            line.text.fill(|s| slot(app, s)),
+        );
+        y += high;
     }
 }
 
-/// Text from both sides. The left gives way when they do not fit.
-fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, size: u16, left: Filled, right: Filled) {
+/// How many cells the widest line of a title takes.
+pub fn columns(app: &App, style: &PaneStyle) -> u16 {
+    let lines = style.text.iter().map(|line| {
+        let sizes = if app.large_text { line.sizes } else { [1; 2] };
+        let (left, right) = line.text.fill(|s| slot(app, s));
+        let long = |side: Filled, size| side.iter().map(|(_, text)| cells(text, size)).sum::<u16>();
+        let (left, right) = (long(left, sizes[0]), long(right, sizes[1]));
+        left + if right > 0 { 2 * sizes[0] + right } else { 0 }
+    });
+    lines.max().unwrap_or(0)
+}
+
+/// Text from both sides, standing on one line. The left gives way when they do
+/// not fit.
+fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, right): (Filled, Filled)) {
     let all = |side: &Filled| side.iter().map(|(_, text)| text.as_str()).collect::<String>();
-    let of_right = c.size_of(&all(&right), size, at.width);
+    let of_right = c.size_of(&all(&right), sizes[1], at.width);
     let taken = cells(&all(&right), of_right);
     let mut place = Cells {
         x: at.end().saturating_sub(taken).max(at.x),
         width: taken.min(at.width),
     };
-    let gap = if taken > 0 { 2 * size } else { 0 };
+    let gap = if taken > 0 { 2 * sizes[0] } else { 0 };
     let mut rest = at.within(0, taken + gap);
-    let of_left = c.size_of(&all(&left), size, rest.width);
+    let of_left = c.size_of(&all(&left), sizes[0], rest.width);
+    let ground = y + i32::from(of_left.max(of_right));
     for (look, text) in left {
         let style = styled(c, app, look);
-        c.large(rest, y, &text, of_left, style);
+        c.large(rest, ground - i32::from(of_left), &text, of_left, style);
         rest = rest.within(cells(&text, of_left), 0);
     }
     for (look, text) in right {
         let style = styled(c, app, look);
-        c.large(place, y, &text, of_right, style);
+        c.large(place, ground - i32::from(of_right), &text, of_right, style);
         place = place.within(cells(&text, of_right), 0);
     }
 }
@@ -167,8 +188,10 @@ impl Wave {
                 place.height = 2.min(area.height - 1);
                 place.y = area.bottom() - place.height;
             }
-            let size = line.size.min(area.height.saturating_sub(place.height).max(1));
-            words(c, app, Cells::of(area), area.y.into(), size, left, right);
+            let sizes = line
+                .sizes
+                .map(|size| size.min(area.height.saturating_sub(place.height).max(1)));
+            words(c, app, Cells::of(area), area.y.into(), sizes, (left, right));
         }
         let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_playing());
         let share = length.map(|length| (app.playback.position() / length).clamp(0.0, 1.0));
@@ -218,7 +241,7 @@ impl Wave {
             y,
             width,
             height,
-            right: 0,
+            ..Part::default()
         };
         let at = |x: u32| (area.x + (x / u32::from(cell.width)) as u16, area.y);
         c.lay(&drawn.image, (area.x, area.y), part(0, 0, met), Layer::Line);
@@ -245,7 +268,8 @@ impl Wave {
     }
 }
 
-fn pixel(color: Color) -> Rgba<u8> {
+/// A colour as pictures have it.
+pub fn pixel(color: Color) -> Rgba<u8> {
     match color {
         Color::Rgb(r, g, b) => Rgba([r, g, b, 255]),
         // The terminal's own colours are not known; this is between them.

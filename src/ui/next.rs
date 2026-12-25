@@ -121,11 +121,8 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                 }
             }
             None => {
-                let color = match line.len() < most {
-                    _ if is_here => c.colors.bright,
-                    true => c.accent(first),
-                    false => c.colors.line,
-                };
+                let accent = c.accent(first);
+                let color = if is_here { c.colors.bright } else { accent };
                 let secs = secs(part);
                 line.push(Stretch { secs, color, lit: None });
             }

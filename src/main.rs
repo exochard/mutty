@@ -11,6 +11,7 @@ mod gallery;
 mod layout;
 mod library;
 mod mpv;
+mod notes;
 mod pictures;
 mod queue;
 mod template;
@@ -196,7 +197,7 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     let picker = ask_terminal().unwrap_or_else(|_| Picker::halfblocks());
     let news = tx.clone();
     // Without a main loop there is no screen to draw them on.
-    let gallery = Gallery::open(move || drop(news.send(Msg::Covers)));
+    let gallery = Gallery::open(move || drop(news.send(Msg::Ready)));
     let screen = ui::Screen::new(pictures(&picker), gallery);
     let session = term::Session::enter(settings.mouse)?;
     read_input(tx.clone())?;

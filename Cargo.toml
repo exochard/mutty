@@ -17,6 +17,7 @@ lofty = "0.26"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+realfft = "3"
 serde = { version = "1", features = ["derive", "rc"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 toml = "1"

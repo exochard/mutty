@@ -267,11 +267,11 @@ fn a_folder_is_listed_played_and_left() {
     let text = t.see("Orchard");
     // Each record stands above its songs, all in the same columns. What a title
     // brings along is text and never an order to the terminal.
-    let rows: Vec<&str> = text.lines().skip_while(|l| !l.contains("  Tides")).collect();
+    let rows: Vec<&str> = text.lines().skip_while(|l| !l.contains("0:02")).collect();
     let says = |row: &str, words: &[&str]| assert!(words.iter().all(|w| row.contains(w)), "{words:?} in\n{text}");
-    says(rows[1], &["Mina", "2 songs", "0:02"]);
-    says(rows[3], &["kbps", "length"]);
-    says(rows[4], &[" 1     Harbour", "0:01"]);
+    says(rows[0], &["Mina", "2 songs", "0:02"]);
+    says(rows[2], &["kbps", "length"]);
+    says(rows[3], &[" 1     Harbour", "0:01"]);
     let rest: Vec<&&str> = rows.iter().skip_while(|l| !l.contains("  Fields")).collect();
     says(rest[1], &["Otto", "2 songs", "1:01"]);
     says(rest[5], &[" 2     Long[31m Way", "1:00"]);
@@ -751,7 +751,10 @@ fn the_index_opens_beside_the_records_and_can_be_put_away() {
     t.keys("bh");
     t.see("Places");
     t.keys(":toggle tabs\r");
-    t.see("There is no tabs on this screen");
+    t.see("This screen has no tabs");
+    // They are for terminals with pictures.
+    t.keys("N");
+    t.see("This screen has no notes");
     settings(&t.home, "hide = [\"index\"]");
     t.until("no index", |text| !text.contains("Places"));
 }

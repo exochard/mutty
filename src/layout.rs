@@ -11,6 +11,7 @@ use serde::Deserialize;
 pub enum Pane {
     Tabs,
     Title,
+    Notes,
     Wave,
     Cover,
     Index,
@@ -20,9 +21,10 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 8] = [
+    pub const ALL: [Pane; 9] = [
         Pane::Tabs,
         Pane::Title,
+        Pane::Notes,
         Pane::Wave,
         Pane::Cover,
         Pane::Index,
@@ -35,6 +37,7 @@ impl Pane {
         match self {
             Pane::Tabs => "tabs",
             Pane::Title => "title",
+            Pane::Notes => "notes",
             Pane::Wave => "wave",
             Pane::Cover => "cover",
             Pane::Index => "index",
@@ -89,19 +92,27 @@ struct Area {
     rows: (usize, usize),
 }
 
+/// How wide a column or how tall a row is.
 #[derive(Clone, Copy, Debug)]
-enum Height {
+enum Extent {
     Of(Constraint),
-    /// As tall as what is drawn there is wide, up to half of the view.
+    /// A row as tall as what is drawn there is wide, up to half of the view.
     Square,
-    /// As tall as the list there has something to show for.
+    /// As much as what is drawn there has something to show for.
     Fit,
+}
+
+impl Extent {
+    /// Takes what room is left, rather than a number of cells.
+    fn is_flexible(&self) -> bool {
+        matches!(self, Extent::Of(size) if !matches!(size, Constraint::Length(_)))
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Grid {
-    columns: Vec<Constraint>,
-    rows: Vec<Height>,
+    columns: Vec<Extent>,
+    rows: Vec<Extent>,
     gap: u16,
     gap_rows: u16,
     drawers: Vec<Pane>,
@@ -129,6 +140,8 @@ pub struct Room<'a> {
     /// How many rows a list needs, by its name in the drawing, where it can have
     /// so many.
     pub rows: &'a dyn Fn(Pane, &str, u16) -> u16,
+    /// How many columns the text of a title needs, by its name in the drawing.
+    pub columns: &'a dyn Fn(&str) -> u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,11 +187,17 @@ pub fn parse_size(word: &str) -> Result<Constraint> {
     })
 }
 
-fn parse_height(word: &str) -> Result<Height> {
+fn parse_height(word: &str) -> Result<Extent> {
     match word {
-        "square" => Ok(Height::Square),
-        "fit" => Ok(Height::Fit),
-        size => parse_size(size).map(Height::Of),
+        "square" => Ok(Extent::Square),
+        word => parse_width(word),
+    }
+}
+
+fn parse_width(word: &str) -> Result<Extent> {
+    match word {
+        "fit" => Ok(Extent::Fit),
+        size => parse_size(size).map(Extent::Of),
     }
 }
 
@@ -253,23 +272,31 @@ impl Grid {
         for (y, height) in rows.iter().enumerate() {
             let mut alone = spans.values().filter(|a| a.rows == (y, y + 1));
             match height {
-                Height::Of(_) => {}
-                Height::Square => ensure!(
+                Extent::Of(_) => {}
+                Extent::Square => ensure!(
                     alone.next().is_some(),
                     "a square row needs something drawn in that row alone"
                 ),
-                Height::Fit => ensure!(
+                Extent::Fit => ensure!(
                     alone.any(|a| matches!(a.pane, Some(Pane::Queue | Pane::Records))),
                     "a row can only fit the queue or the records, drawn in that row alone"
                 ),
             }
+        }
+        let columns = sizes(drawing.columns.as_deref(), parse_width, width, "columns")?;
+        for (x, _) in columns.iter().enumerate().filter(|(_, c)| matches!(c, Extent::Fit)) {
+            let mut alone = spans.values().filter(|a| a.columns == (x, x + 1));
+            ensure!(
+                alone.any(|a| a.pane == Some(Pane::Title)),
+                "a column can only fit a title, drawn in that column alone"
+            );
         }
         let drawer = |name: &str| {
             let pane = Pane::named(name).filter(|pane| pane.is_list());
             pane.with_context(|| format!("drawers lists {name:?}, which is not a list"))
         };
         Ok(Grid {
-            columns: sizes(drawing.columns.as_deref(), parse_size, width, "columns")?,
+            columns,
             rows,
             gap: drawing.gap,
             gap_rows: drawing.gap_rows,
@@ -364,36 +391,40 @@ impl Views {
             return empty.push(name.to_string());
         }
         let spans = |areas: &[&Area], of: fn(&Area) -> (usize, usize)| areas.iter().map(|a| of(a)).collect::<Vec<_>>();
-        let gives: Vec<bool> = grid.columns.iter().map(is_flexible).collect();
+        let gives: Vec<bool> = grid.columns.iter().map(Extent::is_flexible).collect();
         let columns = open(&gives, &spans(&gone, |a| a.columns), &spans(&shown, |a| a.columns));
-        let gives = grid.rows.iter().map(|height| match height {
-            Height::Of(size) => is_flexible(size),
-            Height::Square | Height::Fit => false,
-        });
-        let gives: Vec<bool> = gives.collect();
+        let gives: Vec<bool> = grid.rows.iter().map(Extent::is_flexible).collect();
         let rows = open(&gives, &spans(&gone, |a| a.rows), &spans(&shown, |a| a.rows));
 
-        let widths = columns.iter().map(|i| grid.columns[*i]);
+        let widths = columns.iter().map(|x| match grid.columns[*x] {
+            Extent::Of(size) => size,
+            _ => {
+                let alone = shown.iter().filter(|a| a.columns == (*x, x + 1));
+                let titles = alone.filter(|a| a.pane == Some(Pane::Title));
+                let needs = titles.map(|a| (room.columns)(&a.name)).max().unwrap_or(0);
+                Constraint::Length(needs.min(area.width))
+            }
+        });
         let across = Layout::horizontal(widths).spacing(grid.gap).split(area);
         let across = |a: &Area| {
             let (first, last) = ends(a.columns, &columns, &across)?;
             Some((first.x, last.right().saturating_sub(first.x)))
         };
         let fixed = rows.iter().map(|y| match grid.rows[*y] {
-            Height::Of(Constraint::Length(rows)) => rows,
+            Extent::Of(Constraint::Length(rows)) => rows,
             _ => 0,
         });
         let spaces = grid.gap_rows.saturating_mul(rows.len().saturating_sub(1) as u16);
         let left = area.height.saturating_sub(fixed.fold(spaces, u16::saturating_add));
         let height = |y: &usize| match grid.rows[*y] {
-            Height::Of(size) => size,
-            Height::Square => {
+            Extent::Of(size) => size,
+            Extent::Square => {
                 let alone = shown.iter().filter(|a| a.rows == (*y, y + 1));
                 let wide = u32::from(alone.filter_map(|a| across(a)).map(|(_, w)| w).max().unwrap_or(0));
                 let tall = (wide * u32::from(cell.width)).div_ceil(u32::from(cell.height.max(1)));
                 Constraint::Length((tall as u16).min(area.height / 2))
             }
-            Height::Fit => {
+            Extent::Fit => {
                 let queue = shown.iter().find(|a| a.pane == Some(Pane::Queue));
                 let queue = queue.map_or(0, |a| (room.rows)(Pane::Queue, &a.name, left / 2).min(left / 2));
                 let needs = |a: &&Area| match a.pane? {
@@ -423,17 +454,12 @@ impl Views {
                     pane,
                     name: a.name.clone(),
                     area: rect,
-                    fits: a.rows.1 == a.rows.0 + 1 && matches!(grid.rows[a.rows.0], Height::Fit),
+                    fits: a.rows.1 == a.rows.0 + 1 && matches!(grid.rows[a.rows.0], Extent::Fit),
                 }),
                 None => self.place_into(&a.name, &Room { area: rect, ..*room }, out, empty),
             }
         }
     }
-}
-
-/// Takes what room is left, rather than a number of cells.
-fn is_flexible(size: &Constraint) -> bool {
-    !matches!(size, Constraint::Length(_))
 }
 
 /// The columns or rows that stay once some areas are gone. Each goes with what
@@ -474,7 +500,10 @@ mod tests {
     use super::*;
 
     fn views(text: &str) -> Result<Views> {
-        Views::parse(&toml::from_str(text)?, &BTreeSet::from(["records-small".to_string()]))
+        Views::parse(
+            &toml::from_str(text)?,
+            &BTreeSet::from(["records-small", "title-small"].map(String::from)),
+        )
     }
 
     fn error(text: &str) -> String {
@@ -489,6 +518,7 @@ mod tests {
             hidden: &hidden.iter().map(|n| n.to_string()).collect(),
             cursor: Some(cursor),
             rows: &|_, _, room| 6.min(room),
+            columns: &|name| name.len() as u16,
         };
         let placed = views.place("main", &room);
         placed.0.into_iter().map(|spot| (spot.pane, spot.area)).collect()
@@ -554,11 +584,29 @@ mod tests {
                 hidden: &hidden.iter().map(|name| name.to_string()).collect(),
                 cursor: None,
                 rows: &|pane, _, room| if pane == Pane::Queue { 6 } else { room },
+                columns: &|_| 0,
             };
             assert_eq!(v.place("main", &room).area(Pane::Records).unwrap().height, rows);
         }
         let error = error("[a]\nrows = \"1fr fit\"\ndraw = \"\"\"\nqueue\nindex\"\"\"");
         assert!(error.contains("a row can only fit the queue or the records"), "{error}");
+    }
+
+    #[test]
+    fn a_column_is_as_wide_as_the_title_in_it() {
+        let v = views("[main]\ncolumns = \"fit 3 1fr\"\ndraw = \"title-small . notes\"").unwrap();
+        let notes = |width, hidden: &[&str]| place(&v, (width, 5), hidden, Pane::Records);
+        assert_eq!(
+            notes(50, &[]),
+            [
+                (Pane::Title, Rect::new(0, 0, 11, 5)),
+                (Pane::Notes, Rect::new(14, 0, 36, 5))
+            ]
+        );
+        // The words come first.
+        assert_eq!(notes(11, &[]), notes(11, &["notes"]));
+        let error = error("[a]\ncolumns = \"fit 1fr\"\ndraw = \"index title\"");
+        assert!(error.contains("a column can only fit a title"), "{error}");
     }
 
     #[test]

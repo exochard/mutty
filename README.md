@@ -37,6 +37,7 @@ mutty --check
 | `u` | undo the last change to the queue |
 | `s` `r` | shuffle, repeat |
 | `b` | put the index away, or back |
+| `N` | the notes of the song as they come, in terminals with pictures |
 | `?` | every key and command |
 
 `:` takes the same commands by name, such as `:seek 1:30` or `:theme nord`. Songs you add come right after the one that plays, before the rest of the list, and carry `+1`, `+2` in the queue and in their record. They stay when you start another record.
@@ -55,14 +56,15 @@ views = ["mine"]
 
 [view.mine]
 columns = "2 40 3 1fr 2"
-rows = "1 12 4 1 1fr 1"
+rows = "1 7 6 5 1 1fr 1"
 draw = """
-. .     . .       .
-. cover . title   .
-. cover . wave    .
-. .     . .       .
-. queue . records .
-. line  line line .
+. .     . .        .
+. cover . title    .
+. cover . title-by .
+. cover . wave     .
+. .     . .        .
+. queue . records  .
+. line  line line  .
 """
 
 [pane.records]
@@ -73,7 +75,7 @@ sleeve = 12
 i = "toggle queue"
 ```
 
-`toggle` works for every pane and view, and what is left takes over the room. A name stands for all forms of it: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in one does twice.
+A name with a dash is a form of a pane with settings of its own: `[pane.title-by]` has the lines below the title. `toggle` works for every pane and view, and what is left takes over the room. It switches all forms of a name: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in one does twice.
 
 `mutty --themes` lists the palettes that ship with it, and `[colors]` changes single colours. Where a colour says `"cover"`, it comes from the covers. That is the built-in look; the other palettes keep to their own.
 

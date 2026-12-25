@@ -21,6 +21,7 @@ use crate::engine::{self, Engine, EngineEvent};
 use crate::layout::{Hidden, Pane, Placed, Room, is_form};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
 use crate::mpv::EntryId;
+use crate::notes::Notes;
 use crate::queue::{Coming, Queue};
 use crate::ui;
 
@@ -28,8 +29,8 @@ pub enum Msg {
     Term(Event),
     Engine(EngineEvent),
     Scanned(Scanned),
-    /// More of the covers has been made.
-    Covers,
+    /// More of what is drawn has been made.
+    Ready,
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -177,6 +178,9 @@ pub struct App {
     engine: Engine,
     /// Pixels of a cell.
     pub cell: Size,
+    /// Whether the terminal shows pictures. Notes painted with cells would be a
+    /// mess, so without them there are none.
+    pub has_pictures: bool,
     /// Whether the terminal can write in several sizes.
     pub large_text: bool,
     /// The folder mutty was opened on, beside those in the settings.
@@ -203,6 +207,8 @@ pub struct App {
     pub volume: f64,
     pub muted: bool,
     pub analysis: Option<Arc<Analysis>>,
+    /// The notes of the song that plays and of the next, while they show.
+    pub notes: Vec<Arc<Notes>>,
     /// The song the cursor is on while the queue is empty, and since when.
     resting: Option<(PathBuf, Instant)>,
     pub tab: usize,
@@ -277,6 +283,7 @@ impl App {
             tx,
             engine,
             cell: Size::new(1, 2),
+            has_pictures: false,
             large_text,
             here,
             folders: BTreeMap::new(),
@@ -293,6 +300,7 @@ impl App {
             volume,
             muted: false,
             analysis: None,
+            notes: Vec::new(),
             resting: None,
             tab: 0,
             hidden,
@@ -373,8 +381,8 @@ impl App {
             Msg::Term(event) => return self.input(event),
             Msg::Engine(event) => self.heard(event),
             Msg::Scanned(scanned) => self.scanned(scanned),
-            // They are on screen, and every message brings a new drawing.
-            Msg::Covers => {}
+            // Every message brings a new drawing.
+            Msg::Ready => {}
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -580,6 +588,28 @@ impl App {
         // Without a thread for it the song plays all the same, only unseen.
         self.analysis = Analysis::start(&song).ok();
         None
+    }
+
+    /// Find the notes of the song that plays and then those of the next one, as
+    /// long as there is a place for them.
+    pub fn tend_notes(&mut self) {
+        let is_shown = self.placed.area(Pane::Notes).is_some() && self.playback.is_playing();
+        let places = [self.queue.at(), self.queue.upcoming()].into_iter().flatten();
+        let songs = places.filter_map(|place| Some(self.queue.song(place)?.path.clone()));
+        let wanted: Vec<PathBuf> = songs.filter(|_| is_shown).collect();
+        for old in self.notes.extract_if(.., |notes| !wanted.contains(&notes.file)) {
+            old.cancel();
+        }
+        if self.notes.iter().all(|notes| notes.found().is_some())
+            && let Some(song) = wanted
+                .iter()
+                .find(|song| self.notes.iter().all(|notes| notes.file != **song))
+        {
+            let tx = self.tx.clone();
+            // Without a main loop there is nobody to draw them for.
+            let notes = Notes::start(song, move || drop(tx.send(Msg::Ready)));
+            self.notes.extend(notes.ok());
+        }
     }
 
     /// Tell mpv what comes after this song, so the change has no gap.
@@ -1197,7 +1227,7 @@ impl App {
     fn toggle(&mut self, name: &str) {
         match self.toggled(name) {
             Some(hidden) => self.hidden = hidden,
-            None => self.complain(format!("There is no {name} on this screen")),
+            None => self.complain(format!("This screen has no {name}")),
         }
     }
 
@@ -1215,12 +1245,17 @@ impl App {
     /// What a tab puts where on the screen as it is, with the drawer open that
     /// the cursor is in, or all of them.
     pub fn place(&self, tab: usize, hidden: &Hidden, cursor: Option<Pane>) -> Placed {
+        let mut hidden = hidden.clone();
+        if !self.has_pictures {
+            hidden.insert(Pane::Notes.name().to_string());
+        }
         let room = Room {
             area: self.screen,
             cell: self.cell,
-            hidden,
+            hidden: &hidden,
             cursor,
             rows: &|pane, name, room| ui::rows(self, pane, name, room),
+            columns: &|name| ui::columns(self, name),
         };
         self.settings.views.place(&self.settings.tabs[tab], &room)
     }

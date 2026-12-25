@@ -36,12 +36,14 @@ pub enum Layer {
     Ground,
     Sleeve,
     Line,
+    /// Where a line that moves fades out.
+    Veil,
     Mark,
     Shade,
 }
 
-/// Which part of a picture shows, in pixels, and how many of them it is moved
-/// from the corner of its first cell.
+/// Which part of a picture shows, in pixels, and how many of them it is moved to
+/// the right and down from the corner of its first cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Part {
     pub x: u32,
@@ -49,6 +51,20 @@ pub struct Part {
     pub width: u32,
     pub height: u32,
     pub right: u16,
+    pub down: u16,
+}
+
+impl Part {
+    /// The cells that some of it lies in, from the first one on.
+    fn covers(&self, (x, y): (u16, u16), cell: Size) -> Rect {
+        let cells = |pixels: u32, moved: u16, of: u16| (pixels + u32::from(moved)).div_ceil(of.max(1).into()) as u16;
+        Rect {
+            x,
+            y,
+            width: cells(self.width, self.right, cell.width),
+            height: cells(self.height, self.down, cell.height),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,14 +167,7 @@ impl Pictures {
             height: part.height.min(image.height().saturating_sub(part.y)),
             ..part
         };
-        let cell = self.cell();
-        let covered = Rect {
-            x: at.0,
-            y: at.1,
-            width: (part.width + u32::from(part.right)).div_ceil(cell.width.max(1).into()) as u16,
-            height: part.height.div_ceil(cell.height.max(1).into()) as u16,
-        }
-        .intersection(buffer.area);
+        let covered = part.covers(at, self.cell()).intersection(buffer.area);
         if part.width == 0 || part.height == 0 || covered.is_empty() {
             return;
         }
@@ -211,18 +220,8 @@ impl Pictures {
     /// Take away what would show through cells without a ground.
     pub fn uncover(&mut self, area: Rect) {
         let cell = self.cell;
-        self.wanted.retain(|(_, place)| {
-            let Part {
-                width, height, right, ..
-            } = place.part;
-            let covered = Rect {
-                x: place.x,
-                y: place.y,
-                width: (width + u32::from(right)).div_ceil(cell.width.max(1).into()) as u16,
-                height: height.div_ceil(cell.height.max(1).into()) as u16,
-            };
-            !covered.intersects(area)
-        });
+        self.wanted
+            .retain(|(_, place)| !place.part.covers((place.x, place.y), cell).intersects(area));
     }
 
     /// Bring the terminal from what the last drawing had to what this one wants.
@@ -348,11 +347,12 @@ fn order(out: &mut Vec<u8>, id: u32, turn: u32, place: &Place) -> io::Result<()>
         width,
         height,
         right,
+        down,
     } = place.part;
     let depth = UNDER_GROUNDS - 9 + place.layer as i32;
     write!(
         out,
-        "\x1b[{};{}H\x1b_Ga=p,i={id},p={turn},x={x},y={y},w={width},h={height},X={right},z={depth},C=1,q=2\x1b\\",
+        "\x1b[{};{}H\x1b_Ga=p,i={id},p={turn},x={x},y={y},w={width},h={height},X={right},Y={down},z={depth},C=1,q=2\x1b\\",
         place.y + 1,
         place.x + 1
     )
@@ -361,14 +361,18 @@ fn order(out: &mut Vec<u8>, id: u32, turn: u32, place: &Place) -> io::Result<()>
 fn paint(buffer: &mut Buffer, image: &RgbaImage, covered: Rect, part: Part) {
     for place in covered.positions() {
         let x = u32::from(place.x - covered.x) + part.x;
-        let y = u32::from(place.y - covered.y) * 2 + part.y;
+        let y = i64::from(place.y - covered.y) * 2 + i64::from(part.y) - i64::from(part.down);
         if x >= part.x + part.width {
             continue;
         }
         let cell = &mut buffer[place];
         let below = cell.bg;
-        let pixel = |y: u32| {
-            let pixel = image.get_pixel_checked(x, y).filter(|_| y < part.y + part.height);
+        let pixel = |y: i64| {
+            let shown = i64::from(part.y)..i64::from(part.y + part.height);
+            let pixel = shown
+                .contains(&y)
+                .then(|| image.get_pixel_checked(x, y as u32))
+                .flatten();
             over(pixel.map_or([0; 4], |p| p.0), below)
         };
         let (top, bottom) = (pixel(y), pixel(y + 1));

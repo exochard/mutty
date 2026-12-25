@@ -76,6 +76,42 @@ impl Tint {
         self.shade(0.3, 0.6 * self.depth)
     }
 
+    /// The one of a colour that is given.
+    pub fn like(color: Color) -> Self {
+        let Color::Rgb(r, g, b) = color else {
+            // The terminal's own are not known, and grey goes with all of them.
+            return Tint {
+                chroma: 0.0,
+                ..Tint::LAMP
+            };
+        };
+        let (_, a, b) = to_oklab([r, g, b]);
+        Tint {
+            chroma: a.hypot(b),
+            hue: b.atan2(a),
+            depth: 1.0,
+        }
+    }
+
+    /// For a pitch between the lowest, 0, and the highest, 1: the hue turns a
+    /// little around that of the record, and what is high is pale.
+    pub fn pitch(self, place: f32, on_light: bool) -> Color {
+        // Lightness, how much colour, and how far the hue is turned.
+        const STEPS: [[f32; 3]; 5] = [
+            [0.50, 1.0, -0.7],
+            [0.60, 1.15, -0.35],
+            [0.72, 1.15, 0.0],
+            [0.82, 0.8, 0.2],
+            [0.89, 0.4, 0.4],
+        ];
+        let at = place.clamp(0.0, 1.0) * (STEPS.len() - 1) as f32;
+        let below = (at as usize).min(STEPS.len() - 2);
+        let mix = |i: usize| STEPS[below][i] + (STEPS[below + 1][i] - STEPS[below][i]) * (at - below as f32);
+        let lightness = if on_light { 0.2 + mix(0) * 0.45 } else { mix(0) };
+        let hue = self.hue + mix(2);
+        Tint { hue, ..self }.shade(lightness, mix(1))
+    }
+
     fn shade(self, lightness: f32, share: f32) -> Color {
         let chroma = self.chroma * share;
         let rgb = from_oklab(lightness, chroma * self.hue.cos(), chroma * self.hue.sin());
