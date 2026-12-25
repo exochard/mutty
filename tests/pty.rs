@@ -82,6 +82,10 @@ fn settings(home: &Path, more: &str) {
     fs::rename(part, home.join("config/mutty/config.toml")).unwrap();
 }
 
+fn bus(home: &Path) -> String {
+    format!("unix:path={}", home.join("bus").display())
+}
+
 struct Term {
     keyboard: File,
     line: OwnedFd,
@@ -125,10 +129,16 @@ impl Term {
         let before = flags(&line);
         let stdio = || Stdio::from(line.try_clone().unwrap());
         command.stdin(stdio()).stdout(stdio()).stderr(stdio());
+        // Nobody listens there, unless a test starts a bus of its own.
+        let has_bus = command.get_envs().any(|(name, _)| name == "DBUS_SESSION_BUS_ADDRESS");
+        if !has_bus {
+            command.env("DBUS_SESSION_BUS_ADDRESS", bus(&home));
+        }
         command
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("XDG_STATE_HOME", home.join("state"));
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_RUNTIME_DIR", home.join("run"));
         command.env("TERM", "xterm-256color").current_dir(&home);
         // SAFETY: both calls are allowed between fork and exec.
         unsafe {
@@ -1017,6 +1027,194 @@ fn songs_show_even_when_they_cannot_be_remembered() {
     let t = Term::run(home, Command::new(BIN));
     t.see("Harbour");
     t.see("could not be saved");
+}
+
+/// A desktop's bus, and what is said on it about a player.
+struct Bus {
+    daemon: Child,
+    connection: zbus::blocking::Connection,
+    said: Arc<Mutex<String>>,
+}
+
+impl Bus {
+    fn start(home: &Path) -> Bus {
+        let mut daemon = Command::new("dbus-daemon");
+        daemon.args(["--session", "--nofork", "--print-address"]);
+        daemon.arg(format!("--address={}", bus(home))).stdout(Stdio::piped());
+        let mut daemon = daemon.spawn().expect("dbus-daemon is the bus for this test");
+        // It tells its address once it can be reached.
+        let _ = daemon.stdout.as_mut().unwrap().read(&mut [0; 9]).unwrap();
+        let address = bus(home);
+        let connect = || zbus::blocking::connection::Builder::address(address.as_str())?.build();
+        let connection: zbus::Result<_> = connect();
+        let connection = connection.unwrap();
+        let said = Arc::new(Mutex::new(String::new()));
+        let (ears, heard) = (connection.clone(), said.clone());
+        let rule = "type='signal',path='/org/mpris/MediaPlayer2'";
+        let signals = zbus::blocking::MessageIterator::for_match_rule(rule, &ears, None).unwrap();
+        std::thread::spawn(move || {
+            for signal in signals.flatten() {
+                let (name, body) = (signal.header().member().unwrap().to_string(), signal.body());
+                let body = body.deserialize::<zbus::zvariant::Structure>();
+                let told = body.map_or_else(|_| String::new(), |body| format!("{body:?}"));
+                heard.lock().unwrap().push_str(&format!("{name} {told}\n"));
+            }
+        });
+        Bus {
+            daemon,
+            connection,
+            said,
+        }
+    }
+
+    fn player(&self, name: &str) -> zbus::blocking::Proxy<'static> {
+        let name = format!("org.mpris.MediaPlayer2.{name}");
+        let (path, player) = ("/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player");
+        zbus::blocking::proxy::Builder::new(&self.connection)
+            .destination(name)
+            .and_then(|proxy| proxy.path(path)?.interface(player))
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn hear(&self, wanted: &str) {
+        let start = Instant::now();
+        while !self.said.lock().unwrap().contains(wanted) {
+            let said = self.said.lock().unwrap().clone();
+            assert!(start.elapsed() < LIMIT, "waited for {wanted}; what was said is\n{said}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.said.lock().unwrap().clear();
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+#[test]
+fn media_keys_and_the_panel_work() {
+    let home = home("desktop");
+    let bus = Bus::start(&home);
+    let mut command = Command::new(BIN);
+    command.arg(music());
+    let mut t = Term::run(home, command);
+    t.see("Orchard");
+    t.keys("G\r");
+    t.see("4/4");
+    bus.hear("Playing");
+    let player = bus.player("mutty");
+    let ask = |what: &str| player.call_method(what, &()).unwrap();
+    let is = |what: &str| player.get_property::<String>(what).unwrap();
+    assert_eq!(is("PlaybackStatus"), "Playing");
+    ask("PlayPause");
+    t.see("paused");
+    bus.hear("Paused");
+    // Twice is as good as once.
+    ask("Pause");
+    ask("Play");
+    bus.hear("Playing");
+    ask("Play");
+    assert_eq!(is("PlaybackStatus"), "Playing");
+
+    type Data = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
+    let data: Data = player.get_property("Metadata").unwrap();
+    let told = format!("{data:?}");
+    for wanted in ["Long[31m Way", "Otto", "Fields", "/music/4.opus", "I64(6000"] {
+        assert!(told.contains(wanted), "{wanted} in {told}");
+    }
+    let track: zbus::zvariant::ObjectPath = data["mpris:trackid"].downcast_ref().unwrap();
+    player.call_method("SetPosition", &(&track, 30_000_000i64)).unwrap();
+    bus.hear("Seeked");
+    t.see("4/4  0:3");
+    assert!((30_000_000..40_000_000).contains(&player.get_property::<i64>("Position").unwrap()));
+    // One that has long gone is not sought.
+    let gone = zbus::zvariant::ObjectPath::try_from("/mutty/entry/999").unwrap();
+    player.call_method("SetPosition", &(gone, 50_000_000i64)).unwrap();
+    player.call_method("Seek", &(-20_000_000i64)).unwrap();
+    t.see("4/4  0:1");
+
+    player.set_property("Volume", 0.4).unwrap();
+    t.see("Volume 40%");
+    player.set_property("LoopStatus", "Playlist").unwrap();
+    t.see("repeat all");
+    assert_eq!(is("LoopStatus"), "Playlist");
+    ask("Next");
+    t.see("Harbour  Mina");
+    bus.hear("Harbour");
+    ask("Stop");
+    bus.hear("Stopped");
+
+    // Told to quit, it leaves nothing behind.
+    let place = "/org/mpris/MediaPlayer2";
+    let root = zbus::blocking::Proxy::new(
+        &bus.connection,
+        "org.mpris.MediaPlayer2.mutty",
+        place,
+        "org.mpris.MediaPlayer2",
+    );
+    let run = t.home.join("run");
+    assert_eq!(fs::read_dir(&run).unwrap().count(), 1);
+    root.unwrap().call_method("Quit", &()).unwrap();
+    assert!(t.ended().success());
+    assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
+}
+
+#[test]
+fn a_cover_reaches_the_panel_and_a_second_player_has_its_own_name() {
+    let home = home("desktop-two");
+    let bus = Bus::start(&home);
+    let folder = home.join("covers");
+    fs::create_dir_all(&folder).unwrap();
+    fs::copy(music().join("4.opus"), folder.join("4.opus")).unwrap();
+    fs::write(folder.join("cover.jpg"), "a picture").unwrap();
+    let mut command = Command::new(BIN);
+    command.arg(folder.join("4.opus"));
+    let mut t = Term::run(home, command);
+    t.see("1/1  0:0");
+    bus.hear("mpris:artUrl");
+    let covers = fs::read_dir(t.home.join("run"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let cover = fs::read_dir(covers).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read_to_string(cover).unwrap(), "a picture");
+
+    let mut command = Command::new(BIN);
+    command.arg(music());
+    let second = self::home("desktop-second");
+    command.env("DBUS_SESSION_BUS_ADDRESS", self::bus(&t.home));
+    let other = Term::run(second, command);
+    other.see("Orchard");
+    let name = format!("mutty.instance{}", other.child.id());
+    let status = |name: &str| bus.player(name).get_property::<String>("PlaybackStatus");
+    let start = Instant::now();
+    while status(&name).is_err() {
+        assert!(start.elapsed() < LIMIT, "{name} is not there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        (status(&name).unwrap(), status("mutty").unwrap()),
+        ("Stopped".into(), "Playing".into())
+    );
+    // Switched off, it is no longer there.
+    settings(&t.home, "desktop = false");
+    t.see("Settings loaded");
+    let start = Instant::now();
+    while status("mutty").is_ok() {
+        assert!(start.elapsed() < LIMIT, "it is still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.keys("q");
+    assert!(t.ended().success());
 }
 
 #[test]

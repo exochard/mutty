@@ -22,6 +22,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 toml = "1"
 unicode-width = "0.2"
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
 vt100 = "0.16"

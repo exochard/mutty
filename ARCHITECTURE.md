@@ -13,6 +13,7 @@ mutty is one process. libmpv decodes and plays inside it, and ratatui draws the 
 | `covers` (`gallery.rs`) | the pictures on screen: finding covers, decoding and scaling them; half as many as there are processors | `Ready`, when more are |
 | `analysis` (`analysis.rs`) | a second, silent mpv core for one song | nothing; the drawing reads what has been heard so far |
 | `notes` (`notes.rs`) | the same for the notes of the song that plays, and then of the next one | `Ready`, when all are found |
+| `desktop` (`desktop.rs`) | the connection to the session's D-Bus, and the cover of the song that plays as a file for the panel; zbus answers calls on threads of its own | `Wish` |
 | `settings`, `signals` | watching the settings file; SIGTERM, SIGINT, SIGHUP | `Settings`, `End` |
 
 Workers report through one channel. The main loop draws, waits for a message or the next moment that changes the picture, applies everything that has arrived, and draws again. With nothing playing it sleeps.
@@ -30,6 +31,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `app.rs`: what each key, click and message does.
 - `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/stage.rs` has the title and the wave, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.
+- `desktop.rs`: MPRIS, for media keys and panels. The main loop hands it a copy of what plays when something in it is new; what others ask for comes back as a `Wish`.
 - `analysis.rs`: how loud a song is, 30 times a second. `notes.rs`: which notes it is made of, found only while they show.
 - `term.rs`: terminal modes, the window background, Ctrl-Z, and giving the terminal back.
 - `text.rs`: cleaning, measuring and cutting text; clock times.

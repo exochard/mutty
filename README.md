@@ -46,6 +46,8 @@ The mouse works too: a click chooses a song or a record, a double click plays it
 
 Close mutty in the middle of a song, and the next time it opens with that song, paused at the same second, with the queue and the cursor where they were. `resume = false` in the settings starts it empty instead.
 
+Media keys work, and the desktop's panel shows the song and its cover, on every desktop that knows MPRIS. `playerctl` reaches it as `mutty`. `desktop = false` switches that off.
+
 ## Make it yours
 
 Settings live in `~/.config/mutty/config.toml`. `mutty --settings` prints the built-in ones with their explanations; copy the parts you want to change. The running player follows when you save. A mistake is named, and the old settings stay until it is fixed.

@@ -177,6 +177,8 @@ pub struct Settings {
     pub mouse: bool,
     /// Go on with the queue of the last time.
     pub resume: bool,
+    /// Listen to media keys and tell the desktop what plays.
+    pub desktop: bool,
     pub pictures: Way,
     /// Tab order.
     pub tabs: Vec<String>,
@@ -205,6 +207,7 @@ struct File {
     theme: String,
     mouse: bool,
     resume: bool,
+    desktop: bool,
     views: Vec<String>,
     hide: Hidden,
     show: Hidden,
@@ -659,6 +662,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         folders,
         mouse: file.mouse,
         resume: file.resume,
+        desktop: file.desktop,
         pictures: file.pictures,
         tabs: file.views,
         hide,

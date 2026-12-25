@@ -150,8 +150,7 @@ pub struct Cover {
 
 impl Cover {
     pub fn of(song: &Path) -> Self {
-        let bytes = embedded(song).or_else(|| beside(song));
-        let image = bytes.and_then(|bytes| contain(|| image::load_from_memory(&bytes).ok()).flatten());
+        let image = picture(song).and_then(|bytes| contain(|| image::load_from_memory(&bytes).ok()).flatten());
         let image = image.map(|image| {
             let side = image.width().min(image.height());
             image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side)
@@ -270,6 +269,11 @@ fn channels(color: Color) -> [f32; 3] {
         Color::Rgb(r, g, b) => [r, g, b].map(f32::from),
         _ => [0.0; 3],
     }
+}
+
+/// The cover of a song as it is kept, in the song or beside it.
+pub fn picture(song: &Path) -> Option<Vec<u8>> {
+    embedded(song).or_else(|| beside(song))
 }
 
 fn embedded(song: &Path) -> Option<Vec<u8>> {

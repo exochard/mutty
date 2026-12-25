@@ -12,6 +12,9 @@ mouse = true
 # Open with the song, the second and the queue that mutty was closed with, paused.
 resume = true
 
+# Media keys, and the player controls in the panel of the desktop.
+desktop = true
+
 # How covers are drawn: kitty lays them under the text, blocks paints them with
 # coloured cells, and auto takes the best the terminal can do.
 pictures = "auto"

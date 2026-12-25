@@ -17,6 +17,7 @@ use crate::analysis::Analysis;
 use crate::browser::{self, Browser, Place, PlaceRow};
 use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume, specs};
 use crate::config::{self, Settings, Source};
+use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::engine::{self, Engine, EngineEvent};
 use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
@@ -30,6 +31,8 @@ pub enum Msg {
     Term(Event),
     Engine(EngineEvent),
     Scanned(Scanned),
+    /// From a media key or the panel.
+    Desktop(Wish),
     /// More of what is drawn has been made.
     Ready,
     /// The settings file has changed.
@@ -47,7 +50,7 @@ macro_rules! message_from {
         })*
     };
 }
-message_from!(Term(Event), Engine(EngineEvent), Scanned(Scanned));
+message_from!(Term(Event), Engine(EngineEvent), Scanned(Scanned), Desktop(Wish));
 
 /// What the main loop does after an update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +221,7 @@ pub struct App {
     pub playback: Playback,
     /// Keeps where things stand, unless files were opened for once.
     keeper: Option<Keeper>,
+    desktop: Option<Desktop>,
     pub volume: f64,
     pub muted: bool,
     pub analysis: Option<Arc<Analysis>>,
@@ -313,6 +317,7 @@ impl App {
             menu: None,
             playback: Playback::default(),
             keeper: None,
+            desktop: None,
             volume,
             muted: false,
             analysis: None,
@@ -394,6 +399,77 @@ impl App {
         None
     }
 
+    /// Tell the desktop what is new, as long as that is wanted.
+    pub fn tend_desktop(&mut self) {
+        if !self.settings.desktop {
+            self.desktop = None;
+            return;
+        }
+        if self.desktop.is_none() {
+            match Desktop::start(self.tx.clone()) {
+                Ok(desktop) => self.desktop = Some(desktop),
+                Err(e) => {
+                    self.settings.desktop = false;
+                    return self.complain(format!("Media keys do not work: {e}"));
+                }
+            }
+        }
+        let song = self
+            .queue
+            .at()
+            .and_then(|at| Some((self.queue.id(at)?, self.queue.song(at)?.clone())));
+        let facts = Facts {
+            length: song.as_ref().map_or(0.0, |_| self.length()),
+            song,
+            status: match self.playback.is_on() {
+                true if self.playback.paused => Status::Paused,
+                true => Status::Playing,
+                false => Status::Stopped,
+            },
+            can_play: self.subject().is_some(),
+            has_next: self.queue.beside(Step::Next).is_some(),
+            has_previous: self.queue.at().is_some(),
+            volume: self.volume / 100.0,
+            is_shuffled: self.queue.shuffled,
+            repeat: self.queue.repeat,
+        };
+        let clock = Clock {
+            secs: self.playback.position(),
+            at: Instant::now(),
+            runs: self.playback.is_running(),
+        };
+        if let Some(desktop) = &mut self.desktop {
+            desktop.tell(facts, clock);
+        }
+    }
+
+    /// Do what a media key or the panel asks for.
+    fn wished(&mut self, wish: Wish) -> Next {
+        let is_heard = self.playback.is_playing() && !self.playback.paused;
+        let position = self.playback.position();
+        match wish {
+            Wish::Play if is_heard => {}
+            Wish::Pause if !is_heard => {}
+            Wish::Play | Wish::Pause | Wish::PlayPause => self.pause(),
+            Wish::Stop => self.halt(),
+            Wish::Skip(step) => self.skip(step),
+            Wish::SeekBy(secs) if self.playback.is_on() && position + secs > self.length() => self.skip(Step::Next),
+            Wish::SeekBy(secs) => self.seek(Seek::By(secs)),
+            Wish::SeekTo(entry, secs) => {
+                let on = self.queue.at().and_then(|at| self.queue.id(at));
+                if on == Some(entry) && (0.0..=self.length()).contains(&secs) {
+                    self.seek(Seek::To(secs));
+                }
+            }
+            Wish::Volume(share) => self.turn_volume(Volume::To(share * 100.0)),
+            Wish::Shuffle(on) if on == self.queue.shuffled => {}
+            Wish::Shuffle(_) => return self.run(&Command::Shuffle),
+            Wish::Repeat(repeat) => self.reorder(|queue| queue.repeat = repeat),
+            Wish::Quit => return Next::Quit,
+        }
+        Next::Go
+    }
+
     /// Read every folder, the one mutty was opened on first.
     fn scan(&mut self) {
         let folder = |row: &PlaceRow| match &row.place {
@@ -457,6 +533,7 @@ impl App {
             Msg::Term(event) => return self.input(event),
             Msg::Engine(event) => self.heard(event),
             Msg::Scanned(scanned) => self.scanned(scanned),
+            Msg::Desktop(wish) => return self.wished(wish),
             // Every message brings a new drawing.
             Msg::Ready => {}
             Msg::Settings => match self.source.load() {

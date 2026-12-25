@@ -6,6 +6,7 @@ mod browser;
 mod command;
 mod config;
 mod cover;
+mod desktop;
 mod engine;
 mod gallery;
 mod layout;
@@ -243,6 +244,7 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
             continue;
         }
 
+        app.tend_desktop();
         let waits = [app.tend_stand(), screen.next_change(app)];
         let until = waits.into_iter().flatten().min().map(|wait| Instant::now() + wait);
         let first = match until {
