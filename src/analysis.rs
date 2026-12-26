@@ -60,7 +60,7 @@ impl Analysis {
 
     fn run(&self) -> Result<()> {
         let (mut sum, mut count) = (0.0, 0);
-        listen(&self.file, &self.cancelled, |samples| {
+        listen(&self.file, RATE, &self.cancelled, |samples| {
             let mut moments = Vec::new();
             for [left, right] in samples {
                 sum += ((left + right) / 2.0).powi(2);
@@ -75,32 +75,33 @@ impl Analysis {
     }
 }
 
-/// Hear a whole file, left and right, as fast as it can be decoded.
-pub fn listen(file: &Path, cancelled: &AtomicBool, heard: impl FnMut(&[[f32; 2]]) + Send) -> Result<()> {
+/// Hear a whole file, left and right, as fast as it can be decoded, with so many
+/// samples a second.
+pub fn listen(file: &Path, rate: usize, cancelled: &AtomicBool, heard: impl FnMut(&[[f32; 2]]) + Send) -> Result<()> {
     let (samples, sink) = pipe()?;
     std::thread::scope(|scope| {
         // Ends when the decoder below closes its side of the pipe.
         scope.spawn(|| receive(samples, cancelled, heard));
-        decode(file, cancelled, sink)
+        decode(file, rate, cancelled, sink)
     })
 }
 
-fn decode(file: &Path, cancelled: &AtomicBool, sink: OwnedFd) -> Result<()> {
+fn decode(file: &Path, rate: usize, cancelled: &AtomicBool, sink: OwnedFd) -> Result<()> {
     // `sink` outlives the core below, so the number keeps its meaning.
     let path = format!("/proc/self/fd/{}", sink.as_raw_fd());
-    let rate = RATE.to_string();
+    let rate = rate.to_string();
     let core = engine::core(&[
         ("ao", "pcm"),
         ("ao-pcm-file", &path),
         ("ao-pcm-waveheader", "no"),
         ("audio-samplerate", &rate),
         ("audio-channels", "stereo"),
-        ("audio-format", "s16"),
+        ("audio-format", "float"),
         // It goes through the song once and never back.
         ("demuxer-max-bytes", "4MiB"),
         ("demuxer-max-back-bytes", "0"),
     ])?;
-    core.load(file, Load::Now)?;
+    core.load(file, Load::Now, &[])?;
     while !cancelled.load(Ordering::Relaxed) {
         match core.wait_event(0.1) {
             Event::EndFile(_, EndReason::Eof | EndReason::NoSound) | Event::Shutdown => break,
@@ -122,13 +123,17 @@ fn receive(mut samples: File, cancelled: &AtomicBool, mut heard: impl FnMut(&[[f
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let (pairs, _) = bytes[..read].as_chunks::<4>();
-        let level = |low, high| f32::from(i16::from_ne_bytes([low, high])) / 32768.0;
+        let (pairs, _) = bytes[..read].as_chunks::<8>();
         both.clear();
-        both.extend(pairs.iter().map(|[a, b, c, d]| [level(*a, *b), level(*c, *d)]));
+        both.extend(pairs.iter().map(|[a, b, c, d, e, f, g, h]| {
+            [
+                f32::from_ne_bytes([*a, *b, *c, *d]),
+                f32::from_ne_bytes([*e, *f, *g, *h]),
+            ]
+        }));
         heard(&both);
         // A pair can be cut in two; its beginning waits for the rest.
-        let whole = read - read % 4;
+        let whole = read - read % 8;
         bytes.copy_within(whole..read, 0);
         held = read - whole;
     }

@@ -15,6 +15,7 @@ pub enum Pane {
     Wave,
     Cover,
     About,
+    Tuning,
     Index,
     Records,
     Queue,
@@ -22,13 +23,14 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 10] = [
+    pub const ALL: [Pane; 11] = [
         Pane::Tabs,
         Pane::Title,
         Pane::Notes,
         Pane::Wave,
         Pane::Cover,
         Pane::About,
+        Pane::Tuning,
         Pane::Index,
         Pane::Records,
         Pane::Queue,
@@ -43,6 +45,7 @@ impl Pane {
             Pane::Wave => "wave",
             Pane::Cover => "cover",
             Pane::About => "about",
+            Pane::Tuning => "tuning",
             Pane::Index => "index",
             Pane::Records => "records",
             Pane::Queue => "queue",

@@ -393,6 +393,195 @@ fn files_that_do_not_play_are_named_and_passed_over() {
 }
 
 #[test]
+fn a_song_is_tuned_and_compared_with_itself() {
+    let home = home("tuned");
+    settings(&home, "");
+    let kept = home.join("cache/mutty/tuning");
+    let mut command = Command::new(BIN);
+    command.arg(music().join("4.opus"));
+    let mut t = Term::run(home, command);
+    t.see("/ 1:00");
+    t.keys("c");
+    t.see("Nothing to compare");
+    t.keys("S");
+    t.see("tuned");
+    let start = Instant::now();
+    while !kept.exists() {
+        assert!(start.elapsed() < LIMIT, "the song was never heard");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.keys("c");
+    t.see("Raw, equally loud");
+    // The filter made for another place in the song knows it too.
+    t.keys("0");
+    t.see("0:00 / 1:00");
+    t.keys("c");
+    t.see("Tuned");
+    t.keys("S");
+    t.see("The song as it is");
+    t.see("0:01 / 1:00");
+}
+
+/// What mutty plays: mpv writes it into a pipe, which is read twenty times as
+/// fast as it would be heard: until it has been, mpv answers to nothing.
+struct Sound(Arc<Mutex<Vec<f32>>>);
+
+impl Sound {
+    /// Samples in a second, and in the stretch that is looked at.
+    const RATE: usize = 48_000;
+    const STRETCH: usize = Sound::RATE / 5;
+    /// The song is two tones, which the tuning gives different gains.
+    const TONES: [f64; 2] = [75.0, 1000.0];
+
+    fn of(home: &Path) -> Sound {
+        // The name mpv gives to what its output `pcm` writes.
+        let pipe = home.join("audiodump.wav");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the name outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = heard.clone();
+        std::thread::spawn(move || {
+            // mpv opens it anew for each kind of samples.
+            while let Ok(mut pipe) = File::open(&pipe) {
+                let mut header = [0u8; 68];
+                if pipe.read_exact(&mut header).is_err() || header[34] != 32 {
+                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                    continue;
+                }
+                let mut bytes = vec![0u8; Sound::RATE / 50 * 8];
+                while pipe.read_exact(&mut bytes).is_ok() {
+                    let left = bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|both| both[..4].try_into().unwrap());
+                    kept.lock().unwrap().extend(left.map(f32::from_ne_bytes));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        Sound(heard)
+    }
+
+    /// Decibels that the first tone has over the second in what was heard last.
+    fn difference(&self) -> Option<f64> {
+        let heard = self.0.lock().unwrap();
+        let last = heard.last_chunk::<{ Sound::STRETCH }>()?;
+        let [low, high] = Sound::TONES.map(|tone| {
+            let turn = std::f64::consts::TAU * tone / Sound::RATE as f64;
+            let waves = last.iter().enumerate();
+            let (sin, cos) = waves.fold((0.0, 0.0), |(sin, cos), (i, v)| {
+                let (s, c) = (turn * i as f64).sin_cos();
+                (sin + s * f64::from(*v), cos + c * f64::from(*v))
+            });
+            sin.hypot(cos)
+        });
+        Some(20.0 * (low / high).log10())
+    }
+
+    #[track_caller]
+    fn until(&self, what: &str, test: &impl Fn(f64) -> bool) {
+        let start = Instant::now();
+        while !self.difference().is_some_and(test) {
+            assert!(start.elapsed() < LIMIT, "waited for {what}: {:?}", self.difference());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait for eight seconds of song. mpv is ahead of the pipe by more than one.
+    #[track_caller]
+    fn goes_on(&self) {
+        let heard = || self.0.lock().unwrap().len();
+        let (start, before) = (Instant::now(), heard());
+        while heard() < before + 8 * Sound::RATE {
+            assert!(start.elapsed() < LIMIT, "it stopped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The largest bend from one sample to the next. A tear is a sharp one.
+    fn sharpest(&self) -> f32 {
+        let heard = self.0.lock().unwrap();
+        let bends = heard.windows(3).map(|w| (w[0] - 2.0 * w[1] + w[2]).abs());
+        bends.fold(0.0, f32::max)
+    }
+}
+
+/// mutty playing songs of two tones over and over, tuned, and with much more bass
+/// than they have. Each runs on into the next.
+fn tuned(test: &str, songs: &[&str], secs: u32) -> (Term, Sound) {
+    let home = home(test);
+    let mut command = Command::new(BIN);
+    for (at, name) in songs.iter().enumerate() {
+        let song = home.join(name);
+        let [low, high] = Sound::TONES;
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "aevalsrc=0.1*sin(2*PI*{low}*t)+0.1*sin(2*PI*{high}*t):s={}:d={secs}:c=stereo",
+                Sound::RATE
+            ))
+            .args(["-metadata", "album=Tones", "-metadata", &format!("track={}", at + 1)])
+            .arg(&song)
+            .status();
+        assert!(made.unwrap().success());
+        command.arg(song);
+    }
+    settings(&home, "[tuning]\non = true\nbass = 9");
+    let config = home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(config, text.replace("\"null\"", "\"pcm\"")).unwrap();
+    let sound = Sound::of(&home);
+    let mut t = Term::run(home, command);
+    t.see("0:0");
+    t.keys("r");
+    (t, sound)
+}
+
+#[test]
+fn songs_that_run_on_do_so_while_they_are_tuned() {
+    let (t, sound) = tuned("runs-on", &["1.flac", "2.flac"], 20);
+    // The first time round they begin as they are, and go over once heard.
+    for place in ["1/2", "2/2", "1/2", "2/2"] {
+        t.see(place);
+        sound.until(place, &|d| d > 5.0);
+    }
+    sound.goes_on();
+    assert!(sound.sharpest() < 0.01, "a tear: {}", sound.sharpest());
+}
+
+#[test]
+fn what_is_heard_follows_the_keys_without_a_tear() {
+    let (mut t, sound) = tuned("sound", &["song.flac"], 60);
+    let (tuned, raw) = (|d: f64| d > 5.0, |d: f64| d.abs() < 0.3);
+    sound.until("tuned once it was heard", &tuned);
+    t.keys("c");
+    sound.until("raw", &raw);
+    t.keys("c");
+    sound.until("tuned again", &tuned);
+    assert!(sound.sharpest() < 0.01, "a tear: {}", sound.sharpest());
+    // mpv makes a new filter for another place in the song, with the recipe the
+    // song began with.
+    t.keys("c");
+    sound.until("raw before the seek", &raw);
+    let mut paused = |keys: &str| {
+        t.keys(" ");
+        t.see("paused");
+        t.keys(keys);
+        t.see("0:00 / 1:00");
+        t.keys(" ");
+    };
+    // Repeating is over: the next time round would mend what is wrong.
+    paused("rr0");
+    sound.goes_on();
+    assert!(raw(sound.difference().unwrap()));
+    // What is sent to a filter that is paused never reaches it.
+    paused("c0");
+    sound.until("tuned after a pause", &tuned);
+}
+
+#[test]
 fn a_broken_song_between_two_others_does_not_stop_the_music() {
     let home = home("broken-between");
     let broken = home.join("broken.mp3");

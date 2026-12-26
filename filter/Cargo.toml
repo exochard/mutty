@@ -1,0 +1,8 @@
+[package]
+name = "mutty-filter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "What mutty does to the sound, as a filter that mpv can load"
+publish = false

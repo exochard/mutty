@@ -1,0 +1,414 @@
+//! mutty's own sound. Each song is heard once in the background, compared with
+//! what recordings usually measure, and played through the filter in `filter/`
+//! with what it is short of. Off until it is asked for.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Result, bail};
+use mutty_filter::chain::{Filter, NUMBERS, heard};
+use mutty_filter::{CONTROLS, JOINED, SENT, SONG};
+use rustix::fs::{MemfdFlags, memfd_create};
+use serde::{Deserialize, Serialize};
+
+use crate::analysis::listen;
+use crate::engine;
+use crate::library::{Song, pack, read_kept, write_whole};
+use crate::mpv::{EndReason, Event, Load};
+
+mod measure;
+
+pub use measure::Taste;
+use measure::{Measure, RATE, Trial};
+pub use mutty_filter::chain::Recipe;
+
+/// What the filter is called in mpv's list of them.
+pub const LABEL: &str = "mutty";
+
+/// Seconds a song takes to its own sound when that is found while it plays, and
+/// to that of the song it runs on from.
+const EASE: f32 = 0.6;
+
+/// Recipes made another way than this version makes them are made again.
+const VERSION: u32 = 1;
+
+/// Whether songs are tuned, and what has been found out for it.
+pub struct Tuning {
+    pub is_on: bool,
+    /// The song as it is, equally loud, to compare with.
+    pub is_raw: bool,
+    known: Known,
+    at_work: Option<Arc<Listener>>,
+    /// How many filters there were, and recipes sent to one that runs: each has a
+    /// number of its own.
+    count: Cell<u32>,
+}
+
+impl Tuning {
+    /// With what earlier runs have kept in a file.
+    pub fn new(kept: PathBuf) -> Self {
+        Tuning {
+            is_on: false,
+            is_raw: false,
+            known: Known::read(kept),
+            at_work: None,
+            count: Cell::new(0),
+        }
+    }
+
+    /// `None` while a song has not been heard yet.
+    pub fn recipe(&self, song: &Song, taste: Taste) -> Option<Recipe> {
+        let recipe = self.known.find(song, taste)??;
+        let mix = if self.is_raw { 0.0 } else { 1.0 };
+        Some(Recipe { mix, ..recipe })
+    }
+
+    /// Whether a song is being heard, the one that plays before the next.
+    pub fn is_listening(&self) -> bool {
+        self.at_work.is_some()
+    }
+
+    fn next_number(&self) -> f32 {
+        self.count.set(self.count.get() + 1);
+        self.count.get() as f32
+    }
+
+    /// The filter for a song, as mpv's option `af` has it, and for a song that
+    /// runs into it. One that has not been heard yet begins as it is.
+    pub fn filter(&self, song: &Song, taste: Taste, before: Option<&Song>) -> Option<String> {
+        if !self.is_on {
+            return None;
+        }
+        // Within a record the change is not to be noticed.
+        let is_same = before.is_some_and(|before| !song.album.is_empty() && before.record() == song.record());
+        let recipe = Recipe {
+            glide: if is_same { EASE } else { 0.0 },
+            ..self.recipe(song, taste).unwrap_or(Recipe::PLAIN)
+        };
+        // Without memory for it the song plays as it is.
+        written(controls(recipe, self.next_number(), 0.0, before.is_some())).ok()
+    }
+
+    /// What the filter of a song that plays is sent, so that it goes over to the
+    /// recipe that holds by now.
+    pub fn sent(&self, song: &Song, taste: Taste) -> Option<impl Iterator<Item = (usize, f32)>> {
+        let recipe = self.recipe(song, taste).filter(|_| self.is_on)?;
+        let recipe = Recipe { glide: EASE, ..recipe };
+        let controls = controls(recipe, 0.0, self.next_number(), false).into_iter().enumerate();
+        // The number of this recipe comes last, when all of it is there.
+        Some(controls.filter(|(at, _)| *at < SONG || *at == SENT))
+    }
+
+    /// Hear the first of these songs that is not known, and `tell` when it is.
+    pub fn listen<'a>(
+        &mut self,
+        songs: impl IntoIterator<Item = &'a Song>,
+        taste: Taste,
+        tell: impl Fn() + Send + 'static,
+    ) {
+        let mut unknown = songs
+            .into_iter()
+            .filter(|song| self.is_on && self.known.find(song, taste).is_none());
+        let song = unknown.next();
+        let is_same = |old: &Arc<Listener>| {
+            song.is_some_and(|song| old.file == song.path && old.entry == Entry::new(song, taste))
+        };
+        if self.at_work.as_ref().is_some_and(is_same) {
+            return;
+        }
+        if let Some(old) = self.at_work.take() {
+            old.cancelled.store(true, Ordering::Relaxed);
+        }
+        // Without a thread for it the song plays as it is.
+        self.at_work = song.and_then(|song| Listener::start(song, taste, tell).ok());
+    }
+
+    /// Take in the song that has been heard, once one is.
+    pub fn heard(&mut self) -> bool {
+        let done = self.at_work.take_if(|work| work.found.get().is_some());
+        if let Some(done) = &done {
+            self.known.keep(done);
+        }
+        done.is_some()
+    }
+
+    /// Songs that could not be heard are tried again: their disk is back.
+    pub fn come_back(&mut self) {
+        self.known.songs.retain(|_, (_, numbers)| numbers.is_some());
+    }
+}
+
+/// Recipes by song. One that could not be heard has none, and is not tried again
+/// before its disk comes back.
+struct Known {
+    kept: PathBuf,
+    songs: HashMap<PathBuf, (Entry, Option<[f32; NUMBERS]>)>,
+}
+
+/// What a recipe was made for: a file of this size, and this taste.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Entry {
+    size: u64,
+    taste: Taste,
+}
+
+impl Entry {
+    fn new(song: &Song, taste: Taste) -> Self {
+        Entry { size: song.size, taste }
+    }
+}
+
+impl Known {
+    fn read(kept: PathBuf) -> Self {
+        let songs: Vec<(Vec<u8>, Entry, Vec<f32>)> = read_kept(&kept, VERSION).unwrap_or_default();
+        let songs = songs.into_iter().filter_map(|(path, entry, numbers)| {
+            Some((
+                PathBuf::from(OsString::from_vec(path)),
+                (entry, Some(numbers.try_into().ok()?)),
+            ))
+        });
+        Known {
+            songs: songs.collect(),
+            kept,
+        }
+    }
+
+    fn find(&self, song: &Song, taste: Taste) -> Option<Option<Recipe>> {
+        let (entry, numbers) = self.songs.get(&song.path)?;
+        (*entry == Entry::new(song, taste)).then(|| numbers.map(Recipe::from_numbers))
+    }
+
+    fn keep(&mut self, heard: &Listener) {
+        let recipe = heard.found.get().copied().flatten();
+        self.songs
+            .insert(heard.file.clone(), (heard.entry, recipe.map(Recipe::to_numbers)));
+        let songs = self.songs.iter().filter_map(|(path, (entry, numbers))| {
+            Some((path.as_os_str().as_bytes(), entry, numbers.as_ref()?.as_slice()))
+        });
+        let songs: Vec<_> = songs.collect();
+        // Not kept, it is only found again the next time.
+        let _ = pack(VERSION, &songs).and_then(|bytes| write_whole(&self.kept, &bytes));
+    }
+}
+
+/// Hears one song in the background.
+struct Listener {
+    file: PathBuf,
+    entry: Entry,
+    /// `None` inside for a song that cannot be heard.
+    found: OnceLock<Option<Recipe>>,
+    cancelled: AtomicBool,
+}
+
+impl Listener {
+    fn start(song: &Song, taste: Taste, tell: impl Fn() + Send + 'static) -> io::Result<Arc<Self>> {
+        let listener = Arc::new(Listener {
+            file: song.path.clone(),
+            entry: Entry::new(song, taste),
+            found: OnceLock::new(),
+            cancelled: AtomicBool::new(false),
+        });
+        let ours = listener.clone();
+        std::thread::Builder::new().name("tuning".into()).spawn(move || {
+            let recipe = find(&ours.file, taste, &ours.cancelled).ok();
+            if !ours.cancelled.load(Ordering::Relaxed) {
+                let _ = ours.found.set(recipe);
+                tell();
+            }
+        })?;
+        Ok(listener)
+    }
+}
+
+/// Hear a song twice: what it measures, and how loud it is once that is mended.
+fn find(file: &Path, taste: Taste, cancelled: &AtomicBool) -> Result<Recipe> {
+    let mut measure = Measure::new();
+    listen(file, RATE, cancelled, |samples| {
+        samples.iter().for_each(|pair| measure.hear(heard(*pair)));
+    })?;
+    let mut trial = Trial::new(&measure, measure.recipe(taste));
+    listen(file, RATE, cancelled, |samples| {
+        samples.iter().for_each(|pair| trial.hear(heard(*pair)));
+    })?;
+    Ok(trial.recipe())
+}
+
+/// The controls of the filter in their order.
+fn controls(recipe: Recipe, song: f32, sent: f32, joined: bool) -> [f32; CONTROLS] {
+    let mut controls = [0.0; CONTROLS];
+    controls[..NUMBERS].copy_from_slice(&recipe.to_numbers());
+    controls[SONG] = song;
+    controls[SENT] = sent;
+    controls[JOINED] = f32::from(joined);
+    controls
+}
+
+/// Decibels a recipe gives to a pitch.
+pub fn tone_at(recipe: &Recipe, at: f64) -> f64 {
+    let rate = RATE as f64;
+    let gains = recipe.tone.iter().enumerate();
+    gains
+        .map(|(band, gain)| Filter::tone(rate, band, (*gain).into()).gain(rate, at))
+        .sum()
+}
+
+/// The library with the filter has no file: mpv finds it where the system shows
+/// what a program has open.
+fn library() -> io::Result<&'static OwnedFd> {
+    static LIBRARY: OnceLock<OwnedFd> = OnceLock::new();
+    if let Some(library) = LIBRARY.get() {
+        return Ok(library);
+    }
+    let mut made = File::from(memfd_create("mutty-filter", MemfdFlags::CLOEXEC)?);
+    made.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/filter.so")))?;
+    Ok(LIBRARY.get_or_init(|| made.into()))
+}
+
+fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
+    let numbers = controls.iter().enumerate();
+    let numbers: Vec<String> = numbers.map(|(at, number)| format!("c{at}={number}")).collect();
+    Ok(format!(
+        "@{LABEL}:lavfi=[aformat=channel_layouts=stereo,ladspa=file=/proc/self/fd/{}:plugin=mutty:controls={}]",
+        library()?.as_raw_fd(),
+        numbers.join("|"),
+    ))
+}
+
+/// Whether this mpv can load the filter: it needs an ffmpeg with LADSPA.
+pub fn check() -> Result<()> {
+    let filter = written(controls(Recipe::PLAIN, 0.0, 0.0, false))?;
+    // Into a file it goes faster than through an output that keeps time.
+    let core = engine::core(&[("ao", "pcm"), ("ao-pcm-file", "/dev/null"), ("af", &filter)])?;
+    core.load(Path::new("av://lavfi:anullsrc=d=0.05"), Load::Now, &[])?;
+    loop {
+        match core.wait_event(-1.0) {
+            Event::EndFile(_, EndReason::Eof) => return Ok(()),
+            Event::EndFile(..) | Event::Shutdown => bail!("no LADSPA in the ffmpeg of this mpv"),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use mutty_filter::chain::Chain;
+
+    use crate::library::by_place;
+
+    use super::*;
+
+    const EVEN: Taste = Taste {
+        strength: 1.0,
+        bass: 0.0,
+        treble: 0.0,
+    };
+
+    #[test]
+    fn mpv_plays_what_the_chain_makes() {
+        let folder = std::env::temp_dir().join(format!("mutty-tuning-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let [song, out] = ["song.flac", "out"].map(|name| folder.join(name));
+        let made = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("aevalsrc=0.3*sin(330*t)*mod(-2*t\\,1)|0.2*sin(2000*t):s=48000:d=2")
+            .arg(&song)
+            .status();
+        assert!(made.unwrap().success());
+        let taste = Taste { bass: 2.0, ..EVEN };
+        let recipe = find(&song, taste, &AtomicBool::new(false)).unwrap();
+        assert!(recipe.level != 0.0 && recipe.strike > 0.0, "{recipe:?}");
+
+        let core = engine::core(&[
+            ("ao", "pcm"),
+            ("ao-pcm-file", out.to_str().unwrap()),
+            ("ao-pcm-waveheader", "no"),
+            ("audio-format", "float"),
+        ]);
+        let core = core.unwrap();
+        core.load(
+            &song,
+            Load::Now,
+            &[("af", &written(controls(recipe, 1.0, 0.0, false)).unwrap())],
+        )
+        .unwrap();
+        while !matches!(core.wait_event(-1.0), Event::EndFile(_, EndReason::Eof)) {}
+        drop(core);
+        let mut plain = Vec::new();
+        listen(&song, RATE, &AtomicBool::new(false), |samples| {
+            plain.extend_from_slice(samples)
+        })
+        .unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let heard: Vec<[f32; 2]> = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| [0, 4].map(|at| f32::from_ne_bytes([c[at], c[at + 1], c[at + 2], c[at + 3]])))
+            .collect();
+        assert_eq!(heard.len(), plain.len());
+        let mut chain = Chain::new(RATE as f64, recipe);
+        for (at, (heard, plain)) in heard.iter().zip(plain).enumerate() {
+            let made = chain.pass(plain.map(f64::from));
+            let is_same = (0..2).all(|side| (f64::from(heard[side]) - made[side]).abs() < 1e-4);
+            assert!(is_same, "{at}: {heard:?} for {made:?}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_recipe_is_kept_until_the_song_or_the_taste_changes() {
+        let folder = std::env::temp_dir().join(format!("mutty-known-{}", std::process::id()));
+        let kept = folder.join("kept");
+        let mut song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
+        let recipe = Recipe {
+            level: -3.5,
+            ..Recipe::PLAIN
+        };
+        let mut known = Known::read(kept.clone());
+        assert_eq!(known.find(&song, EVEN), None);
+        known.keep(&Listener {
+            file: song.path.clone(),
+            entry: Entry::new(&song, EVEN),
+            found: OnceLock::from(Some(recipe)),
+            cancelled: AtomicBool::new(false),
+        });
+        let known = Known::read(kept);
+        assert_eq!(known.find(&song, EVEN), Some(Some(recipe)));
+        assert_eq!(known.find(&song, Taste { bass: 3.0, ..EVEN }), None);
+        song.size += 1;
+        assert_eq!(known.find(&song, EVEN), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_song_that_is_gone_is_tried_once_until_its_disk_is_back() {
+        let kept = std::env::temp_dir().join(format!("mutty-gone-{}", std::process::id()));
+        let mut tuning = Tuning::new(kept.clone());
+        tuning.is_on = true;
+        let song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listen = |tuning: &mut Tuning| {
+            let tx = tx.clone();
+            tuning.listen([&song], EVEN, move || tx.send(()).unwrap());
+        };
+        listen(&mut tuning);
+        rx.recv().unwrap();
+        assert!(tuning.heard());
+        listen(&mut tuning);
+        assert!(!tuning.is_listening() && tuning.recipe(&song, EVEN).is_none());
+        tuning.come_back();
+        listen(&mut tuning);
+        assert!(tuning.is_listening());
+        let _ = std::fs::remove_file(kept);
+    }
+}

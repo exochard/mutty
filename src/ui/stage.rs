@@ -41,7 +41,13 @@ fn slot(app: &App, slot: Slot) -> String {
         }
         Slot::Format => song.map(|s| s.format.clone()),
         Slot::State => {
-            let states = [(p.is_on() && p.paused, "paused"), (app.muted, "muted")];
+            let tuning = &app.tuning;
+            let states = [
+                (p.is_on() && p.paused, "paused"),
+                (app.muted, "muted"),
+                (tuning.is_on && !tuning.is_raw, "tuned"),
+                (tuning.is_on && tuning.is_raw, "raw"),
+            ];
             let on: Vec<&str> = states.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
             Some(on.join("  "))
         }

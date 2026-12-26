@@ -91,6 +91,7 @@ mod ffi {
         pub fn mpv_terminate_destroy(ctx: *mut MpvHandle);
         pub fn mpv_set_option_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
         pub fn mpv_command(ctx: *mut MpvHandle, args: *mut *const c_char) -> c_int;
+        pub fn mpv_command_async(ctx: *mut MpvHandle, reply_userdata: u64, args: *mut *const c_char) -> c_int;
         pub fn mpv_command_node(ctx: *mut MpvHandle, args: *mut MpvNode, result: *mut MpvNode) -> c_int;
         pub fn mpv_free_node_contents(node: *mut MpvNode);
         pub fn mpv_observe_property(
@@ -203,10 +204,21 @@ impl Mpv {
         check(code, || args.join(" "))
     }
 
-    /// Put a file on mpv's own playlist and return the entry it became.
-    pub fn load(&self, file: &Path, how: Load) -> Result<EntryId, Error> {
-        let mode = match how {
-            Load::Now | Load::From(_) => c"replace",
+    /// Have mpv run a command in its own time, after those before it. Whether it
+    /// could is not told.
+    pub fn send(&self, args: &[&str]) -> Result<(), Error> {
+        let owned: Vec<CString> = args.iter().map(|a| cstring(a)).collect::<Result<_, _>>()?;
+        let mut list = null_terminated(&owned);
+        // SAFETY: the array is NULL-terminated, and mpv copies it.
+        let code = unsafe { ffi::mpv_command_async(self.raw(), 0, list.as_mut_ptr()) };
+        check(code, || args.join(" "))
+    }
+
+    /// Put a file on mpv's own playlist, with options that hold for it alone, and
+    /// return the entry it became.
+    pub fn load(&self, file: &Path, when: Load, options: &[(&str, &str)]) -> Result<EntryId, Error> {
+        let mode = match when {
+            Load::Now => c"replace",
             // Should mpv have run out of songs by now, it starts with this one.
             Load::After => c"append-play",
         };
@@ -221,8 +233,13 @@ impl Mpv {
             (c"url", path),
             (c"flags", mode.to_owned()),
         ];
-        if let Load::From(secs) = how {
-            given.push((c"options", cstring(&format!("start={secs}"))?));
+        if !options.is_empty() {
+            // With its length before it, a value may hold any character.
+            let options = options
+                .iter()
+                .map(|(name, value)| format!("{name}=%{}%{value}", value.len()));
+            let options: Vec<String> = options.collect();
+            given.push((c"options", cstring(&options.join(","))?));
         }
         let mut keys: Vec<*mut c_char> = given.iter().map(|(key, _)| key.as_ptr().cast_mut()).collect();
         let text = |(_, text): &(&CStr, CString)| ffi::MpvNode {
@@ -384,8 +401,6 @@ pub struct EntryId(i64);
 #[derive(Clone, Copy, Debug)]
 pub enum Load {
     Now,
-    /// At once, from this second.
-    From(f64),
     /// When the current file ends.
     After,
 }

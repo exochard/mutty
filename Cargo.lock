@@ -886,6 +886,7 @@ dependencies = [
  "lexopt",
  "libc",
  "lofty",
+ "mutty-filter",
  "postcard",
  "ratatui",
  "realfft",
@@ -897,6 +898,10 @@ dependencies = [
  "vt100",
  "zbus",
 ]
+
+[[package]]
+name = "mutty-filter"
+version = "0.1.0"
 
 [[package]]
 name = "num-complex"

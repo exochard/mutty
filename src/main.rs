@@ -23,6 +23,7 @@ mod tags;
 mod template;
 mod term;
 mod text;
+mod tuning;
 mod typed;
 mod ui;
 

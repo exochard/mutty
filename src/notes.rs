@@ -78,7 +78,7 @@ impl Notes {
         std::thread::Builder::new().name("notes".into()).spawn(move || {
             let mut finder = Finder::new();
             // Without its notes the song still plays, so a failure stays quiet.
-            let _ = listen(&ours.file, &ours.cancelled, |samples| {
+            let _ = listen(&ours.file, RATE, &ours.cancelled, |samples| {
                 finder.hear(samples.iter().map(|[left, right]| (left + right) / 2.0));
             });
             if !ours.cancelled.load(Ordering::Relaxed) {

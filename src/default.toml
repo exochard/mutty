@@ -43,6 +43,7 @@ show = []
 # wave     how loud the song is from start to end, and where it is now
 # cover    the sleeve of what plays
 # about    what there is to tell of the song that plays
+# tuning   what the tuning does to its tone, while that is on
 # index    the places songs come from, and every record
 # records  the records one below the other with their songs, or what a search
 #          has found
@@ -211,10 +212,11 @@ draw = "cover song-side"
 
 [view.song-side]
 lines = true
-rows = "8 13 1fr 2fr"
+rows = "8 13 12 1fr 2fr"
 draw = """
 song-name
 about
+tuning
 notes
 queue
 """
@@ -244,10 +246,11 @@ draw = "cover song-text"
 
 [view.song-text]
 lines = true
-rows = "13 13 1fr 1fr"
+rows = "13 13 12 1fr 1fr"
 draw = """
 song-head
 about
+tuning
 notes
 wave
 """
@@ -288,6 +291,17 @@ columns = "35% 1fr"
 draw = "cover song-facts"
 
 [view.song-facts]
+lines = true
+rows = "8 1fr 12"
+draw = """
+song-name
+about
+tuning
+"""
+small_under = "50x33"
+small = "song-facts-low"
+
+[view.song-facts-low]
 lines = true
 rows = "8 1fr"
 draw = """
@@ -376,6 +390,9 @@ sleeve = 9
 title = "Song"
 facts = "album artist no date genre format kbps khz size file"
 
+[pane.tuning]
+title = "Tuning"
+
 [pane.queue]
 title = "Next"
 columns = "title:3fr artist:2fr"
@@ -414,6 +431,19 @@ volume = 80
 replaygain = "no"
 # pipewire, pulse, alsa, jack, ... Empty picks the one that works.
 output = ""
+
+# mutty's own sound. It hears each song in the background and gives back what
+# that is short of: bass or treble, the edge of drums, quiet detail, width, and
+# the loudness that songs have in common. `S` switches it on and off, and `c`
+# plays the song as it is, equally loud, to compare. While it is on, replaygain
+# rests.
+[tuning]
+on = false
+# Percent, up to 200.
+strength = 100
+# Decibels of your own on top, up or down.
+bass = 0
+treble = 0
 
 # ── Keys ───────────────────────────────────────────────────────────────────
 # Any key can run any command, the same ones you type after a colon.
@@ -462,6 +492,8 @@ shift-right = "seek +60"
 "=" = "volume +5"
 "+" = "volume +5"
 m = "mute"
+S = "tune"
+c = "compare"
 s = "shuffle"
 r = "repeat"
 

@@ -15,6 +15,7 @@ mod notes;
 mod records;
 mod stage;
 mod table;
+mod tuning;
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -422,6 +423,7 @@ impl Screen {
                 Pane::Notes => notes::draw(&mut canvas, app, &style, spot.area),
                 Pane::Wave => stage::wave(&mut canvas, app, &style, spot.area),
                 Pane::About => about::draw(&mut canvas, app, &style, spot.area),
+                Pane::Tuning => tuning::draw(&mut canvas, app, &style, spot.area),
                 Pane::Index => index::draw(&mut canvas, app, &style, spot.area),
                 Pane::Records if search => records::found(&mut canvas, app, &style, spot.area),
                 Pane::Records => self.records.draw(&mut canvas, app, &style, spot),

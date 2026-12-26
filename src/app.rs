@@ -16,7 +16,7 @@ use ratatui::layout::{Position, Rect, Size};
 use crate::analysis::Analysis;
 use crate::browser::{self, Browser, Place, PlaceRow};
 use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume};
-use crate::config::{self, Settings, Source};
+use crate::config::{self, ReplayGain, Settings, Source};
 use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::engine::{self, Engine, EngineEvent};
 use crate::files::{self, Change, Filed};
@@ -29,6 +29,7 @@ use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
 use crate::resume::{Keeper, Stand};
 use crate::text::clean;
+use crate::tuning::{self, Recipe, Tuning};
 use crate::typed::Typed;
 use crate::ui;
 
@@ -41,6 +42,8 @@ pub enum Msg {
     Desktop(Wish),
     /// More of what is drawn has been made.
     Ready,
+    /// A song has been heard, and has its recipe.
+    Heard,
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -279,6 +282,7 @@ pub struct App {
     desktop: Option<Desktop>,
     pub volume: f64,
     pub muted: bool,
+    pub tuning: Tuning,
     pub analysis: Option<Arc<Analysis>>,
     /// The notes of the song that plays and of the next, while they show.
     pub notes: Vec<Arc<Notes>>,
@@ -399,6 +403,7 @@ impl App {
             desktop: None,
             volume,
             muted: false,
+            tuning: Tuning::new(cache_folder().join("tuning")),
             analysis: None,
             notes: Vec::new(),
             resting: None,
@@ -417,6 +422,9 @@ impl App {
             clicked: None,
         };
         app.scan();
+        if app.settings.tuning.on {
+            app.tune();
+        }
         app
     }
 
@@ -664,6 +672,7 @@ impl App {
             Msg::Desktop(wish) => return self.wished(wish),
             // Every message brings a new drawing.
             Msg::Ready => {}
+            Msg::Heard => self.heard_song(),
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -678,12 +687,18 @@ impl App {
         self.tab = self.tab.min(self.settings.tabs.len() - 1);
         let (old, new) = (before.audio, self.settings.audio.clone());
         if new.replaygain != old.replaygain {
-            let set = self.engine.replaygain(new.replaygain);
-            self.check(set);
+            self.even_out();
         }
         if new.output != old.output {
             let set = self.engine.output(&new.output);
             self.check(set);
+        }
+        let (is_on, taste) = (self.settings.tuning.on, self.settings.tuning.taste());
+        if is_on != before.tuning.on && is_on != self.tuning.is_on {
+            self.tune();
+        } else if taste != before.tuning.taste() {
+            // Songs are heard again, and go over to the new taste.
+            self.follow();
         }
         if self.settings.hide != before.hide {
             self.hidden.clone_from(&self.settings.hide);
@@ -929,6 +944,8 @@ impl App {
                     Some(to) => self.go_to(to),
                     None => self.read_position(),
                 }
+                // Its filter is new, and may not know what was sent before.
+                self.adjust();
             }
             // Another song has been chosen since.
             EngineEvent::Ended(entry, _) if self.playback.entry != Some(entry) => {}
@@ -959,6 +976,7 @@ impl App {
             return Next::Go;
         }
         self.away.retain(|folder| !is_back(folder));
+        self.tuning.come_back();
         if let Some(desktop) = &self.desktop {
             desktop.look_again();
         }
@@ -1079,9 +1097,102 @@ impl App {
             return;
         }
         let place = self.queue.upcoming();
-        let file = place.and_then(|p| self.queue.song(p)).map(|s| s.path.clone());
-        let entry = self.engine.follow_with(file.as_deref());
+        let next = place.and_then(|p| self.queue.song(p)).cloned();
+        let filter = next.as_ref().and_then(|next| {
+            let before = self.queue.current().map(|song| &**song);
+            self.tuning.filter(next, self.settings.tuning.taste(), before)
+        });
+        let next = next.as_ref().map(|next| (&*next.path, filter.as_deref()));
+        let entry = self.engine.follow_with(next);
         self.playback.next = self.check(entry).flatten().zip(place);
+        self.listen_ahead();
+    }
+
+    // ── Tuning ─────────────────────────────────────────────────────────────
+
+    /// What the song that plays is given, once that is known.
+    pub fn recipe(&self) -> Option<Recipe> {
+        self.tuning.recipe(self.queue.current()?, self.settings.tuning.taste())
+    }
+
+    /// Find out what the song that plays needs, and then the next one.
+    fn listen_ahead(&mut self) {
+        let places = [self.queue.at(), self.queue.upcoming()].into_iter().flatten();
+        let songs = places.filter_map(|place| self.queue.song(place)).map(|song| &**song);
+        let tx = self.tx.clone();
+        // Without a main loop there is nobody to tell.
+        let tell = move || drop(tx.send(Msg::Heard));
+        self.tuning.listen(songs, self.settings.tuning.taste(), tell);
+    }
+
+    fn heard_song(&mut self) {
+        if self.tuning.heard() {
+            self.adjust();
+            // The next song may be the one that was heard. mpv has it without.
+            self.follow();
+        }
+    }
+
+    /// Have the song that plays go over to what it should be given by now.
+    fn adjust(&mut self) {
+        self.catch_up();
+        let song = self.queue.current().filter(|_| self.playback.is_playing());
+        let numbers = song.and_then(|song| self.tuning.sent(song, self.settings.tuning.taste()));
+        let sent = numbers.map_or(Ok(()), |numbers| self.engine.adjust(tuning::LABEL, numbers));
+        self.check(sent);
+    }
+
+    /// Give the song that plays the filter it should have, or take it away.
+    fn put_filter(&mut self) {
+        let Some(song) = self.queue.current().filter(|_| self.playback.is_playing()) else {
+            return;
+        };
+        let filter = self.tuning.filter(song, self.settings.tuning.taste(), None);
+        let set = self.engine.filter(filter.as_deref());
+        self.check(set);
+    }
+
+    fn tune(&mut self) {
+        if !self.tuning.is_on
+            && let Err(e) = tuning::check()
+        {
+            return self.complain(format!("No tuning here: {e:#}"));
+        }
+        self.tuning.is_on = !self.tuning.is_on;
+        self.tuning.is_raw = false;
+        self.even_out();
+        self.catch_up();
+        self.put_filter();
+        self.follow();
+        self.say(if self.tuning.is_on {
+            "Tuned"
+        } else {
+            "The song as it is"
+        });
+    }
+
+    fn compare(&mut self) {
+        if !self.tuning.is_on {
+            return self.say("Nothing to compare while songs are not tuned");
+        }
+        self.tuning.is_raw = !self.tuning.is_raw;
+        self.adjust();
+        self.follow();
+        self.say(if self.tuning.is_raw {
+            "Raw, equally loud"
+        } else {
+            "Tuned"
+        });
+    }
+
+    /// Loudness by the songs' tags would be on top of the tuning's own.
+    fn even_out(&mut self) {
+        let how = match self.tuning.is_on {
+            true => ReplayGain::No,
+            false => self.settings.audio.replaygain,
+        };
+        let set = self.engine.replaygain(how);
+        self.check(set);
     }
 
     fn stopped(&mut self) {
@@ -1153,7 +1264,8 @@ impl App {
             return;
         };
         self.playback.failed = None;
-        let entry = self.engine.open(&song.path, secs);
+        let filter = self.tuning.filter(&song, self.settings.tuning.taste(), None);
+        let entry = self.engine.open(&song.path, secs, filter.as_deref());
         if let Some(entry) = self.check(entry) {
             self.playback.entry = Some(entry);
             self.playback.next = None;
@@ -1631,6 +1743,8 @@ impl App {
             | Command::Seek(_)
             | Command::Volume(_)
             | Command::Mute
+            | Command::Tune
+            | Command::Compare
             | Command::Suspend
             | Command::Quit => return self.run(command),
             own => {
@@ -2016,6 +2130,16 @@ impl App {
     /// What a tab puts where on the screen as it is, with the drawer open that
     /// the cursor is in, or all of them.
     pub fn place(&self, tab: usize, hidden: &Hidden, cursor: Option<Pane>) -> Placed {
+        // Of a sound that is left alone there is nothing to show.
+        let is_alone = !self.tuning.is_on && !hidden.contains(Pane::Tuning.name());
+        let more = is_alone.then(|| {
+            hidden
+                .iter()
+                .cloned()
+                .chain([Pane::Tuning.name().to_string()])
+                .collect()
+        });
+        let hidden = more.as_ref().unwrap_or(hidden);
         let room = Room {
             area: self.screen,
             cell: self.cell,
@@ -2455,6 +2579,8 @@ impl App {
             | Command::Seek(_)
             | Command::Volume(_)
             | Command::Mute
+            | Command::Tune
+            | Command::Compare
             | Command::Shuffle
             | Command::Repeat
             | Command::View(_)
@@ -2514,6 +2640,8 @@ impl App {
             Command::Seek(seek) => self.seek(*seek),
             Command::Volume(volume) => self.turn_volume(*volume),
             Command::Mute => self.mute(),
+            Command::Tune => self.tune(),
+            Command::Compare => self.compare(),
             Command::Shuffle => {
                 self.alter("shuffle".into(), None, Queue::toggle_shuffle);
                 self.say(if self.queue.shuffled { "Shuffled" } else { "In order" });

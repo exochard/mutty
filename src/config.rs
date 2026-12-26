@@ -15,6 +15,7 @@ use crate::command::Command;
 use crate::dots::Way;
 use crate::layout::{self, Drawing, Hidden, Pane, Views, form_of};
 use crate::template::Template;
+use crate::tuning::Taste;
 
 pub const DEFAULT: &str = include_str!("default.toml");
 const THEMES: &str = include_str!("themes.toml");
@@ -172,6 +173,28 @@ pub struct Audio {
     pub output: String,
 }
 
+/// mutty's own sound.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tune {
+    pub on: bool,
+    /// Percent of what a song needs.
+    strength: f64,
+    /// Decibels on top.
+    bass: f64,
+    treble: f64,
+}
+
+impl Tune {
+    pub fn taste(&self) -> Taste {
+        Taste {
+            strength: self.strength / 100.0,
+            bass: self.bass,
+            treble: self.treble,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub folders: Vec<PathBuf>,
@@ -189,6 +212,7 @@ pub struct Settings {
     pub theme: Theme,
     pub symbols: Symbols,
     pub audio: Audio,
+    pub tuning: Tune,
     pub keys: Keys,
     /// By the name in the drawing: a pane, or one of its forms.
     panes: BTreeMap<String, PaneStyle>,
@@ -218,6 +242,7 @@ struct File {
     colors: Table,
     symbols: Symbols,
     audio: Audio,
+    tuning: Tune,
     keys: BTreeMap<String, String>,
 }
 
@@ -392,6 +417,7 @@ fn takes(pane: Pane) -> &'static [&'static str] {
         Pane::Index => &["title", "places"],
         Pane::Records => &["columns", "found", "sleeve", "name"],
         Pane::Queue => &["title", "columns"],
+        Pane::Tuning => &["title"],
         Pane::About => &["title", "facts"],
         Pane::Tabs | Pane::Cover | Pane::Line => &[],
     }
@@ -675,6 +701,13 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         (0.0..=100.0).contains(&file.audio.volume),
         "audio.volume goes from 0 to 100"
     );
+    ensure!(
+        (0.0..=200.0).contains(&file.tuning.strength),
+        "tuning.strength goes from 0 to 200"
+    );
+    for (name, level) in [("bass", file.tuning.bass), ("treble", file.tuning.treble)] {
+        ensure!((-9.0..=9.0).contains(&level), "tuning.{name} goes from -9 to 9");
+    }
     let folders = if file.folders.is_empty() {
         vec![music_folder()]
     } else {
@@ -693,6 +726,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         theme: theme(theme_name.unwrap_or(&file.theme), &file.colors)?,
         symbols: file.symbols,
         audio: file.audio,
+        tuning: file.tuning,
         keys,
         panes,
     })

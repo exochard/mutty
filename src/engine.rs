@@ -72,7 +72,7 @@ pub fn core(extra: &[(&str, &str)]) -> Result<Mpv, mpv::Error> {
 /// chooses when the name is empty.
 pub fn check_output(name: &str) -> Result<()> {
     let core = core(&[("ao", name)])?;
-    core.load(Path::new("av://lavfi:anullsrc=d=0.05"), Load::Now)?;
+    core.load(Path::new("av://lavfi:anullsrc=d=0.05"), Load::Now, &[])?;
     loop {
         match core.wait_event(-1.0) {
             mpv::Event::EndFile(_, EndReason::Eof) => return Ok(()),
@@ -141,11 +141,12 @@ impl Engine {
         })
     }
 
-    /// Open a file at some second, in place of the song that plays. A paused
-    /// player stays so.
-    pub fn open(&self, file: &Path, from: f64) -> Result<EntryId, mpv::Error> {
-        let how = if from > 0.0 { Load::From(from) } else { Load::Now };
-        self.mpv.load(file, how)
+    /// Open a file at some second and through a filter, in place of the song that
+    /// plays. A paused player stays so.
+    pub fn open(&self, file: &Path, from: f64, filter: Option<&str>) -> Result<EntryId, mpv::Error> {
+        let from = (from > 0.0).then(|| from.to_string());
+        let options = [("start", from.as_deref()), ("af", filter)];
+        self.mpv.load(file, Load::Now, &given(options))
     }
 
     /// The entry mpv has reached, which its events may still be on their way
@@ -155,9 +156,27 @@ impl Engine {
     }
 
     /// Replace what follows the song that plays.
-    pub fn follow_with(&self, file: Option<&Path>) -> Result<Option<EntryId>, mpv::Error> {
+    pub fn follow_with(&self, next: Option<(&Path, Option<&str>)>) -> Result<Option<EntryId>, mpv::Error> {
         self.mpv.command(&["playlist-clear"])?;
-        file.map(|f| self.mpv.load(f, Load::After)).transpose()
+        next.map(|(file, filter)| self.mpv.load(file, Load::After, &given([("af", filter)])))
+            .transpose()
+    }
+
+    /// Put a filter in the way of the song that plays, or take it out. The song
+    /// after it brings its own.
+    pub fn filter(&self, filter: Option<&str>) -> Result<(), mpv::Error> {
+        self.mpv
+            .command(&["set", "file-local-options/af", filter.unwrap_or_default()])
+    }
+
+    /// Give a LADSPA filter other numbers, by their places, if there is one that
+    /// runs. A song that still opens has none yet.
+    pub fn adjust(&self, label: &str, numbers: impl IntoIterator<Item = (usize, f32)>) -> Result<(), mpv::Error> {
+        for (place, number) in numbers {
+            let (place, number) = (format!("c{place}"), number.to_string());
+            self.mpv.send(&["af-command", label, &place, &number, "ladspa"])?;
+        }
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<(), mpv::Error> {
@@ -193,6 +212,12 @@ impl Engine {
     pub fn replaygain(&self, how: ReplayGain) -> Result<(), mpv::Error> {
         self.mpv.command(&["set", "replaygain", how.name()])
     }
+}
+
+/// The options that have a value.
+fn given<'a>(options: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Vec<(&'a str, &'a str)> {
+    let given = options.into_iter();
+    given.filter_map(|(name, value)| Some((name, value?))).collect()
 }
 
 impl Drop for Engine {

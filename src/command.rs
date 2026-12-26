@@ -92,6 +92,8 @@ pub enum Command {
     Seek(Seek),
     Volume(Volume),
     Mute,
+    Tune,
+    Compare,
     Shuffle,
     Repeat,
     Search,
@@ -129,6 +131,8 @@ impl Command {
             Command::Volume(Volume::By(_)) => "volume".into(),
             Command::Volume(Volume::To(level)) => format!("volume {level:.0}%"),
             Command::Mute => "mute".into(),
+            Command::Tune => "tune the sound".into(),
+            Command::Compare => "compare: raw, tuned".into(),
             Command::Shuffle => "shuffle".into(),
             Command::Repeat => "repeat all, one, off".into(),
             Command::Add(scope) => of("add to queue", scope),
@@ -214,6 +218,12 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
                 matches!(c, Command::Volume(_))
             }),
             spec("mute", &[], "silence, or sound again", |c| matches!(c, Command::Mute)),
+            spec("tune", &[], "mutty's own sound, on or off", |c| {
+                matches!(c, Command::Tune)
+            }),
+            spec("compare", &[], "the song raw or tuned, equally loud", |c| {
+                matches!(c, Command::Compare)
+            }),
             spec("shuffle", &[], "in any order, or as they stand", |c| {
                 matches!(c, Command::Shuffle)
             }),
@@ -411,6 +421,8 @@ impl FromStr for Command {
             ["seek", to] => seek(to).map(Command::Seek),
             ["volume", to] => volume(to).map(Command::Volume),
             ["mute"] => Some(Command::Mute),
+            ["tune"] => Some(Command::Tune),
+            ["compare"] => Some(Command::Compare),
             ["shuffle"] => Some(Command::Shuffle),
             ["repeat"] => Some(Command::Repeat),
             ["add", "next", ref of @ ..] => scope(of).map(Command::AddNext),
