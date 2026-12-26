@@ -26,7 +26,7 @@ mod text;
 mod typed;
 mod ui;
 
-use std::io::stdout;
+use std::io::{ErrorKind, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
@@ -87,10 +87,10 @@ fn parse_args() -> Result<Option<Args>> {
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => println!("{HELP}"),
-            Short('V') | Long("version") => println!("mutty {}", env!("CARGO_PKG_VERSION")),
-            Long("themes") => println!("{}", config::theme_names().join("\n")),
-            Long("settings") => print!("{}", config::DEFAULT),
+            Short('h') | Long("help") => tell(HELP)?,
+            Short('V') | Long("version") => tell(concat!("mutty ", env!("CARGO_PKG_VERSION")))?,
+            Long("themes") => tell(&config::theme_names().join("\n"))?,
+            Long("settings") => tell(config::DEFAULT.trim_end())?,
             Long("check") => {
                 args.check = true;
                 continue;
@@ -110,22 +110,33 @@ fn parse_args() -> Result<Option<Args>> {
     Ok(Some(args))
 }
 
+/// Print lines. Whoever reads them may stop early, as `head` does.
+fn tell(lines: &str) -> Result<()> {
+    match writeln!(stdout(), "{lines}") {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        written => Ok(written?),
+    }
+}
+
 fn check(source: &Source) -> Result<()> {
     let settings = source.load()?;
     let own = source.path.exists().then(|| source.path.display().to_string());
-    println!("settings  {}", own.unwrap_or_else(|| "built in".into()));
+    tell(&format!("settings  {}", own.unwrap_or_else(|| "built in".into())))?;
     for folder in &settings.folders {
         let state = if folder.is_dir() { "" } else { "  (not there)" };
-        println!("music     {}{state}", folder.display());
+        tell(&format!("music     {}{state}", folder.display()))?;
     }
     engine::check_version()?;
     let (major, minor) = mpv::client_api_version();
-    println!("libmpv    client API {major}.{minor}");
+    tell(&format!("libmpv    client API {major}.{minor}"))?;
     let output = settings.audio.output.as_str();
     engine::check_output(output)?;
-    println!("sound     {}", if output.is_empty() { "chosen by mpv" } else { output });
+    tell(&format!(
+        "sound     {}",
+        if output.is_empty() { "chosen by mpv" } else { output }
+    ))?;
     let has_dots = settings.pictures.cell() == Way::Dots.cell();
-    println!("pictures  {}", if has_dots { "dots" } else { "blocks" });
+    tell(&format!("pictures  {}", if has_dots { "dots" } else { "blocks" }))?;
     Ok(())
 }
 

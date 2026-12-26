@@ -362,6 +362,25 @@ fn songs_of_every_kind_follow_each_other() {
 }
 
 #[test]
+fn whoever_reads_the_settings_may_stop_early() {
+    for option in ["--settings", "--themes", "--help", "--check"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = Command::new(BIN);
+        command
+            .arg(option)
+            .env("XDG_CONFIG_HOME", home("read-early").join("config"));
+        let told = command.stdout(writer).output().unwrap();
+        assert!(
+            told.status.success(),
+            "{option}: {}",
+            String::from_utf8_lossy(&told.stderr)
+        );
+        assert!(told.stderr.is_empty());
+    }
+}
+
+#[test]
 fn files_that_do_not_play_are_named_and_passed_over() {
     let home = home("broken");
     let broken = home.join("broken.mp3");
