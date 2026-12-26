@@ -72,22 +72,6 @@ pub fn parse_clock(s: &str) -> Option<f64> {
     Some(total)
 }
 
-/// On as many lines as it takes, broken where `between` stands. A piece that is
-/// too long for a line is cut.
-pub fn wrap(text: &str, between: &str, room: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for piece in text.split(between) {
-        match lines.last_mut() {
-            Some(line) if width(line) + width(between) + width(piece) <= room => {
-                line.push_str(between);
-                line.push_str(piece);
-            }
-            _ => lines.push(fit(piece, room)),
-        }
-    }
-    lines
-}
-
 /// The letters of a text one by one, each with whether a search for these
 /// folded words finds it.
 pub fn found<'a>(text: &'a str, words: &[String]) -> Vec<(&'a str, bool)> {
@@ -185,12 +169,5 @@ mod tests {
         assert_eq!(marked("on and on", &["on", "nd"]), "ON--ND-ON");
         assert_eq!(marked("Ten", &["x"]), "---");
         assert_eq!(marked("", &["x"]), "");
-    }
-
-    #[test]
-    fn text_goes_on_below() {
-        assert_eq!(wrap("a day in the life", " ", 8), ["a day in", "the life"]);
-        assert_eq!(wrap("Antidisestablishment is", " ", 8), ["Antidis…", "is"]);
-        assert_eq!(wrap("", " ", 8), [""]);
     }
 }

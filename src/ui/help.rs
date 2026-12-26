@@ -1,17 +1,14 @@
-//! The page of keys, and the commands that no key stands for. While it is open it
-//! takes the place of a list, so the song stays in view.
-
-use std::cmp::Reverse;
+//! The page of keys. While it is open it takes the place of a list, so the song
+//! stays in view.
 
 use ratatui::layout::{Margin, Rect};
 use ratatui::text::{Line, Span};
 
 use super::canvas::{Canvas, Cells, PAD, below};
-use super::{Colors, bold};
+use super::{Colors, bold, stand_ins};
 use crate::app::App;
-use crate::command::{COMMANDS, Command, Spec, ViewChoice, specs};
-use crate::layout::{Pane, Spot};
-use crate::text::{width, wrap};
+use crate::command::{COMMANDS, Command, Spec, ViewChoice};
+use crate::text::{fit, width};
 
 /// Width of one column of the page at the least and at the most, the cells
 /// between two of them, and the most that keys take of one.
@@ -44,14 +41,14 @@ pub fn draw_over(c: &mut Canvas, app: &mut App, window: Rect) {
     page.area = page.body.outer(FREE).intersection(whole);
     let top = app.help.unwrap_or(0).min(page.hidden());
     app.help = Some(top);
-    c.step_back(&app.placed, None);
+    c.step_back(&app.placed, None, None);
     c.open_box(page.area, NAME);
     page.text(c, top);
 }
 
 fn groups(app: &App) -> Vec<Group> {
-    let keys = COMMANDS.iter().map(|(name, specs)| (*name, keys(app, specs)));
-    keys.chain([("Commands", typed(app))]).collect()
+    let groups = COMMANDS.iter().map(|(name, specs)| (*name, keys(app, specs)));
+    groups.collect()
 }
 
 impl Page {
@@ -59,9 +56,7 @@ impl Page {
     /// it can be read.
     pub fn instead(app: &App, colors: &Colors) -> Option<Self> {
         let groups = groups(app);
-        let mut lists: Vec<&Spot> = app.placed.lists().collect();
-        lists.sort_by_key(|spot| (spot.pane != Pane::Queue, Reverse(spot.area.area())));
-        lists.into_iter().find_map(|spot| {
+        stand_ins(app).into_iter().find_map(|spot| {
             let free = if spot.is_framed { spot.area } else { below(spot.area, 2) };
             let page = Page::new(spot.area, free.inner(FREE), groups.clone(), colors);
             (page.hidden() == 0 && !page.is_cut()).then_some(page)
@@ -124,7 +119,7 @@ fn widest(lines: &[Line]) -> u16 {
     lines.iter().map(Line::width).max().unwrap_or(0) as u16
 }
 
-/// The groups of one column. A list of words that is too long goes on below.
+/// The groups of one column.
 fn lines(groups: Vec<Group>, page: usize, colors: &Colors) -> Vec<Line<'static>> {
     let lefts = groups
         .iter()
@@ -134,12 +129,13 @@ fn lines(groups: Vec<Group>, page: usize, colors: &Colors) -> Vec<Line<'static>>
     let mut lines = Vec::new();
     for (name, entries) in groups {
         lines.push(Line::from(Span::styled(name, bold(colors.bright))));
-        for (mut left, right) in entries {
-            for words in wrap(&right, "  ", page.saturating_sub(room)) {
-                let blank = " ".repeat(room - width(&left));
-                let left = Span::styled(std::mem::take(&mut left) + &blank, colors.text);
-                lines.push(Line::from_iter([left, Span::styled(words, colors.quiet)]));
-            }
+        for (left, right) in entries {
+            let blank = " ".repeat(room - width(&left));
+            let right = fit(&right, page.saturating_sub(room));
+            lines.push(Line::from_iter([
+                Span::styled(left + &blank, colors.text),
+                Span::styled(right, colors.quiet),
+            ]));
         }
         lines.push(Line::default());
     }
@@ -168,18 +164,4 @@ fn keys(app: &App, specs: &[Spec]) -> Vec<(String, String)> {
         }
     }
     entries
-}
-
-/// Commands with a word that no key stands for, and the words they take.
-fn typed(app: &App) -> Vec<(String, String)> {
-    let has_key = |line: String| {
-        let command: Result<Command, _> = line.parse();
-        command.is_ok_and(|wanted| !app.settings.keys.bound(|c| *c == wanted).is_empty())
-    };
-    let entry = |spec: &Spec| {
-        let takes = app.takes(spec);
-        let is_needed = !spec.lines(&takes).all(has_key) && (spec.name != "view" || app.settings.tabs.len() > 1);
-        is_needed.then(|| (format!(":{}", spec.name), takes.join("  ")))
-    };
-    specs().filter_map(entry).collect()
 }

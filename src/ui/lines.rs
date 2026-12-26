@@ -74,6 +74,29 @@ impl Lines {
         }
     }
 
+    /// Take away all that is inside an area, and what leads into it.
+    pub fn clear(&mut self, area: Rect) {
+        for place in area.positions() {
+            if let Some(at) = self.at(place.x, place.y) {
+                *at = 0;
+            }
+        }
+        for y in area.y..area.bottom() {
+            for (x, way) in [(area.x.wrapping_sub(1), RIGHT), (area.right(), LEFT)] {
+                if let Some(at) = self.at(x, y) {
+                    *at &= !way;
+                }
+            }
+        }
+        for x in area.x..area.right() {
+            for (y, way) in [(area.y.wrapping_sub(1), DOWN), (area.bottom(), UP)] {
+                if let Some(at) = self.at(x, y) {
+                    *at &= !way;
+                }
+            }
+        }
+    }
+
     /// Draw all of them, or those around one area.
     pub fn draw(&mut self, buffer: &mut Buffer, around: Option<Rect>, color: Color) {
         let window = self.window.intersection(buffer.area);

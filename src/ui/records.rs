@@ -10,8 +10,8 @@ use ratatui::text::{Line, Span};
 
 use super::canvas::{Canvas, Cells, PAD, Stretch};
 use super::table::{columns, fact};
-use super::{Marks, blend, bold, called, counted, letters, typed};
-use crate::app::{App, Hit};
+use super::{Marks, asked, blend, bold, called, counted, letters, looked_for};
+use crate::app::{App, Hit, Typing};
 use crate::config::{Field, PaneStyle};
 use crate::layout::{Pane, Spot};
 use crate::text::{self, clock, fit, width};
@@ -361,20 +361,11 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         x: text.x.saturating_sub(1),
         width: text.width + 2,
     };
-    let shown = typed(search.text(), usize::from(text.width).saturating_sub(14)).to_string();
-    let after = text.x + 1 + width(&shown) as u16;
-    let count = Span::styled(counted(search.found.len(), "song"), c.colors.quiet);
-    // What is typed ends with a free cell for the cursor.
-    let looked = vec![
-        Span::styled("/", c.colors.quiet),
-        Span::styled(shown, bold(c.colors.bright)),
-        " ".into(),
-    ];
-    let list = c.heading(area, looked, vec![count]);
-    if app.typing.is_some() {
-        let y = if c.is_framed { area.y.saturating_sub(1) } else { area.y };
-        c.f.set_cursor_position((after.min(area.right().saturating_sub(1)), y));
-    }
+    let count = counted(search.found.len(), "song");
+    let list = match app.typing {
+        Some((Typing::Search, _)) => asked(c, area, "/", search.text(), count),
+        _ => looked_for(c, area, "/", search.text(), count),
+    };
 
     let room = usize::from(list.height);
     let first = (search.at + 1 + AROUND as usize).saturating_sub(room);

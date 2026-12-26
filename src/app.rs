@@ -15,7 +15,7 @@ use ratatui::layout::{Position, Rect, Size};
 
 use crate::analysis::Analysis;
 use crate::browser::{self, Browser, Place, PlaceRow};
-use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume, specs};
+use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume};
 use crate::config::{self, Settings, Source};
 use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::engine::{self, Engine, EngineEvent};
@@ -23,6 +23,7 @@ use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
 use crate::mpv::EntryId;
 use crate::notes::Notes;
+use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
 use crate::resume::{Keeper, Stand};
 use crate::ui;
@@ -82,6 +83,8 @@ pub enum Hit {
     Queued(u32),
     /// A row of the menu.
     Item(usize),
+    /// A row of the list of commands.
+    Choice(usize),
     /// Anywhere along it is a moment of the song.
     Timeline,
 }
@@ -89,7 +92,7 @@ pub enum Hit {
 impl Hit {
     /// Whether it is a row of a list, which the cursor can be on.
     fn is_row(self) -> bool {
-        !matches!(self, Hit::Tab(_) | Hit::Item(_) | Hit::Timeline)
+        !matches!(self, Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Timeline)
     }
 }
 
@@ -107,6 +110,8 @@ pub struct Menu {
 pub struct Section {
     /// Of the song, the record or the artist.
     pub name: String,
+    /// Which of them, where that is not what the cursor is on.
+    pub kind: &'static str,
     pub items: Vec<MenuItem>,
 }
 
@@ -120,6 +125,22 @@ pub struct MenuItem {
 impl Menu {
     pub fn items(&self) -> impl Iterator<Item = &MenuItem> {
         self.sections.iter().flat_map(|section| &section.items)
+    }
+
+    /// To the same row of the section before or after, or to its last.
+    fn go_beside(&mut self, after: bool) {
+        let mut first = 0;
+        let starts: Vec<(usize, usize)> = { self.sections.iter() }
+            .map(|section| {
+                first += section.items.len();
+                (first - section.items.len(), section.items.len())
+            })
+            .collect();
+        let here = starts.iter().rposition(|(first, _)| *first <= self.at).unwrap_or(0);
+        let there = if after { here + 1 } else { here.wrapping_sub(1) };
+        if let Some((first, count)) = starts.get(there) {
+            self.at = first + (self.at - starts[here].0).min(count.saturating_sub(1));
+        }
     }
 }
 
@@ -236,6 +257,8 @@ pub struct App {
     pub hidden: Hidden,
     pub focus: Pane,
     pub typing: Option<(Typing, String)>,
+    /// The row of the list of commands while one is typed.
+    pub choice: usize,
     pub message: Option<Message>,
     /// The first line of the help that shows, while it is open.
     pub help: Option<usize>,
@@ -321,6 +344,7 @@ impl App {
             hidden,
             focus: Pane::Records,
             typing: None,
+            choice: 0,
             message: None,
             help: None,
             screen: Rect::ZERO,
@@ -1211,10 +1235,8 @@ impl App {
     /// Everything that can be done with what the cursor is on.
     fn open_menu(&mut self) {
         let item = |(label, command): (&'static str, Command)| {
-            let bound = self.settings.keys.bound(|bound| *bound == command);
             // The key to let go of marks closes the menu first.
-            let key = bound.into_iter().next().map(|(key, _)| key);
-            let key = key.filter(|_| command != Command::Back);
+            let key = self.key_of(&command).filter(|_| command != Command::Back);
             MenuItem { label, key, command }
         };
         let (songs, is_one) = self.chosen(Scope::Chosen);
@@ -1260,9 +1282,9 @@ impl App {
             chosen.push(("Remove", Command::Remove));
         }
         let mut sections = Vec::new();
-        let mut about = |name: String, items: Vec<(&'static str, Command)>| {
+        let mut about = |name: String, kind, items: Vec<(&'static str, Command)>| {
             let items = items.into_iter().map(item).collect();
-            sections.push(Section { name, items });
+            sections.push(Section { name, kind, items });
         };
         if let Some(song) = self.here() {
             let more = |scope| {
@@ -1278,18 +1300,18 @@ impl App {
             let show = Command::Show(Scope::Album);
             if is_one && self.marked.is_empty() {
                 chosen.push(("Show", show));
-                about(told(&songs), chosen);
+                about(told(&songs), "", chosen);
             } else {
-                about(told(&songs), chosen);
+                about(told(&songs), "", chosen);
                 let mut album = more(Scope::Album);
                 // The records show it already.
                 let shows = self.focus == Pane::Records && self.browser.search.is_none();
                 album.retain(|(_, command)| !shows || *command != show);
-                about(song.album_name().to_string(), album);
+                about(song.album_name().to_string(), "album", album);
             }
-            about(song.album_artist.clone(), more(Scope::Artist));
+            about(song.album_artist.clone(), "artist", more(Scope::Artist));
         } else {
-            about(told(&songs), chosen);
+            about(told(&songs), "", chosen);
         }
         self.menu = Some(Menu {
             sections,
@@ -1326,6 +1348,8 @@ impl App {
             Command::Rows(by) | Command::Pages(by) => menu.at = browser::step(menu.at, *by, count),
             Command::Top => menu.at = 0,
             Command::Bottom => menu.at = count - 1,
+            Command::Pane(PaneMove::To(Side::Left) | PaneMove::Cycle(Step::Previous)) => menu.go_beside(false),
+            Command::Pane(PaneMove::To(Side::Right) | PaneMove::Cycle(Step::Next)) => menu.go_beside(true),
             Command::Play(Scope::Chosen) => {
                 let row = menu.at;
                 return self.choose(row);
@@ -1662,6 +1686,7 @@ impl App {
         let Some((kind, mut text)) = self.typing.take() else {
             return Next::Go;
         };
+        let mut by = 0;
         match key.code {
             KeyCode::Enter => {
                 return match kind {
@@ -1669,14 +1694,7 @@ impl App {
                         self.end_search(true);
                         Next::Go
                     }
-                    Typing::Command if text.trim().is_empty() => Next::Go,
-                    Typing::Command => match text.parse() {
-                        Ok(command) => self.run(&command),
-                        Err(why) => {
-                            self.complain(why);
-                            Next::Go
-                        }
-                    },
+                    Typing::Command => self.obey_typed(text),
                 };
             }
             KeyCode::Esc => {
@@ -1699,20 +1717,77 @@ impl App {
             }
             KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => text.push(c),
             KeyCode::Tab if kind == Typing::Command => {
-                text = self.completion(&text).unwrap_or(text);
+                let row = self.choices(&text).nth(self.choice);
+                text = row.map_or(text, |row| row.line);
             }
-            KeyCode::Down => self.step(1),
-            KeyCode::Up => self.step(-1),
+            KeyCode::Down => by = 1,
+            KeyCode::Up => by = -1,
+            KeyCode::Char('n' | 'j') if key.modifiers.contains(KeyModifiers::CONTROL) => by = 1,
+            KeyCode::Char('p' | 'k') if key.modifiers.contains(KeyModifiers::CONTROL) => by = -1,
             _ => {}
+        }
+        if by != 0 {
+            self.typing = Some((kind, text));
+            self.step_typing(by);
+            return Next::Go;
         }
         self.typing = Some((kind, text));
         self.typed();
         Next::Go
     }
 
+    /// Move the cursor of the list below what is typed.
+    fn step_typing(&mut self, by: i32) {
+        match &self.typing {
+            Some((Typing::Command, text)) => {
+                let count = self.choices(text).count();
+                self.choice = browser::step(self.choice, by, count);
+            }
+            _ => self.step(by),
+        }
+    }
+
+    /// The commands that go with what was typed.
+    fn choices(&self, typed: &str) -> impl Iterator<Item = Choice> {
+        prompt::choices(self, typed).into_iter().flat_map(|(_, rows)| rows)
+    }
+
+    /// Run what was typed if it is whole, else the row of the list that the
+    /// cursor is on. One that takes a word more waits for it.
+    fn obey_typed(&mut self, text: String) -> Next {
+        let row = self.choices(&text).nth(self.choice);
+        let typed: Result<Command, String> = text.parse();
+        let command = match (typed, row) {
+            (Ok(command), _) if self.choice == 0 => command,
+            (_, Some(row)) if row.example.is_some() => {
+                self.typing = Some((Typing::Command, row.line));
+                self.choice = 0;
+                return Next::Go;
+            }
+            (_, Some(row)) => match row.line.parse() {
+                Ok(command) => command,
+                Err(_) => return Next::Go,
+            },
+            (Ok(command), None) => command,
+            (Err(why), None) => {
+                self.complain(why);
+                return Next::Go;
+            }
+        };
+        self.run(&command)
+    }
+
+    /// The first key that runs a command.
+    pub fn key_of(&self, command: &Command) -> Option<String> {
+        let bound = self.settings.keys.bound(|bound| bound == command);
+        bound.into_iter().next().map(|(key, _)| key)
+    }
+
     /// The words a command takes, with the names that there are now.
     pub fn takes(&self, spec: &Spec) -> Vec<String> {
         match spec.name {
+            // With one there is no other to go to.
+            "view" if self.settings.tabs.len() == 1 => Vec::new(),
             "view" => self.settings.tabs.clone(),
             "theme" => config::theme_names(),
             "toggle" => {
@@ -1727,14 +1802,8 @@ impl App {
         }
     }
 
-    /// The first command that begins with what was typed.
-    pub fn completion(&self, typed: &str) -> Option<String> {
-        let typed = typed.trim_start();
-        let begins = |line: &String| !typed.is_empty() && line.starts_with(typed) && line != typed;
-        specs().find_map(|spec| spec.lines(&self.takes(spec)).find(begins))
-    }
-
     fn typed(&mut self) {
+        self.choice = 0;
         if let Some((Typing::Search, text)) = &self.typing
             && self.browser.search.as_ref().is_none_or(|search| search.text() != text)
         {
@@ -1764,6 +1833,20 @@ impl App {
                     Next::Go
                 }
             };
+        }
+        if matches!(self.typing, Some((Typing::Command, _))) {
+            match (mouse.kind, hit) {
+                (MouseEventKind::Down(MouseButton::Left), Some((_, Hit::Choice(row)))) => {
+                    let row = self.typing.take().and_then(|(_, text)| self.choices(&text).nth(row));
+                    self.choice = 0;
+                    return row.map_or(Next::Go, |row| self.obey_typed(row.line));
+                }
+                (MouseEventKind::Down(_), _) => self.typing = None,
+                (MouseEventKind::ScrollDown, _) => self.step_typing(3),
+                (MouseEventKind::ScrollUp, _) => self.step_typing(-3),
+                _ => {}
+            }
+            return Next::Go;
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) if self.help.is_none() => {
@@ -1870,7 +1953,7 @@ impl App {
                 self.queue_at = id;
                 Pane::Queue
             }
-            Hit::Tab(_) | Hit::Item(_) | Hit::Timeline => return,
+            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Timeline => return,
         };
     }
 
@@ -1974,7 +2057,10 @@ impl App {
                 self.browser.look_for("");
                 self.typing = Some((Typing::Search, String::new()));
             }
-            Command::Prompt => self.typing = Some((Typing::Command, String::new())),
+            Command::Prompt => {
+                self.typing = Some((Typing::Command, String::new()));
+                self.choice = 0;
+            }
             Command::Help => self.help = Some(0),
             Command::Back => {
                 self.message = None;

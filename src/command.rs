@@ -145,7 +145,7 @@ impl Command {
             Command::View(_) => "tab".into(),
             Command::Toggle(name) => name.clone(),
             Command::Theme(name) => format!("theme {name}"),
-            Command::Prompt => "command".into(),
+            Command::Prompt => "commands".into(),
             Command::Help => "keys".into(),
             Command::Back => "close".into(),
             Command::Suspend => "to the shell".into(),
@@ -159,92 +159,137 @@ pub struct Spec {
     pub name: &'static str,
     /// Words that can follow the name.
     pub takes: &'static [&'static str],
+    /// What it does, with {} for the word that follows.
+    pub told: &'static str,
     pub is: Test,
 }
 
 /// Whether a command is of some kind.
 pub type Test = fn(&Command) -> bool;
 
-const fn spec(name: &'static str, takes: &'static [&'static str], is: Test) -> Spec {
-    Spec { name, takes, is }
+const fn spec(name: &'static str, takes: &'static [&'static str], told: &'static str, is: Test) -> Spec {
+    Spec { name, takes, told, is }
 }
 
 const ALIKE: &[&str] = &["album", "artist"];
 const SIDES: &[&str] = &["up", "down"];
-const PANES: &[&str] = &["left", "right", "up", "down", "next", "previous"];
+const AROUND: &[&str] = &["left", "right", "up", "down"];
+const STEPS: &[&str] = &["next", "previous"];
 
-/// Every command, grouped and ordered as the page of keys shows them.
+/// Every command, grouped and ordered as the lists of them show it.
 pub const COMMANDS: &[(&str, &[Spec])] = &[
     (
         "Playing",
         &[
-            spec("play", &[], |c| matches!(c, Command::Play(Scope::Chosen))),
-            spec("play", ALIKE, |c| {
+            spec("play", &[], "play what the cursor is on", |c| {
+                matches!(c, Command::Play(Scope::Chosen))
+            }),
+            spec("play", ALIKE, "play everything of its {}", |c| {
                 matches!(c, Command::Play(Scope::Album | Scope::Artist))
             }),
-            spec("pause", &[], |c| matches!(c, Command::Pause)),
-            spec("next", &[], |c| matches!(c, Command::Skip(Step::Next))),
-            spec("previous", &[], |c| matches!(c, Command::Skip(Step::Previous))),
-            spec("seek", &["+5", "-5", "1:30", "50%"], |c| matches!(c, Command::Seek(_))),
-            spec("volume", &["+5", "-5", "60"], |c| matches!(c, Command::Volume(_))),
-            spec("mute", &[], |c| matches!(c, Command::Mute)),
-            spec("shuffle", &[], |c| matches!(c, Command::Shuffle)),
-            spec("repeat", &[], |c| matches!(c, Command::Repeat)),
+            spec("pause", &[], "pause, or go on", |c| matches!(c, Command::Pause)),
+            spec("next", &[], "the next song", |c| matches!(c, Command::Skip(Step::Next))),
+            spec("previous", &[], "start the song again, then the one before", |c| {
+                matches!(c, Command::Skip(Step::Previous))
+            }),
+            spec(
+                "seek",
+                &["1:30", "50%", "+5", "-5"],
+                "go to a moment, or by seconds",
+                |c| matches!(c, Command::Seek(_)),
+            ),
+            spec("volume", &["60", "+5", "-5"], "how loud, of 100", |c| {
+                matches!(c, Command::Volume(_))
+            }),
+            spec("mute", &[], "silence, or sound again", |c| matches!(c, Command::Mute)),
+            spec("shuffle", &[], "in any order, or as they stand", |c| {
+                matches!(c, Command::Shuffle)
+            }),
+            spec("repeat", &[], "all songs, this one, or none", |c| {
+                matches!(c, Command::Repeat)
+            }),
         ],
     ),
     (
         "Queue",
         &[
-            spec("add", &[], |c| matches!(c, Command::Add(Scope::Chosen))),
-            spec("add next", &[], |c| matches!(c, Command::AddNext(Scope::Chosen))),
-            spec("add", ALIKE, |c| {
+            spec("add", &[], "play it after the songs you added", |c| {
+                matches!(c, Command::Add(Scope::Chosen))
+            }),
+            spec("add next", &[], "play it right after this song", |c| {
+                matches!(c, Command::AddNext(Scope::Chosen))
+            }),
+            spec("add", ALIKE, "add everything of its {}", |c| {
                 matches!(c, Command::Add(Scope::Album | Scope::Artist))
             }),
-            spec("add next", ALIKE, |c| {
+            spec("add next", ALIKE, "everything of its {} after this song", |c| {
                 matches!(c, Command::AddNext(Scope::Album | Scope::Artist))
             }),
-            spec("mark", &[], |c| matches!(c, Command::Mark(Scope::Chosen))),
-            spec("mark", ALIKE, |c| {
+            spec("mark", &[], "choose several, for the next command", |c| {
+                matches!(c, Command::Mark(Scope::Chosen))
+            }),
+            spec("mark", ALIKE, "mark everything of its {}", |c| {
                 matches!(c, Command::Mark(Scope::Album | Scope::Artist))
             }),
-            spec("menu", &[], |c| matches!(c, Command::Menu)),
-            spec("remove", &[], |c| matches!(c, Command::Remove)),
-            spec("move", SIDES, |c| matches!(c, Command::Move(_))),
-            spec("clear", &[], |c| matches!(c, Command::Clear)),
-            spec("undo", &[], |c| matches!(c, Command::Undo)),
+            spec("remove", &[], "take it out of the queue", |c| {
+                matches!(c, Command::Remove)
+            }),
+            spec("move", SIDES, "{} in the queue", |c| matches!(c, Command::Move(_))),
+            spec("clear", &[], "empty what comes next", |c| matches!(c, Command::Clear)),
+            spec("undo", &[], "take back the last change", |c| matches!(c, Command::Undo)),
         ],
     ),
     (
         "Finding",
         &[
-            spec("search", &[], |c| matches!(c, Command::Search)),
-            spec("locate", &[], |c| matches!(c, Command::Locate)),
-            spec("show", ALIKE, |c| matches!(c, Command::Show(_))),
-            spec("rescan", &[], |c| matches!(c, Command::Rescan)),
+            spec("search", &[], "find songs by any word", |c| {
+                matches!(c, Command::Search)
+            }),
+            spec("show playing", &[], "go to the song that plays", |c| {
+                matches!(c, Command::Locate)
+            }),
+            spec("show", ALIKE, "go to its {}", |c| matches!(c, Command::Show(_))),
+            spec("rescan", &[], "read the music folders again", |c| {
+                matches!(c, Command::Rescan)
+            }),
         ],
     ),
     (
         "Moving",
         &[
-            spec("up", &[], |c| matches!(c, Command::Rows(-1))),
-            spec("down", &[], |c| matches!(c, Command::Rows(1))),
-            spec("page", SIDES, |c| matches!(c, Command::Pages(_))),
-            spec("top", &[], |c| matches!(c, Command::Top)),
-            spec("bottom", &[], |c| matches!(c, Command::Bottom)),
-            spec("pane", PANES, |c| matches!(c, Command::Pane(_))),
-            spec("view", &["next", "previous"], |c| matches!(c, Command::View(_))),
+            spec("up", &[], "a row up", |c| matches!(c, Command::Rows(-1))),
+            spec("down", &[], "a row down", |c| matches!(c, Command::Rows(1))),
+            spec("page", SIDES, "half a page {}", |c| matches!(c, Command::Pages(_))),
+            spec("top", &[], "the first row", |c| matches!(c, Command::Top)),
+            spec("bottom", &[], "the last row", |c| matches!(c, Command::Bottom)),
+            spec("list", AROUND, "go {} to another list", |c| {
+                matches!(c, Command::Pane(PaneMove::To(_)))
+            }),
+            spec("list", STEPS, "go to the {} list", |c| {
+                matches!(c, Command::Pane(PaneMove::Cycle(_)))
+            }),
+            spec("view", STEPS, "the screen {}", |c| matches!(c, Command::View(_))),
         ],
     ),
     (
-        "General",
+        "mutty",
         &[
-            spec("toggle", &["index"], |c| matches!(c, Command::Toggle(_))),
-            spec("theme", &["terminal"], |c| matches!(c, Command::Theme(_))),
-            spec("command", &[], |c| matches!(c, Command::Prompt)),
-            spec("help", &[], |c| matches!(c, Command::Help)),
-            spec("back", &[], |c| matches!(c, Command::Back)),
-            spec("suspend", &[], |c| matches!(c, Command::Suspend)),
-            spec("quit", &[], |c| matches!(c, Command::Quit)),
+            spec("menu", &[], "all that can be done with it", |c| {
+                matches!(c, Command::Menu)
+            }),
+            spec("commands", &[], "this list", |c| matches!(c, Command::Prompt)),
+            spec("keys", &[], "every key", |c| matches!(c, Command::Help)),
+            spec("toggle", &["index"], "show or hide the {}", |c| {
+                matches!(c, Command::Toggle(_))
+            }),
+            spec("theme", &["cover"], "colours: {}", |c| matches!(c, Command::Theme(_))),
+            spec("close", &[], "close it, or let go of what is marked", |c| {
+                matches!(c, Command::Back)
+            }),
+            spec("suspend", &[], "back to the shell until fg", |c| {
+                matches!(c, Command::Suspend)
+            }),
+            spec("quit", &[], "stop and leave", |c| matches!(c, Command::Quit)),
         ],
     ),
 ];
@@ -254,6 +299,11 @@ pub fn specs() -> impl Iterator<Item = &'static Spec> {
 }
 
 impl Spec {
+    /// It takes any number, and the words that are listed are examples.
+    pub fn takes_any(&self) -> bool {
+        matches!(self.name, "seek" | "volume")
+    }
+
     /// The command with each word it takes, as it would be typed.
     pub fn lines<'a>(&'a self, takes: &'a [impl AsRef<str>]) -> impl Iterator<Item = String> + 'a {
         let bare = takes.is_empty().then(|| self.name.to_string());
@@ -290,10 +340,10 @@ fn side(word: &str) -> Option<Side> {
 }
 
 fn up_or_down(word: &str) -> Option<i32> {
-    match side(word)? {
-        Side::Up => Some(-1),
-        Side::Down => Some(1),
-        Side::Left | Side::Right => None,
+    match word {
+        "up" => Some(-1),
+        "down" => Some(1),
+        _ => None,
     }
 }
 
@@ -337,6 +387,7 @@ impl FromStr for Command {
             ["add", "next", ref of @ ..] => scope(of).map(Command::AddNext),
             ["add", ref of @ ..] => scope(of).map(Command::Add),
             ["mark", ref of @ ..] => scope(of).map(Command::Mark),
+            ["show", "playing"] => Some(Command::Locate),
             ["show", of] => scope(&[of]).map(Command::Show),
             ["menu"] => Some(Command::Menu),
             ["undo"] => Some(Command::Undo),
@@ -344,13 +395,12 @@ impl FromStr for Command {
             ["clear"] => Some(Command::Clear),
             ["move", to] => up_or_down(to).map(Command::Move),
             ["search"] => Some(Command::Search),
-            ["locate"] => Some(Command::Locate),
             ["up"] => Some(Command::Rows(-1)),
             ["down"] => Some(Command::Rows(1)),
             ["page", to] => up_or_down(to).map(Command::Pages),
             ["top"] => Some(Command::Top),
             ["bottom"] => Some(Command::Bottom),
-            ["pane", to] => step(to)
+            ["list", to] => step(to)
                 .map(PaneMove::Cycle)
                 .or(side(to).map(PaneMove::To))
                 .map(Command::Pane),
@@ -362,9 +412,9 @@ impl FromStr for Command {
             ["toggle", name] => Some(Command::Toggle(name.to_string())),
             ["theme", name] => Some(Command::Theme(name.to_string())),
             ["rescan"] => Some(Command::Rescan),
-            ["command"] => Some(Command::Prompt),
-            ["help"] => Some(Command::Help),
-            ["back"] => Some(Command::Back),
+            ["commands"] => Some(Command::Prompt),
+            ["keys"] => Some(Command::Help),
+            ["close"] => Some(Command::Back),
             ["suspend"] => Some(Command::Suspend),
             ["quit" | "q"] => Some(Command::Quit),
             _ => None,
@@ -407,8 +457,8 @@ mod tests {
 
     #[test]
     fn a_wrong_command_says_what_would_work() {
-        assert_eq!("seek fast".parse::<Command>(), Err("seek fast: try seek +5".into()));
+        assert_eq!("seek fast".parse::<Command>(), Err("seek fast: try seek 1:30".into()));
         assert_eq!("dance".parse::<Command>(), Err("dance: no such command".into()));
-        assert_eq!("seek 120%".parse::<Command>(), Err("seek 120%: try seek +5".into()));
+        assert_eq!("seek 120%".parse::<Command>(), Err("seek 120%: try seek 1:30".into()));
     }
 }

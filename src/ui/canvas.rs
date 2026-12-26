@@ -261,12 +261,14 @@ impl Canvas<'_, '_> {
         letters::largest(text, size, room, self.dots)
     }
 
-    /// The lists stand back by half with the lines around them, except for one
-    /// row. Without that, the cursor only rests where it is.
-    pub fn step_back(&mut self, placed: &Placed, but: Option<Rect>) {
+    /// The lists stand back by half with the lines around them, except for what
+    /// took the place of one, and for one row. There the cursor only rests.
+    pub fn step_back(&mut self, placed: &Placed, page: Option<Rect>, but: Option<Rect>) {
         let half = |color| blend(color, Color::Rgb(0, 0, 0), 0.5);
         let lists: Vec<Rect> = placed.lists().map(Spot::with_lines).collect();
-        let is_theirs = |place: &Position| lists.iter().any(|area| area.contains(*place));
+        let is_theirs = |place: &Position| {
+            !page.is_some_and(|page| page.contains(*place)) && lists.iter().any(|area| area.contains(*place))
+        };
         let sleeves = std::mem::take(self.sleeves);
         let ground = self.colors.ground();
         let (cursor, resting) = (self.colors.cursor(), self.colors.resting());
@@ -322,22 +324,37 @@ impl Canvas<'_, '_> {
         inner
     }
 
-    /// The same across a whole pane with lines around it, which it shares.
-    pub fn open_band(&mut self, pane: Rect, y: u16, height: u16) -> Rect {
-        let area = Rect { y, height, ..pane }.intersection(pane.outer(Margin::new(0, 1)));
-        let inner = area.inner(Margin::new(0, 1));
+    /// The same in a pane with lines around it, which it shares, from a column to
+    /// the right end. Tells what is inside of each of its parts, side by side.
+    pub fn open_band(&mut self, pane: Rect, x: u16, (y, height): (u16, u16), parts: u16) -> Vec<Rect> {
+        let room = pane.outer(Margin::new(1, 1));
+        // At the left edge its line is that of the pane.
+        let x = if x <= pane.x + 1 { room.x } else { x };
+        let area = Rect::new(x, y, room.right() - x, height).intersection(room);
+        let inner = area.inner(Margin::new(1, 1));
         let line = self.colors.frame();
         let buffer = self.f.buffer_mut();
-        for place in area.positions() {
+        for place in inner.positions() {
             buffer[place].reset();
         }
-        buffer.set_style(area, Style::new().fg(self.colors.text).bg(self.colors.ground()));
-        buffer.set_style(inner, Style::new().bg(self.colors.panel()));
-        self.lines.across(pane, area.y, true);
-        self.lines.across(pane, area.bottom().saturating_sub(1), true);
-        self.lines.draw(buffer, Some(inner), line);
+        buffer.set_style(inner, Style::new().fg(self.colors.text).bg(self.colors.panel()));
+        self.lines.clear(inner);
+        let parts = parts.max(1);
+        let each = (inner.width + 1) / parts;
+        let part = |i: u16| {
+            let x = inner.x + i * each;
+            let width = if i + 1 == parts { inner.right() - x } else { each - 1 };
+            Rect { x, width, ..inner }
+        };
+        let parts: Vec<Rect> = (0..parts).map(part).filter(|part| !part.is_empty()).collect();
+        for part in &parts {
+            self.lines.around(*part);
+        }
+        for part in &parts {
+            self.lines.draw(buffer, Some(*part), line);
+        }
         self.hits.retain(|(place, _)| !place.intersects(area));
-        inner
+        parts
     }
 
     /// The colour of a song's record. Until its cover has been read it is lamp

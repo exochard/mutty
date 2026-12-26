@@ -2,45 +2,100 @@
 //! artist, each with its own rows. What lies behind steps back.
 
 use ratatui::layout::Rect;
+use ratatui::text::Span;
 
 use super::bold;
 use super::canvas::{Canvas, Cells, PAD};
-use crate::app::{App, Hit, MenuItem};
-use crate::text::width;
+use crate::app::{App, Hit, Menu, MenuItem};
+use crate::text::{fit, width};
 
 const WIDTH: u16 = 36;
+/// Cells of a row from which its parts stand side by side.
+const WIDE: u16 = 72;
 /// Cells from the edge of the menu to its text, past the line around it.
 const SIDE: u16 = PAD + 1;
-
-enum Row<'a> {
-    Name(&'a str),
-    Item(usize, &'a MenuItem),
-    Free,
-}
 
 pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     let Some(menu) = &app.menu else { return };
     let (row, name) = app
         .row
         .unwrap_or((Rect::new(window.x, window.y, 0, 0), window.x + SIDE));
-    let mut rows = Vec::new();
-    let mut items = 0..;
+    c.step_back(&app.placed, None, Some(row));
+    let pane = app.placed.lists().find(|spot| spot.area.intersects(row));
+    let pane = pane.filter(|spot| spot.is_framed).map(|spot| spot.area);
+    let mut first = 0;
+    let mut sections = Vec::new();
     for section in &menu.sections {
+        sections.push((first, section));
+        first += section.items.len();
+    }
+
+    // Side by side in the list that the row is in.
+    let high = menu
+        .sections
+        .iter()
+        .map(|section| section.items.len())
+        .max()
+        .unwrap_or(0) as u16
+        + 2;
+    if let Some(pane) = pane.filter(|_| row.width >= WIDE)
+        && let Some(y) = beside(high, row, pane)
+    {
+        let parts = c.open_band(pane, row.x, (y, high), sections.len() as u16);
+        for (part, (first, section)) in parts.into_iter().zip(sections) {
+            let text = Cells::of(part).within(PAD - 1, PAD - 1);
+            let taken = if section.kind.is_empty() {
+                2
+            } else {
+                width(section.kind) + 4
+            };
+            let name = fit(&section.name, usize::from(text.width).saturating_sub(taken));
+            let mut told = vec![Span::raw(" "), Span::styled(name, bold(c.colors.text)), Span::raw(" ")];
+            if !section.kind.is_empty() {
+                told.push(Span::styled(format!(" {} ", section.kind), c.colors.quiet));
+            }
+            c.line(text, i32::from(y), told.into());
+            let labels = section.items.iter().map(|item| width(item.label));
+            let keys = labels.max().unwrap_or(0) as u16 + 3;
+            for (i, item) in section.items.iter().enumerate() {
+                let text = Cells::of(part).within(PAD, PAD);
+                let y = i32::from(part.y) + i as i32;
+                self::item(c, menu, (first + i, item), Cells::of(part), y);
+                let look = if first + i == menu.at {
+                    c.colors.cursor()
+                } else {
+                    c.colors.quiet
+                };
+                c.text(text.within(keys, 0), y, item.key.as_deref().unwrap_or_default(), look);
+            }
+        }
+        return;
+    }
+
+    // One below the other.
+    let mut rows = Vec::new();
+    for (first, section) in sections {
         rows.push(Row::Name(&section.name));
-        rows.extend(section.items.iter().zip(&mut items).map(|(item, i)| Row::Item(i, item)));
+        rows.extend(
+            section
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| Row::Item(first + i, item)),
+        );
         rows.push(Row::Free);
     }
     // The last of them ends with the box.
     rows.pop();
     let area = place(rows.len() as u16 + 2, row, menu.pointer.unwrap_or(name), window);
-    c.step_back(&app.placed, Some(row));
     // In a narrow list nothing would be left beside it but the ends of names.
-    let pane = app.placed.lists().find(|spot| spot.area.intersects(row));
-    let area = match pane.filter(|spot| spot.is_framed && spot.area.width < WIDTH * 2) {
-        Some(spot) => c.open_band(spot.area, area.y, area.height),
+    let area = match pane.filter(|pane| pane.width < WIDTH * 2) {
+        Some(pane) => c
+            .open_band(pane, pane.x, (area.y, area.height), 1)
+            .pop()
+            .unwrap_or_default(),
         None => c.open_box(area, ""),
     };
-
     let is_at = |row: &Row| matches!(row, Row::Item(i, _) if *i == menu.at);
     let at = rows.iter().position(is_at).unwrap_or(0);
     // In a low window the row under the cursor stays in sight.
@@ -53,22 +108,43 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
             Row::Free => {}
             Row::Name(name) => c.text(text, y, name, c.colors.quiet),
             Row::Item(i, item) => {
-                let is_here = *i == menu.at;
-                let cursor = c.colors.cursor();
-                if is_here {
-                    c.fill(whole, y, 1, cursor);
-                }
-                let key = item.key.as_deref().unwrap_or_default();
-                let (label, quiet) = match is_here {
-                    true => (bold(cursor), cursor),
-                    false => (c.colors.text.into(), c.colors.quiet),
+                self::item(c, menu, (*i, item), whole, y);
+                let look = if *i == menu.at {
+                    c.colors.cursor()
+                } else {
+                    c.colors.quiet
                 };
-                c.text(text.within(0, width(key) as u16 + 1), y, item.label, label);
-                c.at_right(text, y, key, quiet);
-                c.hit(whole, y, 1, Hit::Item(*i));
+                c.at_right(text, y, item.key.as_deref().unwrap_or_default(), look);
             }
         }
     }
+}
+
+enum Row<'a> {
+    Name(&'a str),
+    Item(usize, &'a MenuItem),
+    Free,
+}
+
+fn item(c: &mut Canvas, menu: &Menu, (i, item): (usize, &MenuItem), at: Cells, y: i32) {
+    let cursor = c.colors.cursor();
+    let label = match i == menu.at {
+        true => {
+            c.fill(at, y, 1, cursor);
+            bold(cursor)
+        }
+        false => c.colors.text.into(),
+    };
+    c.text(at.within(PAD, PAD), y, item.label, label);
+    c.hit(at, y, 1, Hit::Item(i));
+}
+
+/// The first row of what stands right below a row of a list or right above it.
+fn beside(high: u16, row: Rect, pane: Rect) -> Option<u16> {
+    if row.bottom() + high <= pane.bottom() + 1 {
+        return Some(row.bottom());
+    }
+    row.y.checked_sub(high).filter(|y| *y + 1 >= pane.y)
 }
 
 /// Below its row or above it, with a free row between, and where neither has
@@ -96,6 +172,18 @@ fn place(high: u16, row: Rect, name: u16, window: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_keeps_to_its_list() {
+        let pane = Rect::new(1, 10, 90, 20);
+        let at = |y| beside(7, Rect::new(3, y, 80, 1), pane);
+        // Its lines may be those of the list.
+        assert_eq!(
+            [at(10), at(23), at(24), at(29)],
+            [Some(11), Some(24), Some(17), Some(22)]
+        );
+        assert_eq!(beside(7, Rect::new(3, 4, 80, 1), Rect::new(1, 1, 90, 6)), None);
+    }
 
     #[test]
     fn the_menu_stands_beside_its_row() {

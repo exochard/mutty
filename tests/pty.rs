@@ -853,14 +853,14 @@ fn the_menu_does_what_its_rows_say() {
     t.see("Orchard");
     t.keys("x");
     let text = t.see("Add to queue");
-    let rows = |text: &str, label: &str| text.lines().filter(|line| line.contains(label)).count();
     // For the song, its record and its artist.
-    assert_eq!((rows(&text, "Play next"), rows(&text, "Show")), (3, 1), "{text}");
+    let rows = |label: &str| text.matches(label).count();
+    assert_eq!((rows("Play next"), rows("Show")), (3, 1), "{text}");
     // The key of a row works while the menu is open.
     t.keys("a");
     t.see("Harbour added, +1");
-    // Down to the record: play it next.
-    t.keys("xjjjjjj\r");
+    // To the record beside it: play it next.
+    t.keys("xlj\r");
     t.see("Tides, 2 songs play next");
     // The second mouse button asks for it where it points.
     let row = t.find("Long[31m Way");
@@ -870,7 +870,7 @@ fn the_menu_does_what_its_rows_say() {
     t.click(play);
     t.see("4/7");
     // Any other key and any other place close it.
-    for close in ["\x1b", "h", "Z", "\x1b[<0;2;2M\x1b[<0;2;2m"] {
+    for close in ["\x1b", "s", "Z", "\x1b[<0;2;2M\x1b[<0;2;2m"] {
         t.keys("x");
         t.see("Add to queue");
         t.keys(close);
@@ -885,9 +885,10 @@ fn the_menu_moves_what_is_in_the_queue() {
     t.keys("gaaa\tgx");
     let text = t.see("Move down");
     // It plays next already, and there is nothing above it.
-    let song = text.split("Move down").next().unwrap();
-    assert!(song.contains("Move behind added"), "{text}");
-    assert!(!song.contains("Move up") && !song.contains("Play next") && !song.contains("Add to queue"));
+    let rows = |label: &str| text.matches(label).count();
+    assert_eq!((rows("Move behind added"), rows("Move up")), (1, 0), "{text}");
+    // Only its record and its artist can.
+    assert_eq!((rows("Play next"), rows("Add to queue")), (2, 2), "{text}");
     t.keys("a");
     t.see("Harbour moved, +3");
     let queue = next(&t.text());
@@ -1029,6 +1030,43 @@ fn the_page_of_keys_shields_what_it_covers() {
     t.see("add to queue");
     t.keys(":dance\r");
     t.see("dance: no such command");
+}
+
+#[test]
+fn the_commands_are_listed_while_one_is_typed() {
+    let mut t = Term::start("commands", &[music()]);
+    t.see("Orchard");
+    t.keys(":");
+    let text = t.see("Playing");
+    assert!(text.contains("play what the cursor is on"), "{text}");
+    // The words that tell of a command find it too.
+    t.keys("silence");
+    t.see("1 command ");
+    t.keys("\r");
+    t.until("the list again", |text| !text.contains("silence"));
+    // Another row than the first.
+    t.keys("G:cle\x7f\x7f\x7fplay\x1b[B\x1b[B\r");
+    t.see("2/2  0:0");
+    // The first of the list, although it is not typed to its end.
+    t.keys(":add al");
+    t.see("add everything of its album");
+    t.keys("\r");
+    t.see("Fields, 2 songs added");
+    // One that takes a word waits for it.
+    t.keys(":G\x7fvolu\r30\r");
+    t.until("no list", |text| !text.contains("commands"));
+    let row = |t: &mut Term| {
+        t.keys(":clear");
+        t.see("empty what comes next");
+        t.find("empty what")
+    };
+    // A click runs a row, and one beside the list closes it.
+    let place = row(&mut t);
+    t.click(place);
+    t.see("Cleared what comes next");
+    row(&mut t);
+    t.click((2, 1));
+    t.until("no list", |text| !text.contains("empty what"));
 }
 
 #[test]
@@ -1420,6 +1458,7 @@ fn the_player_closed_last_is_the_one_that_is_kept() {
     command.arg(music());
     let mut second = Term::run(first.home.clone(), command);
     second.see("paused  4/4  0:3");
+    second.see("2 records");
     second.keys("g\r");
     second.see("Harbour  Mina");
     second.keys("q");

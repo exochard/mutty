@@ -21,7 +21,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 
 ## Codemap
 
-- `command.rs`: every command, how it is typed and what the help says about it. Keys are bound to the same words.
+- `command.rs`: every command, how it is typed and what the lists say about it. Keys are bound to the same words. `prompt.rs`: which of them go with what is typed behind the colon.
 - `config.rs`: `default.toml` with the user's file merged over it, then checked. Themes are in `themes.toml`.
 - `layout.rs`: views drawn as text, turned into rectangles. What is hidden gives its columns and rows to the rest. A row can be as high as the list in it needs, a column as wide as the title in it.
 - `template.rs`: lines of text with `{fields}` and marks for bold, quiet and accent.
@@ -30,7 +30,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `cover.rs`: the cover of a record, the colours in it, and the sleeve made from it in the size it is drawn in. `gallery.rs`: makes them in the background, the first on screen first, and keeps them while there is room.
 - `dots.rs`: cells as dots, eight or two to each. It knows the character for every pattern of dots, and leaves each cell of a cover the two colours that come closest to it.
 - `app.rs`: what each key, click and message does.
-- `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/letters.rs` has the large letters, `ui/lines.rs` the lines between the panes. `ui/stage.rs` has the title and the wave, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
+- `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/letters.rs` has the large letters, `ui/lines.rs` the lines between the panes. `ui/stage.rs` has the title and the wave, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/commands.rs` the commands while one is typed, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.
 - `desktop.rs`: MPRIS, for media keys and panels. The main loop hands it a copy of what plays when something in it is new; what others ask for comes back as a `Wish`.
 - `analysis.rs`: how loud a song is, 30 times a second. `notes.rs`: which notes it is made of, found only while they show.

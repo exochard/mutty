@@ -1,0 +1,86 @@
+//! The commands that go with what is typed behind a colon, in place of a list.
+
+use ratatui::layout::Rect;
+use ratatui::text::Span;
+
+use super::canvas::{Canvas, Cells, PAD};
+use super::{asked, bold};
+use crate::app::{App, Hit};
+use crate::prompt::{Choice, choices};
+use crate::text::{fold, found, width};
+
+/// Cells for the command as it is typed, and for its key.
+const LINE: u16 = 18;
+const KEY: u16 = 12;
+/// Cells that all of it takes at the most.
+const MOST: u16 = 88;
+
+enum Row {
+    Name(&'static str),
+    Choice(usize, Choice),
+    Free,
+}
+
+pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &str) {
+    let mut rows = Vec::new();
+    let mut count = 0;
+    for (name, choices) in choices(app, typed) {
+        if !name.is_empty() {
+            rows.extend([Row::Free, Row::Name(name)]);
+        }
+        for choice in choices {
+            rows.push(Row::Choice(count, choice));
+            count += 1;
+        }
+    }
+    // Free rows only stand between the groups.
+    let first = usize::from(matches!(rows.first(), Some(Row::Free)));
+    let rows = &rows[first..];
+    let area = asked(c, area, ":", typed, super::counted(count, "command"));
+
+    let at = rows
+        .iter()
+        .position(|row| matches!(row, Row::Choice(i, _) if *i == app.choice));
+    let room = usize::from(area.height);
+    let last = rows.len().saturating_sub(room);
+    // Some rows of what follows stay in sight.
+    let top = (at.unwrap_or(0) + 3).saturating_sub(room).min(last);
+    let whole = Cells::of(area).within(1, 1);
+    let mut text = whole.within(PAD - 1, PAD - 1);
+    text.width = text.width.min(MOST);
+    let words: Vec<String> = fold(typed).split_whitespace().map(String::from).collect();
+    for (y, row) in (i32::from(area.y)..area.bottom().into()).zip(&rows[top..]) {
+        let (i, choice) = match row {
+            Row::Free => continue,
+            Row::Name(name) => {
+                c.text(text, y, name, bold(c.colors.bright));
+                continue;
+            }
+            Row::Choice(i, choice) => (*i, choice),
+        };
+        let is_here = i == app.choice;
+        let cursor = c.colors.cursor();
+        if is_here {
+            c.fill(whole, y, 1, cursor);
+        }
+        let (name, quiet) = match is_here {
+            true => (bold(cursor), cursor),
+            false => (c.colors.text.into(), c.colors.quiet),
+        };
+        let hit = bold(if is_here {
+            cursor
+        } else {
+            name.fg(c.colors.accent(c.colors.now))
+        });
+        let line = found(&choice.line, &words)
+            .into_iter()
+            .map(|(part, is_hit)| Span::styled(part, if is_hit { hit } else { name }))
+            .chain(choice.example.map(|word| Span::styled(word, quiet)));
+        c.line(text, y, line.collect());
+        let key = choice.key.as_deref().unwrap_or_default();
+        c.at_right(text, y, key, quiet);
+        let told = text.within(LINE.max(width(&choice.line) as u16 + 2), KEY);
+        c.text(told, y, &choice.told, quiet);
+        c.hit(whole, y, 1, Hit::Choice(i));
+    }
+}

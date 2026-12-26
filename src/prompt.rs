@@ -1,0 +1,104 @@
+//! The list behind the colon: every command that goes with what was typed.
+
+use crate::app::App;
+use crate::command::{COMMANDS, Command, Spec};
+use crate::text::fold;
+
+/// A row of the list.
+pub struct Choice {
+    /// As it is typed, up to the word that is still to come.
+    pub line: String,
+    /// A word that could follow. Without one the command is whole.
+    pub example: Option<&'static str>,
+    pub told: String,
+    pub key: Option<String>,
+}
+
+/// The commands in their groups, and once something is typed all that go with
+/// it in one group without a name, the closest first.
+pub fn choices(app: &App, typed: &str) -> Vec<(&'static str, Vec<Choice>)> {
+    let typed = fold(typed.trim_start());
+    let of = |spec: &Spec| rows(app, spec, &typed);
+    if typed.is_empty() {
+        let groups = COMMANDS
+            .iter()
+            .map(|(name, specs)| (*name, specs.iter().flat_map(of).collect()));
+        return groups.collect();
+    }
+    let all = COMMANDS.iter().flat_map(|(_, specs)| specs.iter().flat_map(of));
+    let mut near: Vec<(usize, Choice)> = all.filter_map(|row| Some((distance(&row, &typed)?, row))).collect();
+    near.sort_by_key(|(distance, _)| *distance);
+    vec![("", near.into_iter().map(|(_, row)| row).collect())]
+}
+
+fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
+    let takes = app.takes(spec);
+    // Names there are many of show once it is this command that is typed.
+    let is_long = takes.len() > 6 && !typed.starts_with(spec.name);
+    if spec.takes_any() || is_long {
+        return vec![Choice {
+            line: format!("{} ", spec.name),
+            example: spec.takes.first().copied(),
+            told: spec
+                .told
+                .replace("{}", &format!("{} …", takes[..3.min(takes.len())].join(", "))),
+            key: None,
+        }];
+    }
+    let words = takes.iter().map(String::as_str).chain(takes.is_empty().then_some(""));
+    // One whose names are all missing cannot be typed.
+    let row = |(line, word): (String, &str)| {
+        let wanted: Command = line.parse().ok()?;
+        Some(Choice {
+            line,
+            example: None,
+            told: spec.told.replace("{}", word),
+            key: app.key_of(&wanted),
+        })
+    };
+    spec.lines(&takes).zip(words).filter_map(row).collect()
+}
+
+/// How far a row is from what was typed: 0 when it begins so. `None` when it has
+/// nothing to do with it.
+fn distance(row: &Choice, typed: &str) -> Option<usize> {
+    let line = fold(&row.line);
+    if line.starts_with(typed) || row.example.is_some() && typed.starts_with(&line) {
+        return Some(0);
+    }
+    let has = |text: &str, word: &str| text.split_whitespace().any(|own| own.starts_with(word));
+    let told = fold(&row.told);
+    let mut words = typed.split_whitespace();
+    match words.clone().all(|word| has(&line, word)) {
+        true => Some(1),
+        false => words.all(|word| has(&line, word) || has(&told, word)).then_some(2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_begins_so_comes_before_what_only_tells_of_it() {
+        let row = |line: &str, example, told: &str| Choice {
+            line: line.into(),
+            example,
+            told: told.into(),
+            key: None,
+        };
+        let far = |typed: &str| {
+            [
+                row("add next", None, "play it right after this song"),
+                row("seek ", Some("1:30"), "go to a moment"),
+            ]
+            .map(|row| distance(&row, typed))
+        };
+        assert_eq!(far("add"), [Some(0), None]);
+        assert_eq!(far("next"), [Some(1), None]);
+        assert_eq!(far("song next"), [Some(2), None]);
+        // The word that it takes is not known.
+        assert_eq!(far("seek 0:4"), [None, Some(0)]);
+        assert_eq!(far("dance"), [None, None]);
+    }
+}

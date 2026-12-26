@@ -14,6 +14,7 @@ mod layout;
 mod library;
 mod mpv;
 mod notes;
+mod prompt;
 mod queue;
 mod resume;
 mod template;

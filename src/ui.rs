@@ -2,6 +2,7 @@
 //! what a click there would mean.
 
 mod canvas;
+mod commands;
 mod help;
 mod index;
 mod letters;
@@ -13,6 +14,7 @@ mod records;
 mod stage;
 mod table;
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -27,7 +29,7 @@ use crate::app::{App, Hit, Typing};
 use crate::config::{self, Paint};
 use crate::cover::{Ink, Tint};
 use crate::gallery::{Gallery, Want};
-use crate::layout::Pane;
+use crate::layout::{Pane, Spot};
 use crate::library::Song;
 use crate::queue::Queue;
 use crate::term::Session;
@@ -184,6 +186,50 @@ fn called(c: &Canvas, app: &App, list: Pane, name: String) -> Span<'static> {
     Span::styled(name, bold(if has_cursor { c.colors.bright } else { c.colors.text }))
 }
 
+/// The lists that something else can take the place of, the best for it first:
+/// what comes next, then the largest.
+fn stand_ins(app: &App) -> Vec<&Spot> {
+    let mut lists: Vec<&Spot> = app.placed.lists().collect();
+    lists.sort_by_key(|spot| (spot.pane != Pane::Queue, Reverse(spot.area.area())));
+    lists
+}
+
+/// Where the commands are listed: in a list with some room, and not in the one
+/// that they are about while there is another.
+fn stands_in(app: &App) -> Option<Rect> {
+    let mut lists = stand_ins(app);
+    lists.sort_by_key(|spot| spot.pane == app.focus);
+    let has_room = |spot: &&Spot| spot.area.height >= 10 && spot.area.width >= 50;
+    lists.into_iter().find(has_room).map(|spot| spot.area)
+}
+
+/// What is typed above the list that goes with it, with the cursor behind it.
+/// Tells what is left of the area.
+fn asked(c: &mut Canvas, area: Rect, sign: &'static str, text: &str, count: String) -> Rect {
+    let list = looked_for(c, area, sign, text, count);
+    let after = area.x + canvas::PAD + 1 + width(typed(text, room_to_type(area))) as u16;
+    let y = if c.is_framed { area.y.saturating_sub(1) } else { area.y };
+    c.f.set_cursor_position((after.min(area.right().saturating_sub(1)), y));
+    list
+}
+
+/// The same once nothing is typed any more.
+fn looked_for(c: &mut Canvas, area: Rect, sign: &'static str, text: &str, count: String) -> Rect {
+    let shown = typed(text, room_to_type(area)).to_string();
+    let words = vec![
+        Span::styled(sign, c.colors.quiet),
+        Span::styled(shown, bold(c.colors.bright)),
+        // Free for the cursor.
+        " ".into(),
+    ];
+    c.heading(area, words, vec![Span::styled(count, c.colors.quiet)])
+}
+
+/// Cells for what is typed beside the count.
+fn room_to_type(area: Rect) -> usize {
+    usize::from(area.width).saturating_sub(18)
+}
+
 /// How many rows a list needs where it can have so many. Without lines around it
 /// its heading takes some of them.
 pub fn rows(app: &App, pane: Pane, name: &str, room: u16, is_framed: bool) -> u16 {
@@ -332,7 +378,12 @@ impl Screen {
             clip: area,
         };
         let keys = app.help.and_then(|_| help::Page::instead(app, &colors));
+        let commands = match &app.typing {
+            Some((Typing::Command, text)) => stands_in(app).map(|area| (area, text.clone())),
+            _ => None,
+        };
         let instead = keys.as_ref().map(|page| page.area);
+        let instead = instead.or(commands.as_ref().map(|(area, _)| *area));
         let mut keys = keys;
         // Without any song there is one thing to say, and nothing to list.
         let nothing = app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty();
@@ -344,7 +395,11 @@ impl Screen {
             canvas.clip = spot.area;
             canvas.is_framed = spot.is_framed;
             if instead == Some(spot.area) {
-                keys.take().into_iter().for_each(|page| page.draw(&mut canvas));
+                if let Some(page) = keys.take() {
+                    page.draw(&mut canvas);
+                } else if let Some((area, text)) = &commands {
+                    commands::draw(&mut canvas, app, *area, text);
+                }
                 continue;
             }
             match spot.pane {
@@ -382,9 +437,16 @@ impl Screen {
         }
         app.row = canvas.row.take();
         match instead {
-            _ if app.help.is_none() => {}
-            Some(page) => canvas.step_back(&app.placed, Some(page.outer(Margin::new(1, 1)))),
-            None => help::draw_over(&mut canvas, app, area),
+            Some(page) => {
+                let page = page.outer(Margin::new(1, 1));
+                canvas.step_back(
+                    &app.placed,
+                    Some(page),
+                    app.row.filter(|_| app.help.is_none()).map(|(row, _)| row),
+                );
+            }
+            None if app.help.is_some() => help::draw_over(&mut canvas, app, area),
+            None => {}
         }
         menu::draw(&mut canvas, app, area);
         // The colour of the next record, before it plays.
@@ -409,7 +471,7 @@ impl Screen {
 fn is_typing_below(app: &App) -> bool {
     match app.typing {
         Some((Typing::Search, _)) => app.placed.area(Pane::Records).is_none(),
-        Some((Typing::Command, _)) => true,
+        Some((Typing::Command, _)) => stands_in(app).is_none(),
         None => false,
     }
 }
@@ -444,7 +506,7 @@ fn counted(count: usize, of: &str) -> String {
 fn line(c: &mut Canvas, app: &App, area: Rect) {
     let (at, y) = (Cells::of(area), area.y.into());
     if let Some((kind, text)) = app.typing.as_ref().filter(|_| is_typing_below(app)) {
-        return typing(c, app, *kind, text, area);
+        return typing(c, *kind, text, area);
     }
     if let Some(message) = &app.message {
         let color = if message.is_error {
@@ -487,18 +549,16 @@ fn typed(text: &str, room: usize) -> &str {
     shown
 }
 
-fn typing(c: &mut Canvas, app: &App, kind: Typing, text: &str, area: Rect) {
-    let (sign, rest) = match kind {
-        Typing::Search => ("/", None),
-        Typing::Command => (":", app.completion(text)),
+fn typing(c: &mut Canvas, kind: Typing, text: &str, area: Rect) {
+    let sign = match kind {
+        Typing::Search => "/",
+        Typing::Command => ":",
     };
-    let rest = rest.map(|line| line[text.trim_start().len()..].to_string());
     let shown = typed(text, usize::from(area.width).saturating_sub(2));
     let x = (1 + width(shown) as u16).min(area.width.saturating_sub(1));
     let line = Line::from_iter([
         Span::styled(sign, c.colors.quiet),
         Span::styled(shown.to_string(), c.colors.bright),
-        Span::styled(rest.unwrap_or_default(), c.colors.quiet),
     ]);
     c.line(Cells::of(area), area.y.into(), line);
     c.f.set_cursor_position((area.x + x, area.y));

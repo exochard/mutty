@@ -833,7 +833,7 @@ mod tests {
         let s = parse("config.toml", "[keys]\nshift-x = \"mute\"", None).unwrap();
         let typed = |code| s.keys.command(KeyEvent::new(code, KeyModifiers::SHIFT)).cloned();
         assert_eq!(typed(KeyCode::Char('X')), Some(Command::Mute));
-        assert_eq!(typed(KeyCode::BackTab), "pane previous".parse().ok());
+        assert_eq!(typed(KeyCode::BackTab), "list previous".parse().ok());
         for held in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
             assert_eq!(
                 s.keys.command(KeyEvent::new(KeyCode::Char('G'), held)),
