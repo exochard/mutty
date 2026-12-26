@@ -84,10 +84,11 @@ pub fn columns(app: &App, style: &PaneStyle) -> u16 {
         let (left, right) = line.text.fill(|s| slot(app, s));
         let long = |side: Filled, size| {
             let told = all(&side);
-            cells(
-                &told,
-                letters::largest(&told, size, u16::MAX, app.settings.pictures.cell()),
-            )
+            let size = letters::largest(&told, size, u16::MAX, app.settings.pictures.cell());
+            match aside(&told).filter(|_| size > 1) {
+                Some((name, more)) => cells(name, size) + PAD + width(more) as u16,
+                None => cells(&told, size),
+            }
         };
         let (left, right) = (long(left, sizes[0]), long(right, sizes[1]));
         left.saturating_add(if right > 0 {
@@ -127,6 +128,17 @@ fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, r
     let most = sizes[0].max(sizes[1]);
     let ground = y + i32::from(most - letters::below(most));
     let of_left = c.size_of(&told, sizes[0], rest.width);
+    // The rest of a title goes on in plain letters before all of it is in them.
+    if let ([(look, _)], Some((name, more))) = (&left[..], aside(&told))
+        && of_left < sizes[0]
+        && c.size_of(name, sizes[0], rest.width) == sizes[0]
+    {
+        let style = styled(c, app, *look);
+        c.standing(rest, y + i32::from(most - sizes[0]), name, sizes[0], style);
+        let rest = rest.within(cells(name, sizes[0]) + PAD, 0);
+        c.text(rest, ground - 1, more, c.colors.text);
+        return ending_at(c, app, place, ground, of_right, right);
+    }
     // One that is too long for its size gets two lines of half of that.
     let half = sizes[0] / 2;
     let halves = halves(&told, usize::from(rest.width / half.max(1)));
@@ -154,17 +166,28 @@ fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, r
             rest = rest.within(cells(&text, of_left), 0);
         }
     }
+    ending_at(c, app, place, ground, of_right, right);
+}
+
+/// What stands at the right, on the line where the letters end.
+fn ending_at(c: &mut Canvas, app: &App, mut place: Cells, ground: i32, size: u16, right: Filled) {
+    let y = ground - i32::from(size - letters::below(size));
     for (look, text) in right {
         let style = styled(c, app, look);
-        c.large(
-            place,
-            ground - i32::from(of_right - letters::below(of_right)),
-            &text,
-            of_right,
-            style,
-        );
-        place = place.within(cells(&text, of_right), 0);
+        c.large(place, y, &text, size, style);
+        place = place.within(cells(&text, size), 0);
     }
+}
+
+/// The name in a title, and what follows it in brackets or behind a dash.
+fn aside(title: &str) -> Option<(&str, &str)> {
+    let from = [" (", " [", " / ", " - ", ": "]
+        .iter()
+        .filter_map(|mark| title.find(mark))
+        .min()?;
+    // A colon belongs to what is before it.
+    let end = from + usize::from(title[from..].starts_with(':'));
+    Some((&title[..end], title[end..].trim_start())).filter(|(name, _)| !name.is_empty())
 }
 
 /// The same for a line between panes, where there is one size.
@@ -350,6 +373,14 @@ mod tests {
         assert_eq!(two("Hand of Doom", 7).unwrap(), "Hand of|Doom");
         assert_eq!(two("Hand of Doom, live", 7).unwrap(), "Hand of|Doom,…");
         assert_eq!((two("Doom", 7), two("Doomsday", 7)), (None, None));
+    }
+
+    #[test]
+    fn a_title_goes_on_behind_its_name() {
+        assert_eq!(aside("Tom Sawyer (Live / 1980)"), Some(("Tom Sawyer", "(Live / 1980)")));
+        assert_eq!(aside("War Pigs / Luke's Wall"), Some(("War Pigs", "/ Luke's Wall")));
+        assert_eq!(aside("Special Herbs: Vol. 0"), Some(("Special Herbs:", "Vol. 0")));
+        assert_eq!([aside("(Untitled)"), aside("Anti-Hero"), aside("")], [None; 3]);
     }
 
     #[test]

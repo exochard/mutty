@@ -81,7 +81,7 @@ draw = "page aside"
 [view.page]
 lines = true
 columns = "46 1fr"
-rows = "15 5 1fr"
+rows = "8 5 1fr"
 draw = """
 head  head
 wave  wave
@@ -89,18 +89,15 @@ index records
 """
 
 [view.head]
-columns = "2 1fr 2"
-rows = "1 8 5 1fr"
+columns = "2 fit 6 1fr 6 32 2"
+rows = "1 4 1fr 1 1"
 draw = """
-. .     .
-. title .
-. by    .
-. .     .
+. .        . .     . .           .
+. title    . notes . title-clock .
+. .        . notes . .           .
+. title-by . notes . title-state .
+. .        . .     . .           .
 """
-
-[view.by]
-columns = "fit 6 1fr"
-draw = "title-by . notes"
 
 [view.aside]
 lines = true
@@ -135,22 +132,12 @@ index
 
 [view.right]
 lines = true
-rows = "15 5 fit 1fr"
+rows = "8 5 fit 1fr"
 draw = """
-head-half
+head
 wave
 records-half
 queue
-"""
-
-[view.head-half]
-columns = "2 1fr 2"
-rows = "1 8 5 1fr"
-draw = """
-. .          .
-. title-half .
-. by         .
-. .          .
 """
 
 [view.small]
@@ -163,7 +150,7 @@ low low  low
 
 [view.low]
 lines = true
-rows = "7 1fr"
+rows = "8 1fr"
 draw = """
 top
 lists-small
@@ -171,23 +158,18 @@ lists-small
 
 [view.top]
 lines = true
-columns = "15 1fr"
+columns = "19 1fr"
 draw = "cover beside"
 
 [view.beside]
-lines = true
-rows = "5 1"
-draw = """
-head-small
-wave-small
-"""
-
-[view.head-small]
 columns = "2 1fr 2"
-rows = "4 1"
+rows = "1 4 1 1 1"
 draw = """
-. title-small    .
-. title-by-small .
+.          .              .
+.          title-small    .
+.          title-by-small .
+.          .              .
+wave-small wave-small     wave-small
 """
 
 [view.lists-small]
@@ -219,26 +201,29 @@ index queue
 # speed: cells that the notes move by in a second.
 
 [pane.title]
-text = "8x *{title}* | 8x ~{elapsed}~"
+text = "4x *{title}*"
 
-[pane.title-half]
-text = "8x *{title}* | 8x ~{elapsed}~"
+[pane.title-clock]
+text = "| 4x ~{elapsed}~"
 
 [pane.title-small]
 text = "4x *{title}* | 4x ~{elapsed}~"
 
 [pane.title-by]
-text = ["4x ^{artist}^", "{year}  {album}"]
+text = "*^{artist}^*  {year}  {album}"
+
+[pane.title-state]
+text = "| ~{shuffle}  {repeat}~  *{state}*"
 
 [pane.title-by-small]
-text = "*^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*"
+text = "*^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*  ~{length}~"
 
 # In the line above the wave, or in one row without lines at both of its ends.
 [pane.wave]
-text = "*{state}* | ~{shuffle}  {repeat}~  {length}"
+text = "| ~{length}~"
 
 [pane.wave-small]
-text = "| {length}"
+text = ""
 
 [pane.notes]
 speed = 17
@@ -251,15 +236,13 @@ title = "Records"
 columns = "no:2 time:7 mark:3 title:1fr size:6 kbps:9"
 found = "title:9fr artist:5fr album:6fr time:9"
 sleeve = 20
-name = 4
+name = 1
 
 [pane.records-half]
 sleeve = 18
-name = 4
 
 [pane.records-small]
 sleeve = 9
-name = 1
 
 [pane.queue]
 title = "Next"
@@ -268,17 +251,17 @@ columns = "title:3fr artist:2fr"
 # ── Colours ────────────────────────────────────────────────────────────────
 # Written over the theme, for example accent = "#ff8800". A colour is #rrggbb, a
 # terminal colour (red, bright-blue, ...) or "terminal" for the one your
-# terminal uses by itself. quiet = "dim" is the text colour, dimmed.
+# terminal uses by itself. quiet = "dim" is the text colour, dimmed. Each of them
+# but error can be "cover", which takes it from the song that plays.
 #
 # text bright quiet    words, those read first, those that stand back
-# accent               names and marks of records. "cover": each from its own
+# accent               names and marks of records, with "cover" each from its own
 # line                 the part of a song that is still to come
 # cursor               the row that the keys act on
-# panel                the menu and the page of keys, or "cover" too
+# panel                the menu and the page of keys
 # frame                the lines between the panes. Without one they are a shade
 #                      between text and background
-# background           below everything: #rrggbb, "terminal", or "cover" for the
-#                      shade of what plays
+# background           below everything: #rrggbb, "terminal" or "cover"
 # error
 
 [colors]

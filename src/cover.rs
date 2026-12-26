@@ -32,6 +32,20 @@ pub struct Tint {
     depth: f32,
 }
 
+/// What a colour from a cover is used for.
+#[derive(Clone, Copy, Debug)]
+pub enum Ink {
+    Text,
+    Bright,
+    Quiet,
+    /// The part of a song that is still to come.
+    Line,
+    /// The lines between the panes.
+    Frame,
+    /// Below the row that the keys act on.
+    Cursor,
+}
+
 impl Tint {
     /// Lamp light, for covers without a colour of their own.
     pub const LAMP: Tint = Tint {
@@ -67,9 +81,25 @@ impl Tint {
         self.shade(if on_light { 0.5 } else { 0.76 }, 1.0)
     }
 
-    /// Below the whole window while the record plays.
+    /// For words and lines, to be read on a dark or a light ground.
+    pub fn ink(self, ink: Ink, on_light: bool) -> Color {
+        // Lightness, and how much of the colour is in it.
+        let (dark, light) = match ink {
+            Ink::Text => ((0.80, 0.4), (0.36, 0.4)),
+            Ink::Bright => ((0.965, 0.15), (0.20, 0.3)),
+            Ink::Quiet => ((0.63, 0.45), (0.52, 0.4)),
+            Ink::Line => ((0.47, 0.5), (0.70, 0.4)),
+            Ink::Frame => ((0.36, 0.55), (0.76, 0.35)),
+            Ink::Cursor => ((0.82, 0.75), (0.32, 0.7)),
+        };
+        let (lightness, share) = if on_light { light } else { dark };
+        // Of a cover without a colour only the warmth of a lamp.
+        self.shade(lightness, share * (1.0 + self.depth) / 2.0)
+    }
+
+    /// Below the whole window while the song plays.
     pub fn ground(self) -> Color {
-        self.shade(0.155, 0.3 * self.depth)
+        self.shade(0.165, 0.42 * self.depth)
     }
 
     /// Below the record that is open.
@@ -134,6 +164,10 @@ pub struct Cover {
 }
 
 impl Cover {
+    pub fn is_bare(&self) -> bool {
+        self.image.is_none()
+    }
+
     pub fn of(songs: &[PathBuf]) -> Self {
         let image = of_record(songs).and_then(|bytes| contain(|| image::load_from_memory(&bytes).ok()).flatten());
         let image = image.map(|image| {

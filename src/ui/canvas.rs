@@ -361,25 +361,57 @@ impl Canvas<'_, '_> {
         self.cover(song, (Cells { x, width }, y, rows), is_far);
     }
 
-    /// The same in as many cells as there are.
-    pub fn cover(&mut self, song: &Song, (at, y, rows): (Cells, i32, u16), is_far: bool) {
+    fn cover(&mut self, song: &Song, place: (Cells, i32, u16), is_far: bool) {
+        let Some(cut) = self.cut(place, is_far) else { return };
+        let want = Want {
+            cut: Some(cut),
+            ..Want::tint(song)
+        };
+        let picture = self.gallery.picture(&want.record, &cut);
+        self.wants.push(want);
+        self.paint(picture.as_deref(), place);
+    }
+
+    /// The cover that a song carries itself, in as many cells as there are. That
+    /// of its record stands in for it while it is read and where it has none.
+    pub fn own_cover(&mut self, song: &Song, place: (Cells, i32, u16)) -> Option<Cut> {
+        let cut = self.cut(place, false)?;
+        let own = Want {
+            cut: Some(cut),
+            ..Want::own(song)
+        };
+        let is_bare = self.gallery.is_bare(song);
+        let picture = self.gallery.picture(&own.record, &cut).filter(|_| !is_bare);
+        match picture {
+            None if is_bare => self.cover(song, place, false),
+            None => {
+                self.wants.push(own);
+                self.cover(song, place, false);
+            }
+            Some(picture) => {
+                self.wants.push(own);
+                self.paint(Some(&picture), place);
+            }
+        }
+        Some(cut)
+    }
+
+    /// How a cover is painted for some cells, if any of them shows.
+    fn cut(&self, (at, y, rows): (Cells, i32, u16), is_far: bool) -> Option<Cut> {
+        let [across, down] = self.dots;
+        (!self.seen(at, y, rows).is_empty()).then_some(Cut {
+            size: [u32::from(at.width) * across, u32::from(rows) * down],
+            cell: self.dots,
+            is_far,
+        })
+    }
+
+    fn paint(&mut self, picture: Option<&RgbaImage>, (at, y, rows): (Cells, i32, u16)) {
         let seen = self.seen(at, y, rows);
         if seen.is_empty() {
             return;
         }
         let [across, down] = self.dots;
-        let cut = Cut {
-            size: [u32::from(at.width) * across, u32::from(rows) * down],
-            cell: self.dots,
-            is_far,
-        };
-        let record = song.record();
-        let picture = self.gallery.picture(&record, &cut);
-        self.wants.push(Want {
-            record,
-            songs: vec![song.path.clone()],
-            cut: Some(cut),
-        });
         let Some(picture) = picture else {
             // An empty place for it, no brighter than what comes.
             let ground = Style::new().bg(self.colors.sheet());
@@ -389,7 +421,7 @@ impl Canvas<'_, '_> {
             let left = u32::from(place.x - at.x) * across;
             let top = (i32::from(place.y) - y) as u32 * down;
             let cell = &mut self.f.buffer_mut()[place];
-            let dot = |x: u32, y: u32| color(&picture, left + x, top + y);
+            let dot = |x: u32, y: u32| color(picture, left + x, top + y);
             // The last dot lies in the ground, so an even cell is all ground.
             let ground = dot(across - 1, down - 1);
             let on = dots::which(self.dots, |x, y| dot(x, y) != ground);

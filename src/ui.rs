@@ -25,7 +25,7 @@ use ratatui::widgets::Clear;
 
 use crate::app::{App, Hit, Typing};
 use crate::config::{self, Paint};
-use crate::cover::Tint;
+use crate::cover::{Ink, Tint};
 use crate::gallery::{Gallery, Want};
 use crate::layout::Pane;
 use crate::library::Song;
@@ -55,15 +55,27 @@ struct Colors {
 impl Colors {
     fn of(app: &App, now: Tint) -> Self {
         let t = &app.settings.theme;
+        let on_light = match t.background {
+            Paint::Fixed(color) => is_light(color),
+            Paint::Cover => false,
+        };
+        let ink = |paint: Paint, ink: Ink| match paint {
+            Paint::Fixed(color) => color,
+            Paint::Cover => now.ink(ink, on_light),
+        };
+        let text = ink(t.text, Ink::Text);
         Colors {
-            text: t.text,
-            bright: t.bright,
-            quiet: Style::new().fg(t.text).patch(t.quiet),
-            line: t.line,
+            text,
+            bright: ink(t.bright, Ink::Bright),
+            quiet: match t.quiet {
+                Some(quiet) => Style::new().fg(ink(quiet, Ink::Quiet)),
+                None => Style::new().fg(text).add_modifier(Modifier::DIM),
+            },
+            line: ink(t.line, Ink::Line),
             accent: t.accent,
-            cursor: t.cursor,
+            cursor: ink(t.cursor, Ink::Cursor),
             panel: t.panel,
-            frame: t.frame,
+            frame: t.frame.map(|frame| ink(frame, Ink::Frame)),
             error: t.error,
             background: t.background,
             now,
@@ -291,7 +303,7 @@ impl Screen {
 
         let subject = app.subject().cloned();
         if let Some(song) = &subject {
-            self.now = self.gallery.tint(&song.record()).unwrap_or(self.now);
+            self.now = self.gallery.tint_of(song).unwrap_or(self.now);
         }
         let colors = Colors::of(app, self.now);
         let window = Style::new().fg(colors.text).bg(colors.ground());
@@ -299,7 +311,7 @@ impl Screen {
 
         let (mut hits, mut row) = (Vec::new(), None);
         // The colour of the window, also where no sleeve shows.
-        let mut wants: Vec<Want> = subject.iter().map(|song| Want::tint(song)).collect();
+        let mut wants: Vec<Want> = subject.iter().map(|song| Want::own(song)).collect();
         let (mut lines, mut headings, mut sleeves) = (Lines::new(area), Vec::new(), Vec::new());
         for frame in &app.placed.frames {
             lines.around(*frame);
@@ -325,6 +337,8 @@ impl Screen {
         // Without any song there is one thing to say, and nothing to list.
         let nothing = app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty();
         let search = app.browser.search.is_some();
+        // How the cover of what plays is painted.
+        let mut cut = None;
         for spot in &app.placed.spots.clone() {
             let style = app.settings.pane(&spot.name).clone();
             canvas.clip = spot.area;
@@ -340,7 +354,7 @@ impl Screen {
                 _ if nothing => {}
                 Pane::Cover => {
                     if let Some(song) = &subject {
-                        canvas.cover(song, stage::cover(&canvas, spot.area), false);
+                        cut = canvas.own_cover(song, stage::cover(&canvas, spot.area));
                     }
                 }
                 Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
@@ -375,7 +389,7 @@ impl Screen {
         menu::draw(&mut canvas, app, area);
         // The colour of the next record, before it plays.
         let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
-        wants.extend(next.map(|song| Want::tint(song)));
+        wants.extend(next.map(|song| Want { cut, ..Want::own(song) }));
         // Songs of one record can carry different covers. Which of them is that of
         // the record is not known before the songs are.
         if !app.browser.is_empty() || app.reading.is_empty() {

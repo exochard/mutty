@@ -74,6 +74,7 @@ impl Shape {
 /// The rows for the open record and those after it, up to `room` of them. It
 /// ends with a record, unless there is a whole sleeve of the next.
 pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
+    // What is found changes with every letter, and the edges of the list do not.
     if app.browser.search.is_some() || app.browser.records().is_empty() {
         return room;
     }
@@ -140,11 +141,11 @@ impl Page {
         let marks = Marks::of(app);
         for (i, songs) in records.iter().enumerate() {
             let y = first + tops[i] - self.top;
-            if i > 0 {
-                c.rule(area, y - 1, Vec::new(), Vec::new());
-            }
             let room = if i == open { 1 } else { SCRAP };
-            if y + shape.height(songs.len()) > first && y + room <= last {
+            if y + shape.height(songs.len()) >= first && y + room <= last {
+                if i > 0 {
+                    c.rule(area, y - 1, Vec::new(), Vec::new());
+                }
                 let record = Record {
                     app,
                     style,
@@ -264,7 +265,8 @@ impl Record<'_> {
         for fact in facts {
             let taken = width(&fact) as u16 + 2;
             match numbers.next() {
-                Some((_, column)) => row.width = column.end() - text.x,
+                // One that is wider than its column moves those before it.
+                Some((_, column)) => row.width = (column.end() - text.x).min(free.width),
                 None if usize::from(row.width.saturating_sub(taken)) < needs => break,
                 None => {}
             }
@@ -328,7 +330,6 @@ impl Record<'_> {
                 Field::Mark => c.colors.bright.into(),
                 Field::Title if is_here || note.is_some() => c.colors.bright.into(),
                 Field::Title => plain.into(),
-                Field::Time if self.cursor.is_some() => plain.into(),
                 _ => c.colors.quiet,
             };
             // Bold is for what plays now or next.
@@ -411,22 +412,32 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         y += 1;
     }
 
-    let Some(song) = search.hit() else { return };
-    let Some(songs) = app.browser.records().get(app.browser.record_of(song)) else {
-        return;
-    };
-    let shape = Shape::of(app, style);
-    if y + 1 + shape.height(songs.len()) <= area.bottom().into() {
+    // The record of the one under the cursor, and those of the next while there
+    // is room.
+    let (shape, marks) = (Shape::of(app, style), Marks::of(app));
+    let mut shown = Vec::new();
+    for song in search.found.iter().skip(search.at) {
+        let at = app.browser.record_of(*song);
+        let Some(songs) = app.browser.records().get(at).filter(|_| !shown.contains(&at)) else {
+            continue;
+        };
+        let high = shape.height(songs.len());
+        let least = if shown.is_empty() { high } else { SCRAP };
+        if y + 1 + least > area.bottom().into() {
+            break;
+        }
         c.rule(area, y, Vec::new(), Vec::new());
         let record = Record {
             app,
             style,
             shape,
             songs: songs.clone(),
-            cursor: Some(song),
-            marks: &Marks::of(app),
+            cursor: shown.is_empty().then_some(*song),
+            marks: &marks,
         };
         record.draw(c, Cells::of(area), y + 1);
+        shown.push(at);
+        y += 1 + high;
     }
 }
 

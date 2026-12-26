@@ -1,14 +1,14 @@
 # Bundled palettes. A colour that says "cover" comes from the covers: accent for
-# each record from its own, background from the record that plays. `terminal`
+# each record from its own, every other from the song that plays. `terminal`
 # keeps the terminal's own colours.
 
 [cover]
-text = "#c2bcb3"
-bright = "#f5f1ea"
-quiet = "#918b83"
-line = "#625d57"
+text = "cover"
+bright = "cover"
+quiet = "cover"
+line = "cover"
 accent = "cover"
-cursor = "#d9d2c6"
+cursor = "cover"
 panel = "cover"
 error = "#d0705a"
 background = "cover"

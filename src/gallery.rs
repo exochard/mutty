@@ -43,11 +43,27 @@ impl Want {
             cut: None,
         }
     }
+
+    /// The cover that one song carries itself, which can be another than that of
+    /// its record: a single, or the picture of its video.
+    pub fn own(song: &Song) -> Self {
+        Want {
+            record: own_name(song),
+            ..Want::tint(song)
+        }
+    }
+}
+
+/// No record is called so, as each of them has the name of its artist first.
+fn own_name(song: &Song) -> String {
+    format!("\0{}", song.path.display())
 }
 
 /// What there is to know of a cover without painting it.
 struct Known {
     tint: Tint,
+    /// There is no cover.
+    is_bare: bool,
     /// How many songs told which cover it is. While the folders are read there
     /// come more.
     songs: usize,
@@ -107,6 +123,22 @@ impl Gallery {
     /// `None` until the cover has been read.
     pub fn tint(&self, record: &str) -> Option<Tint> {
         Some(self.0.state().known.get(record)?.tint)
+    }
+
+    /// The colour of one song: from the cover it carries, else from its record.
+    pub fn tint_of(&self, song: &Song) -> Option<Tint> {
+        let state = self.0.state();
+        let own = state.known.get(&own_name(song))?;
+        match own.is_bare {
+            true => Some(state.known.get(&song.record())?.tint),
+            false => Some(own.tint),
+        }
+    }
+
+    /// Whether a song is known to carry no cover.
+    pub fn is_bare(&self, song: &Song) -> bool {
+        let state = self.0.state();
+        state.known.get(&own_name(song)).is_some_and(|own| own.is_bare)
     }
 
     /// `None` until it has been made.
@@ -214,7 +246,8 @@ impl Shared {
                 let mut state = self.state();
                 if state.round == round {
                     let (tint, songs) = (cover.tint, wants[0].songs.len());
-                    let before = state.known.insert(record.clone(), Known { tint, songs });
+                    let is_bare = cover.is_bare();
+                    let before = state.known.insert(record.clone(), Known { tint, is_bare, songs });
                     // With more songs it may be another cover. Then only those stay
                     // that are made anew now.
                     if before.is_some_and(|before| before.songs < songs)
@@ -252,6 +285,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::library::by_place;
+    use std::path::Path;
 
     const LONG: Duration = Duration::from_secs(10);
 
@@ -317,6 +352,31 @@ mod tests {
         assert!(gallery.0.state().is_known(&more));
         gallery.forget();
         assert!(picture(4).is_none() && gallery.0.state().wanted.is_empty());
+    }
+
+    #[test]
+    fn a_song_without_a_cover_has_that_of_its_record() {
+        let gallery = Gallery::open(|| {});
+        let song = by_place(Path::new("/a/1.mp3"), Path::new("/"));
+        let blue = Tint::like(ratatui::style::Color::Rgb(20, 40, 200));
+        let know = |name: String, tint, is_bare| {
+            let known = Known {
+                tint,
+                is_bare,
+                songs: 1,
+            };
+            gallery.0.state().known.insert(name, known);
+        };
+        // Until its own is read, what was before stays.
+        know(song.record(), blue, false);
+        assert_eq!(gallery.tint_of(&song), None);
+        know(own_name(&song), Tint::LAMP, true);
+        assert_eq!((gallery.tint_of(&song), gallery.is_bare(&song)), (Some(blue), true));
+        know(own_name(&song), Tint::LAMP, false);
+        assert_eq!(
+            (gallery.tint_of(&song), gallery.is_bare(&song)),
+            (Some(Tint::LAMP), false)
+        );
     }
 
     #[test]

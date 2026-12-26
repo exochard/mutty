@@ -434,8 +434,18 @@ impl Views {
         let gives: Vec<bool> = grid.rows.iter().map(gives).collect();
         let rows = open(&gives, &spans(&gone, |a| a.rows), &spans(&shown, |a| a.rows));
 
+        let fixed = columns.iter().map(|x| match grid.columns[*x] {
+            Extent::Of(Constraint::Length(cells)) => cells,
+            _ => 0,
+        });
+        let gaps = grid.gap.saturating_mul(columns.len().saturating_sub(1) as u16);
+        let own_width = area.width.saturating_sub(fixed.fold(gaps, u16::saturating_add));
+        // What fits a title leaves the columns with a size of their own alone, and
+        // takes the room that nothing else does.
+        let is_full = columns.iter().any(|x| grid.columns[*x].is_flexible());
         let widths = columns.iter().map(|x| match grid.columns[*x] {
             Extent::Of(size) => size,
+            _ if !is_full => Constraint::Fill(1),
             _ => {
                 let alone = shown.iter().filter(|a| a.columns == (*x, x + 1));
                 let titles = alone.filter(|a| a.pane == Some(Pane::Title));
@@ -443,7 +453,7 @@ impl Views {
                     .map(|a| (room.columns)(&a.name, grid.has_lines))
                     .max()
                     .unwrap_or(0);
-                Constraint::Length(needs.min(area.width))
+                Constraint::Length(needs.min(own_width))
             }
         });
         let across = Layout::horizontal(widths).spacing(grid.gap).split(area);
@@ -732,6 +742,10 @@ mod tests {
         );
         // The words come first.
         assert_eq!(notes(11, &[]), notes(11, &["notes"]));
+        // Up to what has a size of its own, and without the notes they reach it.
+        let v = views("[main]\ncolumns = \"fit 1fr 6\"\ndraw = \"title-small notes title\"").unwrap();
+        let title = |width, hidden: &[&str]| place(&v, (width, 5), hidden, Pane::Records)[0].1.width;
+        assert_eq!([title(50, &[]), title(12, &[]), title(50, &["notes"])], [11, 6, 44]);
         let error = error("[a]\ncolumns = \"fit 1fr\"\ndraw = \"index title\"");
         assert!(error.contains("a column can only fit a title"), "{error}");
     }

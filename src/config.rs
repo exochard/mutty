@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Constraint;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Color;
 use serde::Deserialize;
 use toml::{Table, Value};
 
@@ -76,25 +76,25 @@ pub enum Paint {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
-    pub text: Color,
+    pub text: Paint,
     /// Names and numbers that are read first.
-    pub bright: Color,
-    /// Words that stand back: a colour, or the text colour dimmed.
-    pub quiet: Style,
+    pub bright: Paint,
+    /// Words that stand back. Without a colour they are the text, dimmed.
+    pub quiet: Option<Paint>,
     /// The part of a song that is still to come.
-    pub line: Color,
+    pub line: Paint,
     /// What plays, and each record in its own.
     pub accent: Paint,
     /// Below the row that the keys act on; the terminal's own colour stands for
     /// that row with text and ground changed over.
-    pub cursor: Color,
+    pub cursor: Paint,
     /// Below what lies over the window for a while.
     pub panel: Paint,
     /// The lines between the panes. Without one they are a little lighter than
     /// what is around them.
-    pub frame: Option<Color>,
+    pub frame: Option<Paint>,
     pub error: Color,
-    /// Below the whole window: one colour, or the shade of the record that plays.
+    /// Below the whole window: one colour, or the shade of the song that plays.
     pub background: Paint,
 }
 
@@ -321,19 +321,18 @@ fn theme(name: &str, over: &Table) -> Result<Theme> {
         "colors.background: {:?} is not #rrggbb, \"cover\" or \"terminal\"",
         p.background
     );
-    let text = color("text", &p.text)?;
     Ok(Theme {
-        text,
-        bright: color("bright", &p.bright)?,
+        text: paint("text", &p.text)?,
+        bright: paint("bright", &p.bright)?,
         quiet: match p.quiet.as_str() {
-            "dim" => Style::new().fg(text).add_modifier(Modifier::DIM),
-            name => Style::new().fg(color("quiet", name)?),
+            "dim" => None,
+            name => Some(paint("quiet", name)?),
         },
-        line: color("line", &p.line)?,
+        line: paint("line", &p.line)?,
         accent: paint("accent", &p.accent)?,
-        cursor: color("cursor", &p.cursor)?,
+        cursor: paint("cursor", &p.cursor)?,
         panel: paint("panel", &p.panel)?,
-        frame: p.frame.as_deref().map(|name| color("frame", name)).transpose()?,
+        frame: p.frame.as_deref().map(|name| paint("frame", name)).transpose()?,
         error: color("error", &p.error)?,
         background,
     })

@@ -46,7 +46,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.
-- A record has one cover and one colour, whichever of its songs is asked for: those that most of a few songs spread over it carry, and the first of them where none has more.
+- A record has one cover and one colour, whichever of its songs is asked for: those that most of a few songs spread over it carry, and the first of them where none has more. The song that plays is shown with the cover it carries itself, which also colours the screen, and with that of its record where it has none.
 - Everything on screen is a character in a cell, covers and large letters too, so ratatui sends only the cells that changed and a screen that stands still sends nothing.
 - A view with `lines` has a frame around each of its panes, and neighbours share the line between them. A view inside another uses the lines that are there. What a pane is called stands in the line above it.
 - The sound that is heard is never touched. The pictures of it come from other cores, which write samples into a pipe.

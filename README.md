@@ -1,6 +1,6 @@
 # mutty
 
-mutty is a music player for the terminal. It has one screen in the colours of the record that plays: its sleeve, its title in large letters and the wave of the whole song. Below are your records, each with its sleeve and its songs. A line under each name shows every song as long as it is. Beside them stands what comes next, and an index of every artist and record. All of it is made of characters, the covers and the large letters too.
+mutty is a music player for the terminal. It has one screen in the colours of the song that plays: its cover, its title in large letters and the wave of the whole song. The next song brings its own. Below are your records, each with its sleeve and its songs. A line under each name shows every song as long as it is. Beside them stands what comes next, and an index of every artist and record. All of it is made of characters, the covers and the large letters too.
 
 ```sh
 mutty                 # your Music folder, or this folder when it holds songs
@@ -61,13 +61,16 @@ views = ["mine"]
 [view.mine]
 lines = true
 columns = "46 1fr"
-rows = "9 6 5 1fr"
+rows = "9 1 5 1fr"
 draw = """
 cover title
 cover title-by
 cover wave
 queue records
 """
+
+[pane.title]
+text = "8x *{title}* | 8x ~{elapsed}~"
 
 [pane.records]
 columns = "no:3 mark:3 title:2fr genre:14 date:11 time:9"
@@ -77,9 +80,9 @@ sleeve = 12
 i = "toggle queue"
 ```
 
-A name with a dash is a form of a pane with settings of its own: `[pane.title-by]` has the lines below the title. `toggle` works for every pane and view, and what is left takes over the room. It switches all forms of a name: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in one does twice.
+A name with a dash is a form of a pane with settings of its own: `[pane.title-by]` has the line below the title. `toggle` works for every pane and view, and what is left takes over the room. It switches all forms of a name: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in one does twice.
 
-`mutty --themes` lists the palettes that ship with it, and `[colors]` changes single colours. Where a colour says `"cover"`, it comes from the covers. That is the built-in look; the other palettes keep to their own.
+`mutty --themes` lists the palettes that ship with it, and `[colors]` changes single colours. Where a colour says `"cover"`, it comes from the cover of the song that plays. That is the built-in look; the other palettes keep to their own.
 
 Dates are those of the release. Files saved from YouTube carry the day of the upload instead; mutty then takes the release from their notes, or shows none.
 

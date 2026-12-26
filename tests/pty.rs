@@ -59,6 +59,23 @@ fn music() -> &'static Path {
     })
 }
 
+/// The same songs with a cover beside them.
+fn with_cover(home: &Path) -> PathBuf {
+    let folder = home.join("covers");
+    fs::create_dir_all(&folder).unwrap();
+    for (name, ..) in SONGS {
+        fs::copy(music().join(name), folder.join(name)).unwrap();
+    }
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64"])
+        .args(["-frames:v", "1"])
+        .arg(folder.join("cover.png"))
+        .status()
+        .expect("ffmpeg makes the cover for these tests");
+    assert!(made.success());
+    folder
+}
+
 /// A home of its own for each test, with settings that keep it silent.
 fn home(test: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{}", std::process::id()));
@@ -449,10 +466,10 @@ fn the_mouse_chooses_plays_and_seeks() {
     t.click(row);
     t.click(row);
     t.see("4/4");
-    // The middle of the wave, which is below its line and as wide as that.
-    let (end, y) = t.find(" 1:00 ─");
-    let (start, _) = t.find("Long[31m Way");
-    t.click(((start + end + 4) / 2, y + 1));
+    // The middle of the wave, which is below the title and as wide as that.
+    let (end, _) = t.find("/ 1:00");
+    let (start, y) = t.find("Otto  Fields");
+    t.click(((start + end + 6) / 2, y + 2));
     t.until("half a minute", |text| {
         text.contains("0:30 /") || text.contains("0:31 /")
     });
@@ -1526,7 +1543,11 @@ line\"\"\"";
 
 #[test]
 fn no_window_is_too_small() {
-    let mut t = Term::start("sizes", &[music()]);
+    let home = home("sizes");
+    let folder = with_cover(&home);
+    let mut command = Command::new(BIN);
+    command.arg(folder);
+    let mut t = Term::run(home, command);
     settings(&t.home, ALL);
     t.see("Orchard");
     t.keys("G\r");
@@ -1539,6 +1560,7 @@ fn no_window_is_too_small() {
             (109, 39),
             (80, 24),
             (30, 8),
+            (6, 75),
             (9, 3),
             (1, 1),
             (300, 2),
