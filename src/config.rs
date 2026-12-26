@@ -111,7 +111,7 @@ pub struct PaneStyle {
     pub found: Columns,
     /// Rows of a sleeve.
     pub sleeve: u16,
-    /// How many times as large the name of a record is, at the most.
+    /// Rows of the letters in the name of a record, at the most.
     pub name: u16,
     /// Cells that the notes move by in a second.
     pub speed: u16,
@@ -121,8 +121,7 @@ pub struct PaneStyle {
 #[derive(Clone, Debug)]
 pub struct TextLine {
     pub text: Template,
-    /// How many times as large each side of it is, where the terminal can and the
-    /// text fits.
+    /// Rows of the letters on each side of it, where the text fits.
     pub sizes: [u16; 2],
 }
 
@@ -436,7 +435,13 @@ fn pane_styles(tables: &BTreeMap<String, Table>) -> Result<BTreeMap<String, Pane
         let file: PaneFile = table
             .try_into()
             .map_err(|e: toml::de::Error| anyhow!("pane.{name}: {}", e.message()))?;
-        styles.insert(name.clone(), pane_style(&file).with_context(|| format!("pane.{name}"))?);
+        let style = pane_style(&file).with_context(|| format!("pane.{name}"))?;
+        let is_plain = style.text.len() <= 1 && style.text.iter().all(|line| line.sizes == [1, 1]);
+        ensure!(
+            pane != Pane::Wave || is_plain,
+            "pane.{name}: the wave has one line, of plain letters"
+        );
+        styles.insert(name.clone(), style);
     }
     Ok(styles)
 }
@@ -813,6 +818,7 @@ mod tests {
         assert!(error("[pane.recrods]\nname = 2").contains("pane.recrods: there is no such pane"));
         assert!(error("[pane.records-smal]\nname = 4").contains("pane.records-smal is not part of any view"));
         assert!(error("[pane.title]\ntext = \"3x {title}\"").contains("pane.title: text can be 1x, 4x or 8x"));
+        assert!(error("[pane.wave]\ntext = \"4x {state}\"").contains("pane.wave: the wave has one line"));
         assert!(error("[pane.records]\nname = 3").contains("pane.records: name can be 1, 4 or 8, not 3"));
         assert!(error("[colors]\nbackground = \"blue\"").contains("colors.background: \"blue\" is not #rrggbb"));
         assert!(error("[pane.title]\ntext = \"{mood}\"").contains("{mood}"));

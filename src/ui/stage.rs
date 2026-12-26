@@ -23,6 +23,8 @@ use crate::text::{clock, fit, width};
 const GROWTH: Duration = Duration::from_millis(66);
 /// The mark for now is drawn anew no more often than this.
 const LEAST: f64 = 0.04;
+/// Rows up to which a sleeve fills its place from line to line.
+const SMALL: u16 = 7;
 
 fn slot(app: &App, slot: Slot) -> String {
     let song = app.subject();
@@ -81,12 +83,15 @@ pub fn columns(app: &App, style: &PaneStyle) -> u16 {
         let sizes = line.sizes;
         let (left, right) = line.text.fill(|s| slot(app, s));
         let long = |side: Filled, size| {
-            let cells = side.iter().map(|(_, text)| cells(text, size));
-            cells.fold(0, u16::saturating_add)
+            let told = all(&side);
+            cells(
+                &told,
+                letters::largest(&told, size, u16::MAX, app.settings.pictures.cell()),
+            )
         };
         let (left, right) = (long(left, sizes[0]), long(right, sizes[1]));
         left.saturating_add(if right > 0 {
-            right.saturating_add(2 * sizes[0])
+            right.saturating_add(gap(sizes[0]))
         } else {
             0
         })
@@ -94,10 +99,18 @@ pub fn columns(app: &App, style: &PaneStyle) -> u16 {
     lines.max().unwrap_or(0)
 }
 
+fn all(side: &Filled) -> String {
+    side.iter().map(|(_, text)| text.as_str()).collect()
+}
+
+/// Cells between what stands at the left and at the right.
+fn gap(size: u16) -> u16 {
+    2 * size.min(4)
+}
+
 /// Text from both sides, standing on one line. The left gives way when they do
 /// not fit.
 fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, right): (Filled, Filled)) {
-    let all = |side: &Filled| side.iter().map(|(_, text)| text.as_str()).collect::<String>();
     let (told, ending) = (all(&left), all(&right));
     let of_right = c.size_of(&ending, sizes[1], at.width);
     let taken = cells(&ending, of_right);
@@ -109,24 +122,26 @@ fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, r
         // It ends with its last dot.
         place.x += letters::bearings(&ending, of_right)[1];
     }
-    let gap = if taken > 0 { 2 * sizes[0].min(4) } else { 0 };
-    let mut rest = at.within(0, taken + gap);
+    let gap = if taken > 0 { gap(sizes[0]) } else { 0 };
+    let mut rest = at.within(0, taken.saturating_add(gap));
     let most = sizes[0].max(sizes[1]);
     let ground = y + i32::from(most - letters::below(most));
     let of_left = c.size_of(&told, sizes[0], rest.width);
     // One that is too long for its size gets two lines of half of that.
     let half = sizes[0] / 2;
     let halves = halves(&told, usize::from(rest.width / half.max(1)));
-    if let (Some((look, _)), Some(halves)) = (left.first(), halves)
+    if let ([(look, _)], Some(halves)) = (&left[..], halves)
         && of_left < sizes[0]
         && half > 1
         && halves.iter().all(|line| c.size_of(line, half, rest.width) == half)
     {
         let style = styled(c, app, *look);
         for (row, line) in halves.iter().enumerate() {
-            c.large(rest, y + i32::from(half) * row as i32, line, half, style);
+            let place = rest.flush(line, half);
+            c.large(place, y + i32::from(half) * row as i32, line, half, style);
         }
     } else {
+        rest = rest.flush(&told, of_left);
         for (look, text) in left {
             let style = styled(c, app, look);
             c.large(
@@ -184,6 +199,23 @@ fn styled(c: &Canvas, app: &App, look: Look) -> Style {
     if look.bold { bold(base) } else { base }
 }
 
+/// Where the sleeve goes: as large as it can be without a stretch, in the middle.
+/// Beside lines its edges are those of the text below.
+pub fn cover(c: &Canvas, area: Rect) -> (Cells, i32, u16) {
+    let room = match c.is_framed && area.height > SMALL {
+        true => area.inner(Margin::new(PAD, 1)),
+        false => area,
+    };
+    // Cells that are off by one from a square are still one.
+    let rows = (1..=room.height)
+        .rev()
+        .find(|rows| c.sleeve_width(*rows) <= room.width + 1);
+    let rows = rows.unwrap_or(room.height);
+    let width = c.sleeve_width(rows).clamp(1, room.width.max(1));
+    let x = room.x + (room.width.saturating_sub(width)) / 2;
+    (Cells { x, width }, (room.y + (room.height - rows) / 2).into(), rows)
+}
+
 /// How loud the song is from start to end, a bar of dots for every cell. What
 /// goes with it stands in the line above, or at both of its ends where there is
 /// one row for all of it.
@@ -223,9 +255,9 @@ pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let past = share.map(|share| (share * f64::from(place.width)) as u16);
     for (x, level) in (0..place.width).zip(levels) {
         let (bar, color) = match past {
-            Some(past) if x == past => (0..high, c.colors.bright),
-            Some(past) if x < past => (bar(level, high, place.height), lit),
-            _ => (bar(level, high, place.height), c.colors.line),
+            Some(past) if x == past => (bar(1.0, high), c.colors.bright),
+            Some(past) if x < past => (bar(level, high), lit),
+            _ => (bar(level, high), c.colors.line),
         };
         for y in 0..place.height {
             let is_on = |right: u32, down: u32| {
@@ -242,12 +274,12 @@ pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     }
 }
 
-/// The dots of a bar from the top, as many above the middle as below it. In one
-/// row there are too few for that, so there it stands on the ground.
-fn bar(level: f32, high: u32, rows: u16) -> Range<u32> {
+/// The dots of a bar from the top, as many above the middle as below it. Of four
+/// or fewer there are too few for that, so there it stands on the ground.
+fn bar(level: f32, high: u32) -> Range<u32> {
     let tall = |most: u32| 1 + (level * most.saturating_sub(1) as f32).round() as u32;
-    match rows {
-        0 | 1 => high - tall(high)..high,
+    match high {
+        0..=4 => high - tall(high)..high,
         _ => {
             let half = tall(high / 2 - 1);
             high / 2 - half..high / 2 + half
@@ -322,10 +354,10 @@ mod tests {
 
     #[test]
     fn a_bar_is_as_high_as_it_is_loud() {
-        assert_eq!([0.0, 0.5, 1.0].map(|level| bar(level, 24, 6)), [11..13, 6..18, 1..23]);
+        assert_eq!([0.0, 0.5, 1.0].map(|level| bar(level, 24)), [11..13, 6..18, 1..23]);
         // One row of dots, and one of blocks.
-        assert_eq!([0.0, 0.5, 1.0].map(|level| bar(level, 4, 1)), [3..4, 1..4, 0..4]);
-        assert_eq!([0.0, 1.0].map(|level| bar(level, 2, 1)), [1..2, 0..2]);
+        assert_eq!([0.0, 0.5, 1.0].map(|level| bar(level, 4)), [3..4, 1..4, 0..4]);
+        assert_eq!([0.0, 1.0].map(|level| bar(level, 2)), [1..2, 0..2]);
     }
 
     #[test]

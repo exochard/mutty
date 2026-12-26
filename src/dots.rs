@@ -159,6 +159,17 @@ mod tests {
         // The first dot, one of the new characters, and the last of those.
         assert_eq!([1, 4, 254].map(character), ['\u{1CEA8}', '\u{1CD00}', '\u{1CDE5}']);
         assert_eq!([0, 15, 240, 255].map(character), [' ', '▀', '▄', '█']);
+        // A quadrant is four dots.
+        let quadrants = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█";
+        for (which, wanted) in quadrants.chars().enumerate() {
+            let dots = [0b0000_0101, 0b0000_1010, 0b0101_0000, 0b1010_0000];
+            let on = (0..4).filter(|i| which >> i & 1 == 1);
+            assert_eq!(character(on.map(|i| dots[i]).sum()), wanted);
+        }
+        // Right before and behind characters that had been there before.
+        for (dots, code) in [(6, 0x1CD01), (9, 0x1CD04), (62, 0x1CD35), (65, 0x1CD36), (254, 0x1CDE5)] {
+            assert_eq!(u32::from(character(dots)), code, "{dots}");
+        }
     }
 
     #[test]

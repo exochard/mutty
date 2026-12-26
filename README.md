@@ -70,7 +70,7 @@ queue records
 """
 
 [pane.records]
-columns = "no:3 title:2fr genre:12 date:11 time:7"
+columns = "no:3 mark:3 title:2fr genre:14 date:11 time:9"
 sleeve = 12
 
 [keys]

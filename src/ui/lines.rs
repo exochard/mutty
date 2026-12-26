@@ -1,7 +1,7 @@
 //! The lines between the panes. Where two of them meet they are joined.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier};
 
 const UP: u8 = 1;
@@ -78,15 +78,8 @@ impl Lines {
     pub fn draw(&mut self, buffer: &mut Buffer, around: Option<Rect>, color: Color) {
         let window = self.window.intersection(buffer.area);
         for place in window.positions() {
-            let is_wanted = around.is_none_or(|area| {
-                let outer = Rect {
-                    x: area.x.saturating_sub(1),
-                    y: area.y.saturating_sub(1),
-                    width: area.width + 2,
-                    height: area.height + 2,
-                };
-                outer.contains(place) && !area.contains(place)
-            });
+            let is_wanted =
+                around.is_none_or(|area| area.outer(Margin::new(1, 1)).contains(place) && !area.contains(place));
             let ways = self.at(place.x, place.y).map_or(0, |ways| *ways);
             if ways != 0 && is_wanted {
                 let cell = &mut buffer[place];

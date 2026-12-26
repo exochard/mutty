@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, Rgb, Rgb32FImage, Rgba, RgbaImage, imageops};
+use image::{Rgb, Rgb32FImage, RgbImage, Rgba, RgbaImage, imageops};
 use lofty::prelude::*;
 use ratatui::style::Color;
 
@@ -41,8 +41,8 @@ impl Tint {
     };
 
     /// Of all colours in a cover the one that stands out, kept soft.
-    fn of(cover: &DynamicImage) -> Self {
-        let small = cover.thumbnail(80, 80).to_rgb8();
+    fn of(cover: &RgbImage) -> Self {
+        let small = imageops::thumbnail(cover, 80, 80);
         let weight = |shade: &([u8; 3], usize)| {
             let (lightness, a, b) = to_oklab(shade.0);
             let is_seen = (0.3..0.92).contains(&lightness);
@@ -129,7 +129,7 @@ impl Tint {
 /// The cover of a record, decoded.
 pub struct Cover {
     /// `None` for a record without a cover, or with one that cannot be read.
-    image: Option<DynamicImage>,
+    image: Option<RgbImage>,
     pub tint: Tint,
 }
 
@@ -139,7 +139,8 @@ impl Cover {
         let image = image.map(|image| {
             let side = image.width().min(image.height());
             let left = side - side / RIM * 2;
-            image.crop_imm((image.width() - left) / 2, (image.height() - left) / 2, left, left)
+            let (x, y) = ((image.width() - left) / 2, (image.height() - left) / 2);
+            image.crop_imm(x, y, left, left).into_rgb8()
         });
         Cover {
             tint: image.as_ref().map_or(Tint::LAMP, Tint::of),
@@ -179,10 +180,22 @@ impl Cover {
 }
 
 /// A cover with fewer pixels, each with the mean light of those it stands for.
-fn small(image: &DynamicImage, wide: u32, high: u32) -> Rgb32FImage {
-    let image = image.to_rgb8();
-    let light = Rgb32FImage::from_fn(image.width(), image.height(), |x, y| {
-        Rgb(image.get_pixel(x, y).0.map(linear))
+fn small(image: &RgbImage, wide: u32, high: u32) -> Rgb32FImage {
+    // Blocks of pixels first, three or more to every dot: the light of all of
+    // them would take four times the room of the cover.
+    let block = (image.width() / (wide * 3)).min(image.height() / (high * 3)).max(1);
+    let (across, down) = (image.width().div_ceil(block), image.height().div_ceil(block));
+    let light = Rgb32FImage::from_fn(across, down, |x, y| {
+        let (left, top) = (x * block, y * block);
+        let (mut sum, mut count) = ([0.0; 3], 0.0);
+        for y in top..(top + block).min(image.height()) {
+            for x in left..(left + block).min(image.width()) {
+                let one = image.get_pixel(x, y).0.map(linear);
+                sum = std::array::from_fn(|c| sum[c] + one[c]);
+                count += 1.0;
+            }
+        }
+        Rgb(sum.map(|c| c / count))
     });
     imageops::resize(&light, wide, high, FilterType::Triangle)
 }
@@ -227,20 +240,25 @@ fn channels(color: Color) -> [f32; 3] {
 /// and then a song comes with one of its own, such as a still of its video.
 pub fn of_record(songs: &[PathBuf]) -> Option<Vec<u8>> {
     let mut found: Vec<(Vec<u8>, usize)> = Vec::new();
+    let most = |found: &[(Vec<u8>, usize)]| (0..found.len()).rev().max_by_key(|i| found[*i].1);
     for (i, song) in songs.iter().enumerate() {
         let Some(own) = picture(song) else { continue };
         match found.iter_mut().find(|(known, _)| *known == own) {
             Some((_, count)) => *count += 1,
             None => found.push((own, 1)),
         }
-        found.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-        // Those that are left can no longer change it.
-        let second = found.get(1).map_or(0, |(_, count)| *count);
-        if found[0].1 >= second + (songs.len() - 1 - i) {
+        // Whether those that are left can still change it. Reading them can mean
+        // to wait for a disk.
+        let left = songs.len() - 1 - i;
+        let Some(best) = most(&found) else { continue };
+        let others = found.iter().enumerate().filter(|(other, _)| *other != best);
+        let highest = others.map(|(_, (_, count))| count + left).max().unwrap_or(left);
+        if found[best].1 > highest {
             break;
         }
     }
-    Some(found.into_iter().next()?.0)
+    let best = most(&found)?;
+    Some(found.swap_remove(best).0)
 }
 
 /// The cover of a song as it is kept, in the song or beside it.
@@ -349,12 +367,10 @@ fn from_oklab(l: f32, a: f32, b: f32) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
-    use image::{Rgb, RgbImage};
-
     use super::*;
 
     fn cover(pixel: impl Fn(u32, u32) -> [u8; 3]) -> Cover {
-        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(64, 64, |x, y| Rgb(pixel(x, y))));
+        let image = RgbImage::from_fn(64, 64, |x, y| Rgb(pixel(x, y)));
         Cover {
             tint: Tint::of(&image),
             image: Some(image),
@@ -413,6 +429,8 @@ mod tests {
         };
         assert_eq!(give(["still", "sleeve", "sleeve", "sleeve", "other"]), "sleeve");
         assert_eq!(give(["a", "b", "a", "b", "c"]), "a");
+        assert_eq!(give(["a", "b", "b", "a", "c"]), "a");
+        assert_eq!(give(["a", "b", "b", "c", "a"]), "a");
         assert_eq!(give(["a", "b", "c", "d", "e"]), "a");
         assert_eq!(give(["a", "b", "c", "d", "b"]), "b");
         fs::remove_dir_all(&folder).unwrap();

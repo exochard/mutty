@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use image::RgbaImage;
 
 use crate::cover::{Cover, Tint};
+use crate::library::Song;
 
 /// Bytes of pictures to keep. Those asked for last are kept in any case.
 const ROOM: usize = 96 << 20;
@@ -33,6 +34,25 @@ pub struct Want {
     pub cut: Option<Cut>,
 }
 
+impl Want {
+    /// The colour of a song's record.
+    pub fn tint(song: &Song) -> Self {
+        Want {
+            record: song.record(),
+            songs: vec![song.path.clone()],
+            cut: None,
+        }
+    }
+}
+
+/// What there is to know of a cover without painting it.
+struct Known {
+    tint: Tint,
+    /// How many songs told which cover it is. While the folders are read there
+    /// come more.
+    songs: usize,
+}
+
 struct Made {
     image: Arc<RgbaImage>,
     /// The last time it was asked for.
@@ -41,7 +61,7 @@ struct Made {
 
 #[derive(Default)]
 struct State {
-    tints: HashMap<String, Tint>,
+    known: HashMap<String, Known>,
     made: HashMap<String, HashMap<Cut, Made>>,
     /// What is on screen and not made yet, the last of it first.
     wanted: Vec<Want>,
@@ -86,7 +106,7 @@ impl Gallery {
 
     /// `None` until the cover has been read.
     pub fn tint(&self, record: &str) -> Option<Tint> {
-        self.0.state().tints.get(record).copied()
+        Some(self.0.state().known.get(record)?.tint)
     }
 
     /// `None` until it has been made.
@@ -102,12 +122,11 @@ impl Gallery {
         let time = state.time;
         let mut wanted = Vec::new();
         for want in wants {
-            let known = state.tints.contains_key(&want.record);
+            let is_known = state.is_known(&want);
             let made = want.cut.and_then(|cut| state.made.get_mut(&want.record)?.get_mut(&cut));
-            match made {
-                Some(made) => made.asked = time,
-                None if known && want.cut.is_none() => {}
-                None => wanted.push(want),
+            let is_made = made.map(|made| made.asked = time).is_some();
+            if !(is_known && (is_made || want.cut.is_none())) {
+                wanted.push(want);
             }
         }
         wanted.reverse();
@@ -121,22 +140,30 @@ impl Gallery {
     pub fn forget(&self) {
         let mut state = self.0.state();
         state.round += 1;
-        state.tints.clear();
+        state.wanted.clear();
+        state.known.clear();
         state.made.clear();
     }
 }
 
 impl State {
+    /// Whether its cover has been read, and from no fewer songs.
+    fn is_known(&self, want: &Want) -> bool {
+        let known = self.known.get(&want.record);
+        known.is_some_and(|known| known.songs >= want.songs.len())
+    }
+
     /// The next record to work on and all that is wanted of it.
     fn next(&mut self) -> Option<Vec<Want>> {
-        // It may have been made since it was asked for.
-        let made = |want: &Want, cut: &Cut| self.made.get(&want.record).is_some_and(|cuts| cuts.contains_key(cut));
-        let is_there = |want: &Want| match &want.cut {
-            Some(cut) => made(want, cut),
-            None => self.tints.contains_key(&want.record),
-        };
         let mut wanted = std::mem::take(&mut self.wanted);
-        wanted.retain(|want| !is_there(want));
+        // It may have been made since it was asked for.
+        wanted.retain(|want| {
+            let made = self.made.get(&want.record);
+            let is_made = want
+                .cut
+                .is_none_or(|cut| made.is_some_and(|cuts| cuts.contains_key(&cut)));
+            !(is_made && self.is_known(want))
+        });
         self.wanted = wanted;
         let is_free = |want: &Want| !self.at_work.contains(&want.record);
         let record = self.wanted.iter().rev().find(|want| is_free(want))?.record.clone();
@@ -186,7 +213,15 @@ impl Shared {
             {
                 let mut state = self.state();
                 if state.round == round {
-                    state.tints.insert(record.clone(), cover.tint);
+                    let (tint, songs) = (cover.tint, wants[0].songs.len());
+                    let before = state.known.insert(record.clone(), Known { tint, songs });
+                    // With more songs it may be another cover. Then only those stay
+                    // that are made anew now.
+                    if before.is_some_and(|before| before.songs < songs)
+                        && let Some(made) = state.made.get_mut(record)
+                    {
+                        made.retain(|cut, _| wants.iter().any(|want| want.cut == Some(*cut)));
+                    }
                 }
             }
             for cut in wants.iter().filter_map(|want| want.cut) {
@@ -214,8 +249,11 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::channel;
+    use std::time::Duration;
 
     use super::*;
+
+    const LONG: Duration = Duration::from_secs(10);
 
     fn want(record: &str, side: Option<u32>) -> Want {
         Want {
@@ -259,6 +297,29 @@ mod tests {
     }
 
     #[test]
+    fn a_record_is_read_again_when_more_of_its_songs_are_known() {
+        let (tx, news) = channel();
+        let gallery = Gallery::open(move || tx.send(()).unwrap_or_default());
+        let picture = |side| gallery.picture("a", &cut(side));
+        let make = |wants| {
+            gallery.want(wants);
+            news.recv_timeout(LONG).unwrap();
+        };
+        make(vec![want("a", Some(4))]);
+        let first = picture(4).unwrap();
+        // Another size leaves the first alone.
+        make(vec![want("a", Some(6))]);
+        assert!(picture(6).is_some() && Arc::ptr_eq(&picture(4).unwrap(), &first));
+        let mut more = want("a", Some(4));
+        more.songs.push("/nowhere/2.mp3".into());
+        make(vec![more.clone()]);
+        assert!(picture(6).is_none() && !Arc::ptr_eq(&picture(4).unwrap(), &first));
+        assert!(gallery.0.state().is_known(&more));
+        gallery.forget();
+        assert!(picture(4).is_none() && gallery.0.state().wanted.is_empty());
+    }
+
+    #[test]
     fn what_is_on_screen_outlasts_what_was() {
         let made = |asked| Made {
             image: Arc::new(RgbaImage::new(2048, 2048)),
@@ -287,7 +348,7 @@ mod tests {
         let gallery = Gallery::open(move || tx.send(()).unwrap_or_default());
         assert!(gallery.tint("a").is_none());
         gallery.want(vec![want("a", Some(4))]);
-        news.recv().unwrap();
+        news.recv_timeout(LONG).unwrap();
         assert_eq!(gallery.tint("a"), Some(Tint::LAMP));
         assert_eq!(gallery.picture("a", &cut(4)).unwrap().width(), 4);
         gallery.forget();

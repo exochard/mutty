@@ -105,10 +105,10 @@ impl Colors {
 
     /// The lines between the panes.
     fn frame(&self) -> Color {
-        self.frame.unwrap_or(match blend(self.ground(), self.text, 0.24) {
+        self.frame.unwrap_or(match (self.ground(), self.text) {
+            (ground @ Color::Rgb(..), text @ Color::Rgb(..)) => blend(ground, text, 0.24),
             // Nothing is known of the terminal's own.
-            Color::Reset => self.line,
-            color => color,
+            _ => self.line,
         })
     }
 
@@ -135,6 +135,7 @@ impl Colors {
         match self.cursor {
             color if is_light(color) => Style::new().fg(Color::Black).bg(color),
             Color::Reset => Style::new().add_modifier(Modifier::REVERSED),
+            color if is_light(self.ground()) => Style::new().fg(self.ground()).bg(color),
             _ => Style::new().fg(self.bright).bg(self.cursor),
         }
     }
@@ -163,6 +164,12 @@ pub fn blend(from: Color, to: Color, place: f32) -> Color {
 
 fn bold(style: impl Into<Style>) -> Style {
     style.into().add_modifier(Modifier::BOLD)
+}
+
+/// What a list is called in the line above it, brightest where the cursor is.
+fn called(c: &Canvas, app: &App, list: Pane, name: String) -> Span<'static> {
+    let has_cursor = app.focus == list && app.help.is_none();
+    Span::styled(name, bold(if has_cursor { c.colors.bright } else { c.colors.text }))
 }
 
 /// How many rows a list needs where it can have so many. Without lines around it
@@ -290,7 +297,9 @@ impl Screen {
         let window = Style::new().fg(colors.text).bg(colors.ground());
         f.buffer_mut().set_style(area, window);
 
-        let (mut hits, mut row, mut wants) = (Vec::new(), None, Vec::new());
+        let (mut hits, mut row) = (Vec::new(), None);
+        // The colour of the window, also where no sleeve shows.
+        let mut wants: Vec<Want> = subject.iter().map(|song| Want::tint(song)).collect();
         let (mut lines, mut headings, mut sleeves) = (Lines::new(area), Vec::new(), Vec::new());
         for frame in &app.placed.frames {
             lines.around(*frame);
@@ -310,6 +319,9 @@ impl Screen {
             colors,
             clip: area,
         };
+        let keys = app.help.and_then(|_| help::Page::instead(app, &colors));
+        let instead = keys.as_ref().map(|page| page.area);
+        let mut keys = keys;
         // Without any song there is one thing to say, and nothing to list.
         let nothing = app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty();
         let search = app.browser.search.is_some();
@@ -317,6 +329,10 @@ impl Screen {
             let style = app.settings.pane(&spot.name).clone();
             canvas.clip = spot.area;
             canvas.is_framed = spot.is_framed;
+            if instead == Some(spot.area) {
+                keys.take().into_iter().for_each(|page| page.draw(&mut canvas));
+                continue;
+            }
             match spot.pane {
                 Pane::Tabs => tabs(&mut canvas, app, spot.area),
                 Pane::Line => line(&mut canvas, app, spot.area),
@@ -324,8 +340,7 @@ impl Screen {
                 _ if nothing => {}
                 Pane::Cover => {
                     if let Some(song) = &subject {
-                        let place = (Cells::of(spot.area), spot.area.y.into(), spot.area.height);
-                        canvas.cover(song, place, false);
+                        canvas.cover(song, stage::cover(&canvas, spot.area), false);
                     }
                 }
                 Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
@@ -338,7 +353,8 @@ impl Screen {
             }
         }
         canvas.clip = area;
-        canvas.frame(app.placed.area(app.focus).filter(|_| app.placed.lists().count() > 1));
+        let focus = app.placed.area(app.focus).filter(|_| app.placed.lists().count() > 1);
+        canvas.frame(instead.or(focus));
         // Typing must show even in a view that leaves no room for it.
         let has_line = app.placed.area(Pane::Line).is_some();
         if !has_line && area.height > 0 && (is_typing_below(app) || app.message.is_some() || !app.marked.is_empty()) {
@@ -351,17 +367,15 @@ impl Screen {
             line(&mut canvas, app, last);
         }
         app.row = canvas.row.take();
-        if app.help.is_some() {
-            help::draw(&mut canvas, app, area);
+        match instead {
+            _ if app.help.is_none() => {}
+            Some(page) => canvas.step_back(&app.placed, Some(page.outer(Margin::new(1, 1)))),
+            None => help::draw_over(&mut canvas, app, area),
         }
         menu::draw(&mut canvas, app, area);
         // The colour of the next record, before it plays.
         let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
-        wants.extend(next.map(|song| Want {
-            record: song.record(),
-            songs: vec![song.path.clone()],
-            cut: None,
-        }));
+        wants.extend(next.map(|song| Want::tint(song)));
         // Songs of one record can carry different covers. Which of them is that of
         // the record is not known before the songs are.
         if !app.browser.is_empty() || app.reading.is_empty() {

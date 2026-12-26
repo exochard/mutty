@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 
 use super::canvas::{Canvas, Cells, PAD, Stretch};
 use super::table::{columns, fact};
-use super::{Marks, blend, bold, counted, typed};
+use super::{Marks, blend, bold, called, counted, letters, typed};
 use crate::app::{App, Hit};
 use crate::config::{Field, PaneStyle};
 use crate::layout::{Pane, Spot};
@@ -41,8 +41,9 @@ struct Shape {
 }
 
 impl Shape {
-    fn of(style: &PaneStyle) -> Self {
-        let name = style.name;
+    fn of(app: &App, style: &PaneStyle) -> Self {
+        // Plain names need no more than their row.
+        let name = letters::largest("", style.name, u16::MAX, app.settings.pictures.cell());
         let is_airy = style.sleeve >= AIRY;
         Shape {
             sleeve: style.sleeve,
@@ -76,7 +77,7 @@ pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
     if app.browser.search.is_some() || app.browser.records().is_empty() {
         return room;
     }
-    let shape = Shape::of(style);
+    let shape = Shape::of(app, style);
     let room = i32::from(room);
     let mut rows = 0;
     for songs in app.browser.records().iter().skip(app.browser.open_record()) {
@@ -103,10 +104,10 @@ impl Page {
         let place = app.browser.places().get(app.browser.open_place());
         let count = counted(app.browser.records().len(), "record");
         let name = place.map(|row| row.label.clone()).unwrap_or_default();
-        let name = Span::styled(name, bold(c.colors.bright));
+        let name = called(c, app, Pane::Records, name);
         let area = c.heading(spot.area, vec![name], vec![Span::styled(count, c.colors.quiet)]);
         c.clip = area;
-        let shape = Shape::of(style);
+        let shape = Shape::of(app, style);
         let records = app.browser.records();
         if records.is_empty() {
             return;
@@ -414,7 +415,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let Some(songs) = app.browser.records().get(app.browser.record_of(song)) else {
         return;
     };
-    let shape = Shape::of(style);
+    let shape = Shape::of(app, style);
     if y + 1 + shape.height(songs.len()) <= area.bottom().into() {
         c.rule(area, y, Vec::new(), Vec::new());
         let record = Record {

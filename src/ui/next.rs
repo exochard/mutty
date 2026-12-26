@@ -6,7 +6,7 @@ use ratatui::text::Span;
 
 use super::canvas::{Canvas, Cells, PAD, Stretch};
 use super::table::{columns, fact};
-use super::{Marks, bold, counted, which_added};
+use super::{Marks, bold, called, counted, which_added};
 use crate::app::{App, Hit};
 use crate::config::{Field, PaneStyle};
 use crate::layout::Pane;
@@ -74,9 +74,6 @@ pub fn rows(queue: &Queue) -> u16 {
 }
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
-    if app.queue.len() == 0 {
-        return;
-    }
     let parts = app.queue.coming();
     let secs = |part: &Coming| {
         part.songs
@@ -90,7 +87,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     };
     let left = now + parts.iter().map(secs).sum::<f64>();
     let left = if left >= 1.0 { clock(left) } else { String::new() };
-    let title = Span::styled(style.title.clone(), bold(c.colors.bright));
+    let title = called(c, app, Pane::Queue, style.title.clone());
     let area = c.heading(area, vec![title], vec![Span::styled(left, c.colors.quiet)]);
     let ground = Cells::of(area);
     let at = ground.within(PAD, PAD);

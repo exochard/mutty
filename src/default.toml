@@ -15,9 +15,10 @@ resume = true
 # Media keys, and the player controls in the panel of the desktop.
 desktop = true
 
-# What covers and large letters are made of: dots, eight to a cell, which need a
-# terminal of 2025 or later, or blocks, two to a cell, which show everywhere.
-# auto takes dots in kitty.
+# What covers, wave, notes and large letters are made of: dots, eight to a cell,
+# which need a terminal of 2025 or later, or blocks, two to a cell, which show
+# everywhere. With blocks, letters are eight rows high or plain. auto takes dots
+# in kitty.
 pictures = "auto"
 
 # The screens, in order. Keys 1 to 9 open them.
@@ -134,7 +135,7 @@ index
 
 [view.right]
 lines = true
-rows = "17 3 fit 1fr"
+rows = "15 5 fit 1fr"
 draw = """
 head-half
 wave
@@ -144,7 +145,7 @@ queue
 
 [view.head-half]
 columns = "2 1fr 2"
-rows = "1fr 8 5 1fr"
+rows = "1 8 5 1fr"
 draw = """
 . .          .
 . title-half .
@@ -204,7 +205,8 @@ index queue
 # text: *bold*, ~quiet~, ^accent^. A line that starts with "8x " or "4x " has
 #   letters of so many rows, drawn with dots, or smaller ones where they do not
 #   fit. What follows a | goes to the right, in a size of its own if it has one.
-#   Text between two fields shows while both have something to tell.
+#   Text between two fields shows while both have something to tell. The wave has
+#   one line, of plain letters.
 #   Fields: title artist album year format state elapsed length left volume
 #   shuffle repeat number
 # columns: no mark title artist album year date genre format kbps khz size time
@@ -227,9 +229,6 @@ text = "4x *{title}* | 4x ~{elapsed}~"
 
 [pane.title-by]
 text = ["4x ^{artist}^", "{year}  {album}"]
-
-[pane.title-by-half]
-text = ["*^{artist}^*", "{year}  {album}"]
 
 [pane.title-by-small]
 text = "*^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*"

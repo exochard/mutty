@@ -6,8 +6,8 @@ use std::ops::Range;
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
-use super::bold;
 use super::canvas::{Canvas, Cells, PAD};
+use super::{bold, called};
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
 use crate::layout::Pane;
@@ -28,7 +28,7 @@ enum Row {
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let area = c.heading(
         area,
-        vec![Span::styled(style.places.clone(), bold(c.colors.bright))],
+        vec![called(c, app, Pane::Index, style.places.clone())],
         Vec::new(),
     );
     let at = Cells::of(area);
@@ -63,7 +63,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         0 => String::new(),
         all => format!("{} / {all}", open + 1),
     };
-    let title = Span::styled(style.title.clone(), bold(c.colors.bright));
+    let title = called(c, app, Pane::Index, style.title.clone());
     // A free row, or the last place would run into the line.
     y += 1;
     c.rule(area, y, vec![title], vec![Span::styled(count, c.colors.quiet)]);

@@ -34,7 +34,12 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     rows.pop();
     let area = place(rows.len() as u16 + 2, row, menu.pointer.unwrap_or(name), window);
     c.step_back(&app.placed, Some(row));
-    let area = c.open_box(area, "");
+    // In a narrow list nothing would be left beside it but the ends of names.
+    let pane = app.placed.lists().find(|spot| spot.area.intersects(row));
+    let area = match pane.filter(|spot| spot.is_framed && spot.area.width < WIDTH * 2) {
+        Some(spot) => c.open_band(spot.area, area.y, area.height),
+        None => c.open_box(area, ""),
+    };
 
     let is_at = |row: &Row| matches!(row, Row::Item(i, _) if *i == menu.at);
     let at = rows.iter().position(is_at).unwrap_or(0);

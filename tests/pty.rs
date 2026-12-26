@@ -151,16 +151,12 @@ impl Term {
         }
         let child = command.spawn().unwrap();
         let screen = Arc::new(Mutex::new(vt100::Parser::new(45, 120, 0)));
-        let (mut reads, mut answers) = (keyboard.try_clone().unwrap(), keyboard.try_clone().unwrap());
+        let mut reads = keyboard.try_clone().unwrap();
         let shown = screen.clone();
         std::thread::spawn(move || {
             let mut bytes = [0u8; 1 << 16];
             let mut held = Vec::new();
             while let Ok(count @ 1..) = reads.read(&mut bytes) {
-                // The question every terminal answers, asked after those about pictures.
-                if bytes[..count].windows(4).any(|w| w == b"\x1b[5n") {
-                    let _ = answers.write_all(b"\x1b[?62c\x1b[0n");
-                }
                 // A drawing shows once all of it is there.
                 held.extend(&bytes[..count]);
                 let last = |mark: &[u8]| held.windows(mark.len()).rposition(|w| w == mark);
@@ -1281,6 +1277,8 @@ fn it_goes_on_where_it_was() {
     // It is taken back like one that plays.
     let mut t = t.again(&[music()]);
     t.see("paused  4/6  0:5");
+    // Before the records are there, there is none to go to.
+    t.see("2 records");
     t.keys("g\r");
     t.see("Harbour  Mina");
     t.keys("u");

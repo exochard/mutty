@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 use super::blend;
 use super::canvas::Canvas;
@@ -53,20 +53,18 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         let loud = inside.map(|(x, y)| dot(left + x, top + y)).fold(0.0, f32::max);
         let height = 1.0 - f32::from(place.y - area.y) / f32::from(area.height);
         let veil = (f32::from(area.right() - place.x) / (f32::from(area.width) * VEIL)).min(1.0);
-        let color = match place.x == area.x {
-            true => c.colors.bright,
-            false => blend(ground, c.colors.pitch(height), veil * (0.45 + 0.55 * loud)),
+        let share = veil * (0.45 + 0.55 * loud);
+        let look: Style = match ground {
+            _ if place.x == area.x => c.colors.bright.into(),
+            Color::Rgb(..) => blend(ground, c.colors.pitch(height), share).into(),
+            // No colour can come out of a ground that is the terminal's own.
+            _ if share < 0.5 => Style::new().fg(c.colors.pitch(height)).add_modifier(Modifier::DIM),
+            _ => c.colors.pitch(height).into(),
         };
         if let Some(cell) = c.f.buffer_mut().cell_mut(place) {
-            cell.set_char(dots::character(on))
-                .set_fg(lit(color, c.colors.text, ground));
+            cell.set_char(dots::character(on)).set_style(look);
         }
     }
-}
-
-/// Where the ground is the terminal's own, no colour can come out of it.
-fn lit(color: Color, text: Color, ground: Color) -> Color {
-    if color == ground { text } else { color }
 }
 
 /// How loud what sounds is, for every dot from left to right and top to bottom:
@@ -77,7 +75,8 @@ fn roll(found: &Found, [wide, high]: [u32; 2], from: u64, moments: f64) -> Vec<f
     let (low, top) = found.reach;
     let row = |pitch: f32| {
         let place = 1.0 - (pitch - low) / (top - low).max(1.0);
-        (place * high.saturating_sub(1) as f32).round().max(0.0) as u32
+        // What is out of reach sounds at its edge.
+        (place.clamp(0.0, 1.0) * high.saturating_sub(1) as f32).round() as u32
     };
     let first = (from as f64 * moments) as usize;
     let last = ((from + u64::from(wide)) as f64 * moments) as usize;

@@ -428,7 +428,10 @@ impl Views {
         let spans = |areas: &[&Area], of: fn(&Area) -> (usize, usize)| areas.iter().map(|a| of(a)).collect::<Vec<_>>();
         let gives: Vec<bool> = grid.columns.iter().map(Extent::is_flexible).collect();
         let columns = open(&gives, &spans(&gone, |a| a.columns), &spans(&shown, |a| a.columns));
-        let gives: Vec<bool> = grid.rows.iter().map(Extent::is_flexible).collect();
+        // Without a queue the records take all that is left.
+        let has_queue = shown.iter().any(|a| a.pane == Some(Pane::Queue));
+        let gives = |row: &Extent| row.is_flexible() || !has_queue && matches!(row, Extent::Fit);
+        let gives: Vec<bool> = grid.rows.iter().map(gives).collect();
         let rows = open(&gives, &spans(&gone, |a| a.rows), &spans(&shown, |a| a.rows));
 
         let widths = columns.iter().map(|x| match grid.columns[*x] {
@@ -706,6 +709,12 @@ mod tests {
             columns: &|_, _| 0,
         };
         assert_eq!(v.place("main", &room).frames, [Rect::new(1, 1, 78, 18)]);
+        // Nor beside a list that is as high as both.
+        let v = views(
+            "[main]\nlines = true\ncolumns = \"20 1fr\"\nrows = \"fit 1fr\"\ndraw = \"\"\"\nindex records\nindex queue\"\"\"",
+        );
+        let areas = v.unwrap().place("main", &room).frames;
+        assert_eq!(areas, [Rect::new(1, 1, 20, 18), Rect::new(22, 1, 57, 18)]);
         let error = error("[a]\nrows = \"1fr fit\"\ndraw = \"\"\"\nqueue\nindex\"\"\"");
         assert!(error.contains("a row can only fit the queue or the records"), "{error}");
     }

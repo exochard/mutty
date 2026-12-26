@@ -72,6 +72,15 @@ impl Cells {
         self.x + self.width
     }
 
+    /// Where large letters begin for their first dot to stand at the edge.
+    pub fn flush(self, text: &str, size: u16) -> Self {
+        let free = letters::bearings(text, size)[0];
+        Cells {
+            x: self.x.saturating_sub(free),
+            ..self
+        }
+    }
+
     /// What is left without some at the start and at the end.
     pub fn within(self, left: u16, right: u16) -> Self {
         let left = left.min(self.width);
@@ -214,18 +223,15 @@ impl Canvas<'_, '_> {
         *self.row = Some((self.seen(at, y, height), name));
     }
 
-    /// Letters as large as they fit, and how large that is. They begin with their
-    /// first dot, not with the room before it.
-    pub fn large(&mut self, at: Cells, y: i32, text: &str, size: u16, style: impl Into<Style>) -> u16 {
+    /// Letters in one of the sizes there are.
+    pub fn large(&mut self, at: Cells, y: i32, text: &str, size: u16, style: impl Into<Style>) {
         let style = style.into();
-        let size = self.size_of(text, size, at.width);
         if size == 1 {
-            self.text(at, y, text, style);
-            return 1;
+            return self.text(at, y, text, style);
         }
         // They are as bold as they are drawn.
         let style = style.remove_modifier(Modifier::BOLD);
-        let mut x = at.x.saturating_sub(letters::bearings(text, size)[0]);
+        let mut x = at.x;
         for letter in text.chars() {
             let place = Cells { x, width: size };
             x += size;
@@ -240,27 +246,19 @@ impl Canvas<'_, '_> {
                 }
             }
         }
-        size
     }
 
-    /// The same, but whatever size it gets it stands on the line of the largest.
+    /// The same as large as they fit, but in any size they stand on the line of the
+    /// largest. They begin with their first dot.
     pub fn standing(&mut self, at: Cells, y: i32, text: &str, size: u16, style: impl Into<Style>) {
         let own = self.size_of(text, size, at.width);
         let y = y + i32::from(size - letters::below(size)) - i32::from(own - letters::below(own));
-        self.large(at, y, text, own, style);
+        self.large(at.flush(text, own), y, text, own, style);
     }
 
     /// The largest size up to `size` in which there is room for a text.
     pub fn size_of(&self, text: &str, size: u16, room: u16) -> u16 {
-        let is_known = text.chars().all(|c| letters::letter(c).is_some());
-        // The smaller ones have more dots to a cell than there are blocks.
-        let has = |size: &u16| *size > 4 || self.has_dots();
-        let fits = |size: &u16| is_known && text.chars().count() * usize::from(*size) <= room.into();
-        letters::sizes(size).filter(has).find(fits).unwrap_or(1)
-    }
-
-    pub fn has_dots(&self) -> bool {
-        self.dots == [dots::ACROSS, dots::DOWN]
+        letters::largest(text, size, room, self.dots)
     }
 
     /// The lists stand back by half with the lines around them, except for one
@@ -269,11 +267,7 @@ impl Canvas<'_, '_> {
         let half = |color| blend(color, Color::Rgb(0, 0, 0), 0.5);
         let lists: Vec<Rect> = placed.lists().map(Spot::with_lines).collect();
         let is_theirs = |place: &Position| lists.iter().any(|area| area.contains(*place));
-        let sleeves = self.sleeves.drain(..).flat_map(|area| area.positions());
-        for place in sleeves.filter(is_theirs) {
-            let cell = &mut self.f.buffer_mut()[place];
-            (cell.fg, cell.bg) = (half(cell.fg), half(cell.bg));
-        }
+        let sleeves = std::mem::take(self.sleeves);
         let ground = self.colors.ground();
         let (cursor, resting) = (self.colors.cursor(), self.colors.resting());
         let window = self.f.area();
@@ -281,6 +275,12 @@ impl Canvas<'_, '_> {
         for place in window.positions().filter(is_theirs) {
             let is_kept = but.is_some_and(|row| row.contains(place));
             let cell = &mut buffer[place];
+            if sleeves.iter().any(|sleeve| sleeve.contains(place)) {
+                if !is_kept {
+                    (cell.fg, cell.bg) = (half(cell.fg), half(cell.bg));
+                }
+                continue;
+            }
             if cursor.bg == Some(cell.bg) || cell.modifier.contains(Modifier::REVERSED) {
                 let text = if is_kept { self.colors.bright } else { self.colors.text };
                 cell.set_style(resting.fg(text).remove_modifier(Modifier::REVERSED));
@@ -309,9 +309,11 @@ impl Canvas<'_, '_> {
         }
         buffer.set_style(area, look);
         let inner = area.inner(Margin::new(1, 1));
-        let mut lines = Lines::new(window);
-        lines.around(inner);
-        lines.draw(buffer, None, line);
+        if !inner.is_empty() {
+            let mut lines = Lines::new(window);
+            lines.around(inner);
+            lines.draw(buffer, None, line);
+        }
         if !title.is_empty() {
             let place = Cells::of(inner).within(PAD - 1, PAD - 1);
             self.text(place, area.y.into(), &format!(" {title} "), self.colors.quiet);
@@ -320,18 +322,30 @@ impl Canvas<'_, '_> {
         inner
     }
 
+    /// The same across a whole pane with lines around it, which it shares.
+    pub fn open_band(&mut self, pane: Rect, y: u16, height: u16) -> Rect {
+        let area = Rect { y, height, ..pane }.intersection(pane.outer(Margin::new(0, 1)));
+        let inner = area.inner(Margin::new(0, 1));
+        let line = self.colors.frame();
+        let buffer = self.f.buffer_mut();
+        for place in area.positions() {
+            buffer[place].reset();
+        }
+        buffer.set_style(area, Style::new().fg(self.colors.text).bg(self.colors.ground()));
+        buffer.set_style(inner, Style::new().bg(self.colors.panel()));
+        self.lines.across(pane, area.y, true);
+        self.lines.across(pane, area.bottom().saturating_sub(1), true);
+        self.lines.draw(buffer, Some(inner), line);
+        self.hits.retain(|(place, _)| !place.intersects(area));
+        inner
+    }
+
     /// The colour of a song's record. Until its cover has been read it is lamp
     /// light.
     pub fn accent(&mut self, song: &Song) -> Color {
-        let record = song.record();
-        let tint = self.gallery.tint(&record);
-        if tint.is_none() {
-            self.wants.push(Want {
-                record,
-                songs: vec![song.path.clone()],
-                cut: None,
-            });
-        }
+        let want = Want::tint(song);
+        let tint = self.gallery.tint(&want.record);
+        self.wants.push(want);
         self.colors.accent(tint.unwrap_or(Tint::LAMP))
     }
 

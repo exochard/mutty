@@ -1,66 +1,80 @@
-//! The page of keys, and the commands that no key stands for. It lies over the
-//! largest pane and is no larger than it has to be, so the song stays in view.
+//! The page of keys, and the commands that no key stands for. While it is open it
+//! takes the place of a list, so the song stays in view.
+
+use std::cmp::Reverse;
 
 use ratatui::layout::{Margin, Rect};
 use ratatui::text::{Line, Span};
 
-use super::canvas::{Canvas, Cells};
+use super::canvas::{Canvas, Cells, PAD, below};
 use super::{Colors, bold};
 use crate::app::App;
 use crate::command::{COMMANDS, Command, Spec, ViewChoice, specs};
+use crate::layout::{Pane, Spot};
 use crate::text::{width, wrap};
 
 /// Width of one column of the page at the least and at the most, the cells
 /// between two of them, and the most that keys take of one.
 const NARROW: u16 = 40;
 const WIDE: u16 = 60;
-const BETWEEN: u16 = 6;
+const BETWEEN: u16 = 4;
 const KEYS: usize = 18;
-/// Around the text where there is room, and where there is little.
-const ROOMY: Margin = Margin::new(4, 2);
-const TIGHT: Margin = Margin::new(2, 1);
+const NAME: &str = "Keys";
+/// Around the text.
+const FREE: Margin = Margin::new(PAD, 1);
 
 /// A heading and what is on the left and on the right below it.
 type Group = (&'static str, Vec<(String, String)>);
 
-struct Page {
-    area: Rect,
+pub struct Page {
+    pub area: Rect,
     /// Where its text goes.
     body: Rect,
     columns: Vec<Vec<Line<'static>>>,
 }
 
-/// Over the largest pane, or where that is too small over the whole window but
-/// its last line.
-pub fn draw(c: &mut Canvas, app: &mut App, window: Rect) {
-    let mut groups: Vec<Group> = COMMANDS.iter().map(|(name, specs)| (*name, keys(app, specs))).collect();
-    groups.push(("Commands", typed(app)));
-    let largest = app
-        .placed
-        .spots
-        .iter()
-        .map(|spot| spot.area)
-        .max_by_key(|area| area.area());
+/// Over the whole window but its last line, for one without a list that has the
+/// room.
+pub fn draw_over(c: &mut Canvas, app: &mut App, window: Rect) {
     let whole = Rect {
         height: window.height.saturating_sub(1),
         ..window
     };
-    let page = largest.and_then(|area| {
-        let pages = [ROOMY, TIGHT].map(|margin| Page::over(area, margin, groups.clone(), &c.colors));
-        pages
-            .into_iter()
-            .find(|page| page.hidden() == 0 && page.body.width >= NARROW)
-    });
-    let page = page.unwrap_or_else(|| Page::over(whole, TIGHT, groups, &c.colors));
+    let mut page = Page::new(whole, whole.inner(FREE), groups(app), &c.colors);
+    page.area = page.body.outer(FREE).intersection(whole);
     let top = app.help.unwrap_or(0).min(page.hidden());
     app.help = Some(top);
     c.step_back(&app.placed, None);
-    page.draw(c, top);
+    c.open_box(page.area, NAME);
+    page.text(c, top);
+}
+
+fn groups(app: &App) -> Vec<Group> {
+    let keys = COMMANDS.iter().map(|(name, specs)| (*name, keys(app, specs)));
+    keys.chain([("Commands", typed(app))]).collect()
 }
 
 impl Page {
-    fn over(area: Rect, margin: Margin, mut groups: Vec<Group>, colors: &Colors) -> Self {
-        let body = area.inner(margin);
+    /// In place of what comes next, or else of the largest list in which all of
+    /// it can be read.
+    pub fn instead(app: &App, colors: &Colors) -> Option<Self> {
+        let groups = groups(app);
+        let mut lists: Vec<&Spot> = app.placed.lists().collect();
+        lists.sort_by_key(|spot| (spot.pane != Pane::Queue, Reverse(spot.area.area())));
+        lists.into_iter().find_map(|spot| {
+            let free = if spot.is_framed { spot.area } else { below(spot.area, 2) };
+            let page = Page::new(spot.area, free.inner(FREE), groups.clone(), colors);
+            (page.hidden() == 0 && !page.is_cut()).then_some(page)
+        })
+    }
+
+    /// As one of the panes.
+    pub fn draw(self, c: &mut Canvas) {
+        c.heading(self.area, vec![Span::styled(NAME, bold(c.colors.bright))], Vec::new());
+        self.text(c, 0);
+    }
+
+    fn new(area: Rect, body: Rect, mut groups: Vec<Group>, colors: &Colors) -> Self {
         // Side by side when there is room, each group kept whole.
         let two = body.width >= NARROW * 2 + BETWEEN;
         let wide = if two { (body.width - BETWEEN) / 2 } else { body.width };
@@ -78,11 +92,13 @@ impl Page {
             height: high.min(body.height),
             ..body
         };
-        Page {
-            area: body.outer(margin).intersection(area),
-            body,
-            columns,
-        }
+        Page { area, body, columns }
+    }
+
+    /// Whether some words had too little room.
+    fn is_cut(&self) -> bool {
+        let mut spans = self.columns.iter().flatten().flatten();
+        self.body.width < NARROW || spans.any(|span| span.content.ends_with('…'))
     }
 
     /// Lines that do not fit.
@@ -91,8 +107,7 @@ impl Page {
         longest.saturating_sub(self.body.height.into())
     }
 
-    fn draw(self, c: &mut Canvas, top: usize) {
-        c.open_box(self.area, "Keys");
+    fn text(self, c: &mut Canvas, top: usize) {
         let mut column = Cells::of(self.body);
         for lines in self.columns {
             let next = widest(&lines) + BETWEEN;
@@ -120,7 +135,7 @@ fn lines(groups: Vec<Group>, page: usize, colors: &Colors) -> Vec<Line<'static>>
     for (name, entries) in groups {
         lines.push(Line::from(Span::styled(name, bold(colors.bright))));
         for (mut left, right) in entries {
-            for words in wrap(&right, "  ", page.saturating_sub(room + 2)) {
+            for words in wrap(&right, "  ", page.saturating_sub(room)) {
                 let blank = " ".repeat(room - width(&left));
                 let left = Span::styled(std::mem::take(&mut left) + &blank, colors.text);
                 lines.push(Line::from_iter([left, Span::styled(words, colors.quiet)]));

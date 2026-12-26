@@ -47,6 +47,16 @@ pub fn sizes(size: u16) -> impl Iterator<Item = u16> {
     [8, 4].into_iter().filter(move |one| *one <= size)
 }
 
+/// The largest size up to `size` in which a text has room, on cells of so many
+/// dots.
+pub fn largest(text: &str, size: u16, room: u16, cell: [u32; 2]) -> u16 {
+    let is_known = text.chars().all(|c| letter(c).is_some());
+    // The smaller ones have more dots to a cell than there are blocks.
+    let has = |size: &u16| *size > 4 || cell == [dots::ACROSS, dots::DOWN];
+    let fits = |size: &u16| is_known && text.chars().count() * usize::from(*size) <= room.into();
+    sizes(size).filter(has).find(fits).unwrap_or(1)
+}
+
 /// The rows below the line that letters of a size stand on.
 pub fn below(size: u16) -> u16 {
     size / 4
@@ -77,6 +87,15 @@ mod tests {
         assert_eq!(on(8), on(4) * 4);
         assert_eq!(on(4), l.iter().map(|row| row.count_ones()).sum::<u32>());
         assert_eq!(sizes(7).collect::<Vec<_>>(), [4]);
+        // It has its stem at the left and its foot below.
+        let shown = |size: u16| -> Vec<String> {
+            let row = |y| (0..size).map(|x| dots::character(dots(&l, size, x, y))).collect();
+            (0..size).map(row).collect()
+        };
+        assert_eq!(
+            shown(8)[1..7],
+            ["██      ", "██      ", "██      ", "██      ", "██▄▄▄▄▄ ", "        "]
+        );
     }
 
     #[test]
