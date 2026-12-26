@@ -117,11 +117,14 @@ impl Tuning {
         tell: impl Fn() + Send + 'static,
     ) {
         let is_unknown = |song: &&Song| self.is_on && self.known.find(song, taste).is_none();
-        let now = now.into_iter().find(is_unknown);
+        let now: Vec<&Song> = now.into_iter().filter(is_unknown).collect();
         if let Some(old) = &self.at_work {
-            let goes_on = match now {
-                Some(song) => old.file == song.path && old.entry == Entry::new(song, taste),
-                None => self.is_on && old.entry.taste == taste,
+            // Any of them goes on: short songs would else throw each other out, one
+            // at every change, and none would ever be heard.
+            let is_old = |song: &&Song| old.file == song.path && old.entry == Entry::new(song, taste);
+            let goes_on = match now.is_empty() {
+                true => self.is_on && old.entry.taste == taste,
+                false => now.iter().any(is_old),
             };
             if goes_on {
                 return;
@@ -134,7 +137,7 @@ impl Tuning {
             let known = self.known.songs.get(&song.path);
             self.is_on && known.is_none_or(|(entry, _)| entry.taste != taste)
         };
-        let song = now.or_else(|| later.into_iter().find(is_new));
+        let song = now.first().copied().or_else(|| later.into_iter().find(is_new));
         // Without a thread for it the song plays as it is.
         self.at_work = song.and_then(|song| Listener::start(song, taste, tell).ok());
     }
@@ -448,6 +451,8 @@ mod tests {
         let old = tuning.at_work.clone().unwrap();
         tuning.listen([now], [second], EVEN, || {});
         assert!(tuning.is_listening(now) && old.cancelled.load(Ordering::Relaxed));
+        tuning.listen([first, now], [], EVEN, || {});
+        assert!(tuning.is_listening(now), "it is the next one by now");
         known(&mut tuning, now);
         tuning.at_work = None;
         tuning.listen([now], [second], EVEN, || {});
