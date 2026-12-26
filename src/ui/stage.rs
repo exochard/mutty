@@ -61,19 +61,20 @@ fn slot(app: &App, slot: Slot) -> String {
     .unwrap_or_default()
 }
 
-/// Lines of text, each as large as it is meant to be.
+/// Lines of text, each as large as it is meant to be or as there are rows for.
 pub fn title(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let mut y = area.y;
     let pad = if c.is_framed { PAD } else { 0 };
     let at = Cells::of(area).within(pad, pad);
     for line in &style.text {
-        let high = line.sizes[0].max(line.sizes[1]);
-        if y + high > area.bottom() {
+        let left = area.bottom() - y;
+        if left == 0 {
             return;
         }
+        let sizes = line.sizes.map(|size| size.min(left));
         let text = line.text.fill(|s| slot(app, s));
-        words(c, app, at, y.into(), line.sizes, text);
-        y += high;
+        words(c, app, at, y.into(), sizes, text);
+        y += sizes[0].max(sizes[1]);
     }
 }
 

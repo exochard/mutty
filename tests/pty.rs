@@ -1904,6 +1904,23 @@ fn no_window_is_too_small() {
 }
 
 #[test]
+fn a_low_window_still_names_the_song() {
+    let mut t = Term::start("low", &[music()]);
+    t.see("Orchard");
+    // As it is built in: letters four rows high, where there is room for them.
+    settings(&t.home, "[pane.title-small]\ntext = \"4x *{title}* | 4x ~{elapsed}~\"");
+    t.see("Settings loaded");
+    t.keys("G\rf");
+    t.see("samples");
+    for (columns, rows) in [(60, 20), (60, 18), (46, 16), (40, 12)] {
+        t.resize(columns, rows);
+        t.until("the song and no more facts", |text| {
+            text.contains("Long") && !text.contains("samples")
+        });
+    }
+}
+
+#[test]
 fn signals_give_the_terminal_back() {
     for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         let mut t = Term::start(&format!("signal-{signal}"), &[music()]);
