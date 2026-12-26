@@ -1127,16 +1127,20 @@ impl App {
 
     fn heard_song(&mut self) {
         if self.tuning.heard() {
+            self.catch_up();
             self.adjust();
             // The next song may be the one that was heard. mpv has it without.
             self.follow();
         }
     }
 
-    /// Have the song that plays go over to what it should be given by now.
+    /// Have the song that plays go over to what it should be given by now. Where
+    /// mpv has gone on to the next, that one is adjusted when its sound runs:
+    /// catching up from here would pass over what mpv still has to say of this
+    /// one, such as that it could not be heard.
     fn adjust(&mut self) {
-        self.catch_up();
-        let song = self.queue.current().filter(|_| self.playback.is_playing());
+        let is_there = self.playback.is_playing() && self.engine.entry() == self.playback.entry;
+        let song = self.queue.current().filter(|_| is_there);
         let numbers = song.and_then(|song| self.tuning.sent(song, self.settings.tuning.taste()));
         let sent = numbers.map_or(Ok(()), |numbers| self.engine.adjust(tuning::LABEL, numbers));
         self.check(sent);
