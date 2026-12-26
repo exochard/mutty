@@ -21,7 +21,7 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
         .row
         .unwrap_or((Rect::new(window.x, window.y, 0, 0), window.x + SIDE));
     c.step_back(&app.placed, None, Some(row));
-    let pane = app.placed.lists().find(|spot| spot.area.intersects(row));
+    let pane = app.placed.lists().find(|spot| spot.pane == app.focus);
     let pane = pane.filter(|spot| spot.is_framed).map(|spot| spot.area);
     let mut first = 0;
     let mut sections = Vec::new();

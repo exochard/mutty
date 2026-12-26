@@ -115,6 +115,8 @@ pub struct PaneStyle {
     pub name: u16,
     /// Cells that the notes move by in a second.
     pub speed: u16,
+    /// What is told of the song that plays, line by line.
+    pub facts: Vec<Field>,
 }
 
 /// A line of a text pane.
@@ -230,6 +232,7 @@ struct PaneFile {
     sleeve: Option<u16>,
     name: Option<u16>,
     speed: Option<u16>,
+    facts: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +378,9 @@ fn text_line(line: &str) -> Result<TextLine> {
 /// No window has more rows for a sleeve than this.
 const TALLEST: u16 = 500;
 
+/// The view that is only about the song that plays.
+pub const SONG: &str = "song";
+
 /// Panes that stay away until they are asked for.
 const EXTRAS: [Pane; 1] = [Pane::Notes];
 
@@ -386,6 +392,7 @@ fn takes(pane: Pane) -> &'static [&'static str] {
         Pane::Index => &["title", "places"],
         Pane::Records => &["columns", "found", "sleeve", "name"],
         Pane::Queue => &["title", "columns"],
+        Pane::About => &["title", "facts"],
         Pane::Tabs | Pane::Cover | Pane::Line => &[],
     }
 }
@@ -407,6 +414,10 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         sleeve: file.sleeve.unwrap_or(0).min(TALLEST),
         name,
         speed: file.speed.unwrap_or(1).clamp(1, 100),
+        facts: { file.facts.iter() }
+            .flat_map(|facts| facts.split_whitespace())
+            .map(field)
+            .collect::<Result<_>>()?,
     })
 }
 
@@ -632,6 +643,10 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
     for name in &file.views {
         ensure!(views.contains(name), "views lists {name:?}, which is not drawn");
     }
+    ensure!(
+        views.contains(SONG),
+        "there is no view {SONG:?} for the song that plays"
+    );
     let parts = views.parts();
     if let Some(name) = file.hide.iter().find(|name| !parts.contains(name.as_str())) {
         bail!("hide lists {name:?}, which is not part of any view");
@@ -861,7 +876,8 @@ mod tests {
     #[test]
     fn switching_a_part_off_costs_the_others_nothing() {
         let s = parse("default", "", None).unwrap();
-        for (width, height) in [(361, 90), (183, 90), (140, 56), (128, 42), (80, 24)] {
+        let sizes = [(361, 90), (183, 90), (140, 56), (128, 42), (80, 24)];
+        for ((width, height), view) in sizes.into_iter().flat_map(|size| [(size, "player"), (size, SONG)]) {
             for part in s.views.parts() {
                 let place = |hidden: Hidden| {
                     let room = Room {
@@ -873,10 +889,10 @@ mod tests {
                         rows: &|_, _, view, _| 12.min(view),
                         columns: &|_, _| 60,
                     };
-                    s.views.place("player", &room)
+                    s.views.place(view, &room)
                 };
                 let (before, after) = (place(Hidden::new()), place(Hidden::from([part.to_string()])));
-                let told = format!("{width}x{height} without {part}");
+                let told = format!("{view} {width}x{height} without {part}");
                 for spot in &after.spots {
                     let was = before.spots.iter().find(|was| was.name == spot.name);
                     let was = was.map(|was| was.area).unwrap_or_default();

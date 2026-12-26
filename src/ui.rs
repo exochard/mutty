@@ -1,6 +1,7 @@
 //! Drawing. Each pane draws itself into the area the view gives it, and notes
 //! what a click there would mean.
 
+mod about;
 mod canvas;
 mod commands;
 mod help;
@@ -341,6 +342,7 @@ impl Screen {
         // Most cells are about twice as high as wide.
         app.cell = Session::cell().unwrap_or(Size::new(1, 2));
         app.screen = area;
+        app.settle_song();
         app.placed = app.place(app.tab, &app.hidden, Some(app.focus));
         app.settle_focus();
         app.settle_menu();
@@ -410,11 +412,13 @@ impl Screen {
                 Pane::Cover => {
                     if let Some(song) = &subject {
                         cut = canvas.own_cover(song, stage::cover(&canvas, spot.area));
+                        canvas.hit(Cells::of(spot.area), spot.area.y.into(), spot.area.height, Hit::Cover);
                     }
                 }
                 Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
                 Pane::Notes => notes::draw(&mut canvas, app, &style, spot.area),
                 Pane::Wave => stage::wave(&mut canvas, app, &style, spot.area),
+                Pane::About => about::draw(&mut canvas, app, &style, spot.area),
                 Pane::Index => index::draw(&mut canvas, app, &style, spot.area),
                 Pane::Records if search => records::found(&mut canvas, app, &style, spot.area),
                 Pane::Records => self.records.draw(&mut canvas, app, &style, spot),

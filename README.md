@@ -31,6 +31,7 @@ mutty --check
 | `j` `k` `h` `l` | move in a list, and between index, records and queue |
 | `/` | search as you type; `Enter` goes to the song |
 | `o` | back to the song that plays |
+| `f` | its own screen: the cover as large as it goes, the wave and what there is to tell of the file |
 | `a` `A` | add to the queue, or play next |
 | `x` | everything you can do with a song, its record and its artist, side by side |
 | `v` `V` | mark a song, or a whole record |
@@ -45,7 +46,7 @@ The list behind `:` gets shorter as you type. `Enter` runs the row under the cur
 
 Songs you add come right after the one that plays, before the rest of the list, and carry `+1`, `+2` in the queue and in their record. They stay when you start another record.
 
-The mouse works too: a click chooses a song or a record, a double click plays it, the right button opens the menu, and a click on the wave goes to that moment.
+The mouse works too: a click chooses a song or a record, a double click plays it, the right button opens the menu, a click on the wave goes to that moment, and one on the cover opens the screen of the song.
 
 Close mutty in the middle of a song, and the next time it opens with that song, paused at the same second, with the queue and the cursor where they were. `resume = false` in the settings starts it empty instead.
 
@@ -83,7 +84,7 @@ sleeve = 12
 i = "toggle queue"
 ```
 
-A name with a dash is a form of a pane with settings of its own: `[pane.title-by]` has the line below the title. `toggle` works for every pane and view, and what is left takes over the room. It switches all forms of a name: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in one does twice.
+A name with a dash is a form of a pane with settings of its own: `[pane.title-by]` has the line below the title. `toggle` works for every pane and view, and what is left takes over the room. It switches all forms of a name: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in ones do twice. The view called `song` is the screen of the song that plays, and yours to draw like the others.
 
 `mutty --themes` lists the palettes that ship with it, and `[colors]` changes single colours. Where a colour says `"cover"`, it comes from the cover of the song that plays. That is the built-in look; the other palettes keep to their own.
 

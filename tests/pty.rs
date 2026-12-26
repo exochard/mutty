@@ -879,6 +879,50 @@ fn the_menu_does_what_its_rows_say() {
 }
 
 #[test]
+fn the_song_that_plays_has_a_screen_of_its_own() {
+    let mut t = Term::start("song-screen", &[music()]);
+    t.see("Orchard");
+    // There is none until a song plays.
+    t.keys("f");
+    t.see("Nothing plays");
+    t.keys("G\r");
+    t.see("/ 1:00");
+    let is_open = |text: &str| text.contains("samples  48 kHz") && !text.contains("Orchard");
+    t.keys("f");
+    t.until("its facts", is_open);
+    // Its keys act on that song, wherever the cursor is in the lists.
+    t.keys("x");
+    let text = t.see("Add to queue");
+    assert!(!text.contains("Its screen"), "{text}");
+    t.keys("a");
+    t.see("Way added, +1");
+    // Escape goes back, and so does the key that opened it.
+    t.keys("\x1b");
+    t.see("Orchard");
+    t.keys("f");
+    t.until("its facts again", is_open);
+    t.keys("f");
+    t.see("Orchard");
+    // What is not on it is shown where it is.
+    for keys in ["/orch\r", "o", ":show album\r"] {
+        t.keys("f");
+        t.until("its facts", is_open);
+        t.keys(keys);
+        t.see("Orchard");
+    }
+    // The mouse asks for the menu anywhere on it, and a click on the cover closes it.
+    t.keys("f");
+    t.until("its facts", is_open);
+    let (x, y) = t.find("samples");
+    t.keys(&format!("\x1b[<2;{};{}M", x + 1, y + 1));
+    t.see("Add to queue");
+    t.keys("\x1b");
+    t.until("no menu", |text| !text.contains("Add to queue"));
+    t.click((8, 6));
+    t.see("Orchard");
+}
+
+#[test]
 fn the_menu_moves_what_is_in_the_queue() {
     let mut t = Term::start("menu-queue", &[music()]);
     t.see("Orchard");
@@ -1591,7 +1635,7 @@ fn no_window_is_too_small() {
     t.see("Orchard");
     t.keys("G\r");
     t.see("/ 1:00");
-    for view in ["1", "2", "3", "4", "/", "?"] {
+    for view in ["1", "2", "3", "4", "/", "?", "f"] {
         t.keys(view);
         for (columns, rows) in [
             (200, 60),

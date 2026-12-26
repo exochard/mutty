@@ -44,6 +44,18 @@ pub fn fit(s: &str, max: usize) -> String {
     out
 }
 
+/// A path cut to at most `max` columns: the first folders go, the name stays.
+pub fn fit_path(path: &str, max: usize) -> String {
+    if width(path) <= max {
+        return path.to_string();
+    }
+    let mut ends = path.match_indices('/').map(|(at, _)| &path[at..]);
+    match ends.find(|end| width(end) < max) {
+        Some(end) => format!("…{end}"),
+        None => fit(path.rsplit('/').next().unwrap_or(path), max),
+    }
+}
+
 /// 75 -> "1:15", 3725 -> "1:02:05".
 pub fn clock(secs: f64) -> String {
     let t = secs.max(0.0).floor() as u64;
@@ -128,6 +140,9 @@ mod tests {
         assert_eq!(fit("デスロウ", 8), "デスロウ");
         assert_eq!(fit("Broke For Free", 11), "Broke For…");
         assert_eq!(fit("abc", 0), "");
+        assert_eq!(fit_path("/music/Air/01 Run.flac", 22), "/music/Air/01 Run.flac");
+        assert_eq!(fit_path("/music/Air/01 Run.flac", 21), "…/Air/01 Run.flac");
+        assert_eq!(fit_path("/music/Air/01 Run.flac", 12), "01 Run.flac");
         // A sign that follows makes the heart two cells wide.
         for room in 0..9 {
             assert!(

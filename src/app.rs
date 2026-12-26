@@ -85,6 +85,10 @@ pub enum Hit {
     Item(usize),
     /// A row of the list of commands.
     Choice(usize),
+    /// The cover of the song that plays.
+    Cover,
+    /// What is told of it.
+    About,
     /// Anywhere along it is a moment of the song.
     Timeline,
 }
@@ -92,7 +96,10 @@ pub enum Hit {
 impl Hit {
     /// Whether it is a row of a list, which the cursor can be on.
     fn is_row(self) -> bool {
-        !matches!(self, Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Timeline)
+        !matches!(
+            self,
+            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline
+        )
     }
 }
 
@@ -254,6 +261,8 @@ pub struct App {
     /// The song the cursor is on while the queue is empty, and since when.
     resting: Option<(PathBuf, Instant)>,
     pub tab: usize,
+    /// While the screen of the song that plays is open, the list to go back to.
+    pub song: Option<Pane>,
     pub hidden: Hidden,
     pub focus: Pane,
     pub typing: Option<(Typing, String)>,
@@ -341,6 +350,7 @@ impl App {
             notes: Vec::new(),
             resting: None,
             tab: 0,
+            song: None,
             hidden,
             focus: Pane::Records,
             typing: None,
@@ -953,6 +963,7 @@ impl App {
             return self.browser.song(search.hit()?).cloned();
         }
         match self.focus {
+            Pane::About => self.queue.current().cloned(),
             Pane::Index if self.at_places => None,
             Pane::Index => self.browser.song(self.browser.open_songs().start).cloned(),
             Pane::Queue => self.queue.song(self.coming_at()?.songs.start).cloned(),
@@ -1100,6 +1111,13 @@ impl App {
             self.end_search(true);
         }
         let start = match self.focus {
+            // It is on already.
+            Pane::About => {
+                if self.playback.paused {
+                    self.pause();
+                }
+                return;
+            }
             Pane::Queue => {
                 if let Some(part) = self.coming_at()
                     && let Some(song) = self.queue.song(part.songs.start)
@@ -1277,6 +1295,9 @@ impl App {
             chosen.push(("Let go", Command::Back));
         } else if !(self.focus == Pane::Index && self.at_places) {
             chosen.push(("Mark", Command::Mark(Scope::Chosen)));
+        }
+        if songs.len() == 1 && self.plays(&songs[0]) && self.song.is_none() {
+            chosen.push(("Its screen", Command::Song));
         }
         if self.focus == Pane::Queue || songs.iter().any(is_queued) {
             chosen.push(("Remove", Command::Remove));
@@ -1532,7 +1553,11 @@ impl App {
     /// Whether the cursor would show in a list. The queue has no row until
     /// something is to come.
     fn has_rows(&self, list: Pane) -> bool {
-        list != Pane::Queue || !self.queue.coming().is_empty()
+        match list {
+            Pane::Queue => !self.queue.coming().is_empty(),
+            Pane::About => self.queue.current().is_some(),
+            _ => true,
+        }
     }
 
     fn move_focus(&mut self, to: PaneMove) {
@@ -1579,6 +1604,7 @@ impl App {
         };
         match tab {
             Some(tab) => {
+                self.leave_song();
                 self.tab = tab;
                 self.help = None;
             }
@@ -1617,17 +1643,49 @@ impl App {
             rows: &|pane, name, room, is_framed| ui::rows(self, pane, name, room, is_framed),
             columns: &|name, is_framed| ui::columns(self, name, is_framed),
         };
-        self.settings.views.place(&self.settings.tabs[tab], &room)
+        let view = match self.song {
+            Some(_) if tab == self.tab => config::SONG,
+            _ => &self.settings.tabs[tab],
+        };
+        self.settings.views.place(view, &room)
     }
 
     /// Open the first view that has a pane, unless this one does.
     fn show_pane(&mut self, pane: Pane) {
+        if self.placed.area(pane).is_none() {
+            self.leave_song();
+        }
         let shows = |tab: &usize| self.place(*tab, &self.hidden, None).area(pane).is_some();
         let tabs = std::iter::once(self.tab).chain(0..self.settings.tabs.len());
         if let Some(tab) = { tabs }.find(shows) {
             self.tab = tab;
         }
         self.focus = pane;
+    }
+
+    /// Open the screen of the song that plays, or close it.
+    fn turn_song(&mut self) {
+        if self.song.is_some() {
+            self.leave_song();
+        } else if self.queue.current().is_none() {
+            self.say("Nothing plays");
+        } else {
+            self.end_search(false);
+            self.song = Some(std::mem::replace(&mut self.focus, Pane::About));
+        }
+    }
+
+    /// Without a song its screen has nothing to show.
+    pub fn settle_song(&mut self) {
+        if self.queue.current().is_none() {
+            self.leave_song();
+        }
+    }
+
+    fn leave_song(&mut self) {
+        if let Some(focus) = self.song.take() {
+            self.focus = focus;
+        }
     }
 
     fn locate(&mut self) {
@@ -1850,6 +1908,11 @@ impl App {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) if self.help.is_none() => {
+                // On its own screen the cover stands for the song.
+                let hit = match hit {
+                    Some((area, Hit::Cover)) if self.song.is_some() => Some((area, Hit::About)),
+                    hit => hit,
+                };
                 if let Some((_, hit)) = hit.filter(|(_, hit)| hit.is_row()) {
                     if !matches!(hit, Hit::Found(_)) {
                         self.end_search(false);
@@ -1867,6 +1930,7 @@ impl App {
                     self.seek(Seek::Share(share));
                 }
                 Some((_, Hit::Tab(tab))) => self.open_view(&ViewChoice::Number(tab + 1)),
+                Some((_, Hit::Cover)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => self.turn_song(),
                 Some((_, hit)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
                     // The first click may have moved the page. The second is
                     // meant for the row that the first one chose.
@@ -1953,7 +2017,8 @@ impl App {
                 self.queue_at = id;
                 Pane::Queue
             }
-            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Timeline => return,
+            Hit::About => Pane::About,
+            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline => return,
         };
     }
 
@@ -1978,6 +2043,7 @@ impl App {
             | Command::Menu
             | Command::Undo
             | Command::Locate
+            | Command::Song
             | Command::Pane(_) => Some(top),
             // It would play the list below.
             Command::Pause if self.queue.len() == 0 => Some(top),
@@ -2042,6 +2108,7 @@ impl App {
             Command::Menu => self.open_menu(),
             Command::Undo => self.undo(),
             Command::Locate => self.locate(),
+            Command::Song => self.turn_song(),
             Command::Pause => self.pause(),
             Command::Skip(step) => self.skip(*step),
             Command::Seek(seek) => self.seek(*seek),
@@ -2064,6 +2131,9 @@ impl App {
             Command::Help => self.help = Some(0),
             Command::Back => {
                 self.message = None;
+                if self.marked.is_empty() {
+                    self.leave_song();
+                }
                 self.marked.clear();
             }
             Command::Theme(name) => {

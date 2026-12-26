@@ -42,6 +42,7 @@ show = []
 # notes    the notes of the song as they come
 # wave     how loud the song is from start to end, and where it is now
 # cover    the sleeve of what plays
+# about    what there is to tell of the song that plays
 # index    the places songs come from, and every record
 # records  the records one below the other with their songs, or what a search
 #          has found
@@ -182,6 +183,129 @@ index records-small
 index queue
 """
 
+# The song that plays has a screen of its own, which a click on its cover or `f`
+# opens over the others: the view that is called song.
+
+[view.song]
+rows = "1fr 1"
+columns = "3 1fr 3"
+draw = """
+song-wide song-wide song-wide
+.         line      .
+"""
+small_under = "241x56"
+small = "song-half"
+
+[view.song-wide]
+lines = true
+rows = "1fr 11"
+draw = """
+song-page
+wave
+"""
+
+[view.song-page]
+lines = true
+columns = "45% 1fr"
+draw = "cover song-side"
+
+[view.song-side]
+lines = true
+rows = "8 13 1fr 2fr"
+draw = """
+song-name
+about
+notes
+queue
+"""
+
+[view.song-half]
+rows = "1fr 1"
+columns = "3 1fr 3"
+draw = """
+song-high song-high song-high
+.         line      .
+"""
+small_under = "150x64"
+small = "song-small"
+
+[view.song-high]
+lines = true
+rows = "square 1fr"
+draw = """
+song-top
+queue
+"""
+
+[view.song-top]
+lines = true
+columns = "1fr 1fr"
+draw = "cover song-text"
+
+[view.song-text]
+lines = true
+rows = "13 13 1fr 1fr"
+draw = """
+song-head
+about
+notes
+wave
+"""
+
+[view.song-head]
+columns = "2 1fr 2"
+rows = "1 4 1 1 1 4 1"
+draw = """
+. .            .
+. title        .
+. .            .
+. title-by     .
+. .            .
+. title-moment .
+. .            .
+"""
+
+[view.song-small]
+rows = "1fr 1"
+columns = "3 1fr 3"
+draw = """
+song-low song-low song-low
+.        line     .
+"""
+
+[view.song-low]
+lines = true
+rows = "square 7 1fr"
+draw = """
+song-beside
+wave
+queue
+"""
+
+[view.song-beside]
+lines = true
+columns = "35% 1fr"
+draw = "cover song-facts"
+
+[view.song-facts]
+lines = true
+rows = "8 1fr"
+draw = """
+song-name
+about
+"""
+
+[view.song-name]
+columns = "2 1fr 24 2"
+rows = "1 4 1 1 1"
+draw = """
+. .           .           .
+. title-small title-small .
+. .           .           .
+. title-by    title-state .
+. .           .           .
+"""
+
 # ── Panes ──────────────────────────────────────────────────────────────────
 # title: the heading. places: the one above the places in the index.
 # text: *bold*, ~quiet~, ^accent^. A line that starts with "8x " or "4x " has
@@ -199,6 +323,7 @@ index queue
 # sleeve: rows of a sleeve. name: rows of the letters of a record's name, 1, 4
 #   or 8.
 # speed: cells that the notes move by in a second.
+# facts: the same names as for columns, a line for each.
 
 [pane.title]
 text = "4x *{title}*"
@@ -208,6 +333,9 @@ text = "| 4x ~{elapsed}~"
 
 [pane.title-small]
 text = "4x *{title}* | 4x ~{elapsed}~"
+
+[pane.title-moment]
+text = "4x ~{elapsed}~ | ~{length}~"
 
 [pane.title-by]
 text = "*^{artist}^*  {year}  {album}"
@@ -243,6 +371,10 @@ sleeve = 18
 
 [pane.records-small]
 sleeve = 9
+
+[pane.about]
+title = "Song"
+facts = "album artist no date genre format kbps khz size file"
 
 [pane.queue]
 title = "Next"
@@ -314,6 +446,7 @@ v = "mark"
 V = "mark album"
 x = "menu"
 o = "show playing"
+f = "song"
 
 space = "pause"
 n = "next"

@@ -81,6 +81,8 @@ pub enum Command {
     Menu,
     Undo,
     Locate,
+    /// Open the screen of the song that plays, or close it.
+    Song,
     Pause,
     Skip(Step),
     Seek(Seek),
@@ -136,6 +138,7 @@ impl Command {
             Command::Undo => "undo".into(),
             Command::Search => "search".into(),
             Command::Locate => "playing song".into(),
+            Command::Song => "song screen".into(),
             Command::Rescan => "rescan folders".into(),
             Command::Rows(_) => "up, down".into(),
             Command::Pages(_) => "half a page".into(),
@@ -188,6 +191,9 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
                 matches!(c, Command::Play(Scope::Album | Scope::Artist))
             }),
             spec("pause", &[], "pause, or go on", |c| matches!(c, Command::Pause)),
+            spec("song", &[], "a screen for the song that plays", |c| {
+                matches!(c, Command::Song)
+            }),
             spec("next", &[], "the next song", |c| matches!(c, Command::Skip(Step::Next))),
             spec("previous", &[], "start the song again, then the one before", |c| {
                 matches!(c, Command::Skip(Step::Previous))
@@ -395,6 +401,7 @@ impl FromStr for Command {
             ["clear"] => Some(Command::Clear),
             ["move", to] => up_or_down(to).map(Command::Move),
             ["search"] => Some(Command::Search),
+            ["song"] => Some(Command::Song),
             ["up"] => Some(Command::Rows(-1)),
             ["down"] => Some(Command::Rows(1)),
             ["page", to] => up_or_down(to).map(Command::Pages),

@@ -14,6 +14,7 @@ pub enum Pane {
     Notes,
     Wave,
     Cover,
+    About,
     Index,
     Records,
     Queue,
@@ -21,12 +22,13 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 9] = [
+    pub const ALL: [Pane; 10] = [
         Pane::Tabs,
         Pane::Title,
         Pane::Notes,
         Pane::Wave,
         Pane::Cover,
+        Pane::About,
         Pane::Index,
         Pane::Records,
         Pane::Queue,
@@ -40,6 +42,7 @@ impl Pane {
             Pane::Notes => "notes",
             Pane::Wave => "wave",
             Pane::Cover => "cover",
+            Pane::About => "about",
             Pane::Index => "index",
             Pane::Records => "records",
             Pane::Queue => "queue",
@@ -51,9 +54,9 @@ impl Pane {
         Pane::ALL.into_iter().find(|pane| pane.name() == name)
     }
 
-    /// Whether the pane is a list the cursor can enter.
+    /// Whether the cursor can enter the pane: a list, or the song that plays.
     pub fn is_list(self) -> bool {
-        matches!(self, Pane::Index | Pane::Records | Pane::Queue)
+        matches!(self, Pane::About | Pane::Index | Pane::Records | Pane::Queue)
     }
 }
 
