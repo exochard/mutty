@@ -59,13 +59,19 @@ fn music() -> &'static Path {
     })
 }
 
-/// The same songs with a cover beside them.
-fn with_cover(home: &Path) -> PathBuf {
-    let folder = home.join("covers");
+/// The same songs in a folder of their own, for a test that changes them.
+fn copies(home: &Path, folder: &str) -> PathBuf {
+    let folder = home.join(folder);
     fs::create_dir_all(&folder).unwrap();
     for (name, ..) in SONGS {
         fs::copy(music().join(name), folder.join(name)).unwrap();
     }
+    folder
+}
+
+/// The same songs with a cover beside them.
+fn with_cover(home: &Path) -> PathBuf {
+    let folder = copies(home, "covers");
     let made = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64"])
         .args(["-frames:v", "1"])
@@ -155,6 +161,8 @@ impl Term {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
             .env("XDG_STATE_HOME", home.join("state"))
+            // The trash is in it.
+            .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_RUNTIME_DIR", home.join("run"));
         command.env("TERM", "xterm-256color").current_dir(&home);
         // SAFETY: both calls are allowed between fork and exec.
@@ -1624,6 +1632,238 @@ records
 queue
 line\"\"\"";
 
+/// Everything ffprobe finds in a file, line by line, and what its sound is.
+fn probed(file: &Path) -> (Vec<String>, String) {
+    let run = |program: &str, args: &[&str]| {
+        let ran = Command::new(program).args(["-v", "error"]).args(args).output().unwrap();
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let file = file.to_str().unwrap();
+    let tags = run(
+        "ffprobe",
+        &["-show_entries", "stream_tags:format_tags", "-of", "default=nw=1", file],
+    );
+    let mut tags: Vec<String> = tags.lines().map(String::from).collect();
+    tags.sort();
+    (
+        tags,
+        run("ffmpeg", &["-i", file, "-map", "0:a", "-c", "copy", "-f", "md5", "-"]),
+    )
+}
+
+#[test]
+fn songs_get_other_names_and_their_old_ones_back() {
+    let home = home("rename");
+    let folder = copies(&home, "songs");
+    let files = SONGS.map(|(name, ..)| folder.join(name));
+    let before = files.each_ref().map(|file| probed(file));
+    let mut command = Command::new(BIN);
+    command.arg(&folder);
+    let mut t = Term::run(home, command);
+    t.see("Orchard");
+    // The long one plays on while its file changes.
+    t.keys("G\re");
+    t.see("album by");
+    t.keys("\x15Short Way");
+    // The arrows and the tab key go through the rows; the third is the album.
+    t.keys("\x1b[B\tMe");
+    t.see("FieldsMe");
+    t.keys("\r");
+    t.see("edited");
+    let text = t.see("Short Way  Otto");
+    assert!(text.contains("FieldsMe"), "{text}");
+    let (tags, sound) = probed(&files[3]);
+    assert!(tags.iter().any(|tag| tag.ends_with("=Short Way")), "{tags:?}");
+    assert_eq!(sound, before[3].1);
+    // It was read from the file, and is what the next start knows.
+    t.keys("u");
+    t.see("Undone");
+    t.see("Way  Otto");
+    // All of an artist, in files of two kinds.
+    t.keys("g:rename artist\r");
+    t.see("Mina, 2 songs");
+    t.keys("\x15Ada & Bo\r");
+    t.see("Mina, 2 songs edited");
+    // The record's artist stands below its name.
+    t.until("the new name", |text| !text.contains("Mina  "));
+    for (file, before) in files.iter().zip(&before).take(2) {
+        let (tags, sound) = probed(file);
+        assert!(tags.iter().any(|tag| tag.ends_with("=Ada & Bo")), "{tags:?}");
+        assert_eq!(sound, before.1);
+    }
+    t.keys("u");
+    t.see("Undone: Mina, 2 songs edited");
+    // What was typed by mistake is not written.
+    t.keys("ge\x1b[A\x1b[Asoon\r");
+    t.see("A date is one like 1970");
+    t.keys("\x1b");
+    t.until("no form", |text| !text.contains("album by"));
+    for (file, before) in files.iter().zip(&before) {
+        assert_eq!(probed(file), *before);
+    }
+    // Quitting waits for what has begun, and drops nothing of it.
+    t.keys("ge\x15Port\rq");
+    assert!(t.ended().success());
+    let (tags, _) = probed(&files[0]);
+    assert!(tags.iter().any(|tag| tag.ends_with("=Port")), "{tags:?}");
+}
+
+#[test]
+fn what_cannot_be_written_stays_as_it_is() {
+    let home = home("protected");
+    let folder = copies(&home, "songs");
+    let file = folder.join("2.flac");
+    let mut rights = fs::metadata(&file).unwrap().permissions();
+    rights.set_readonly(true);
+    fs::set_permissions(&file, rights).unwrap();
+    let mut command = Command::new(BIN);
+    command.arg(&folder);
+    let mut t = Term::run(home, command);
+    t.see("Orchard");
+    t.keys("g:rename album\r");
+    t.see("Tides, 2 songs");
+    t.keys("\x15Meadows\r");
+    t.see("2.flac stays as it is: Permission denied");
+    let text = t.see("Meadows");
+    assert!(text.contains("Tides"), "{text}");
+    t.keys("u");
+    t.see("Undone");
+    t.until("the old name", |text| !text.contains("Meadows"));
+    // This kind of file cannot be, and a whole folder is not meant.
+    t.keys("Gke");
+    t.see("The tags of M4A files cannot be edited");
+}
+
+/// The name of a song in the queue changes with its file, wherever that lies.
+#[test]
+fn a_song_from_elsewhere_gets_another_name() {
+    let home = home("elsewhere");
+    let file = copies(&home, "songs").join("4.opus");
+    let mut command = Command::new(BIN);
+    command.arg(&file);
+    let mut t = Term::run(home, command);
+    t.see("Way");
+    // Nothing but the screen of the song has it.
+    t.keys("f:rename album\r");
+    t.see("genre");
+    t.keys("\x15Meadows\r");
+    t.see("edited");
+    t.see("Meadows");
+    t.keys("u");
+    t.see("Undone");
+    t.until("the old name", |text| {
+        text.contains("Fields") && !text.contains("Meadows")
+    });
+}
+
+#[test]
+fn songs_go_to_the_trash_and_come_back() {
+    let home = home("trash");
+    let folder = copies(&home, "songs");
+    let mut command = Command::new(BIN);
+    command.arg(&folder);
+    let mut t = Term::run(home, command);
+    let (files, notes) = (t.home.join("data/Trash/files"), t.home.join("data/Trash/info"));
+    t.see("Orchard");
+    // It is asked first, and escape keeps it.
+    t.keys("D");
+    t.see("Move to the trash");
+    t.keys("\x1b");
+    t.until("no question", |text| !text.contains("Move to the trash"));
+    assert!(folder.join("1.mp3").exists() && !files.exists());
+    // The song that plays goes, and with it what was the last.
+    t.keys("G\r");
+    t.see("4/4");
+    t.keys("D\r");
+    t.see("Way moved to the trash");
+    t.until("one song less", |text| {
+        text.contains("3 songs") || !text.contains("Way  Otto")
+    });
+    assert!(!folder.join("4.opus").exists() && files.join("4.opus").exists());
+    let note = fs::read_to_string(notes.join("4.opus.trashinfo")).unwrap();
+    let path = folder.join("4.opus");
+    assert!(
+        note.starts_with("[Trash Info]\nPath=/") && note.contains("/songs/4.opus\nDeletionDate=20"),
+        "{note}"
+    );
+    // Another file of that name gets another one there.
+    fs::copy(music().join("4.opus"), &path).unwrap();
+    t.keys("R");
+    t.until("both songs", |text| text.contains("1:01") && text.contains("2 songs"));
+    t.keys("G:trash album\r");
+    t.see("Move to the trash");
+    t.keys("\r");
+    t.see("2 songs moved to the trash");
+    t.until("no such record", |text| !text.contains("Fields"));
+    assert!(files.join("4.opus.2").exists() && files.join("3.m4a").exists());
+    // Both come back, the last first.
+    t.keys("u");
+    t.see("Undone: Fields, 2 songs moved to the trash");
+    t.see("Orchard");
+    assert!(path.exists() && folder.join("3.m4a").exists());
+    // Where another one has its place it stays in the trash.
+    t.keys("u");
+    t.see("4.opus stays as it is: another file has its place");
+    fs::remove_file(&path).unwrap();
+    t.keys("u");
+    t.see("Undone");
+    assert!(path.exists());
+    let left = |folder: &Path| fs::read_dir(folder).unwrap().count();
+    assert_eq!((left(&files), left(&notes)), (0, 0));
+}
+
+#[test]
+fn the_next_song_plays_when_the_file_of_one_goes() {
+    let home = home("trash-next");
+    let folder = copies(&home, "songs");
+    // A long one before another long one.
+    fs::copy(folder.join("4.opus"), folder.join("3.m4a")).unwrap();
+    fs::rename(folder.join("3.m4a"), folder.join("3.opus")).unwrap();
+    let mut command = Command::new(BIN);
+    command.arg(&folder);
+    let mut t = Term::run(home, command);
+    let trash = t.home.join("data/Trash");
+    t.see("Fields");
+    t.keys("Gk\r");
+    t.see("3/4");
+    // What comes before it goes along, but nothing else.
+    t.keys("Ga");
+    t.see("added");
+    t.keys("kD\r");
+    t.see("moved to the trash");
+    t.until("the next one", |text| text.contains("3/4") && text.contains("/ 1:00"));
+    assert!(!folder.join("3.opus").exists() && folder.join("4.opus").exists());
+    // What cannot come back does not stand in the way of what can.
+    fs::remove_dir_all(&trash).unwrap();
+    for _ in 0..2 {
+        t.keys("u");
+        t.see("3.opus stays as it is: it is no longer in the trash");
+        t.keys("j");
+        t.until("no message", |text| !text.contains("no longer in the trash"));
+    }
+    t.keys("u");
+    t.see("Undone: Long");
+}
+
+#[test]
+fn a_whole_folder_is_never_meant() {
+    let home = home("whole");
+    let folder = copies(&home, "songs");
+    let mut command = Command::new(BIN);
+    command.arg(&folder);
+    let mut t = Term::run(home, command);
+    t.see("Orchard");
+    // Up from the first record of the index are the places.
+    t.keys("hggk");
+    t.keys("D");
+    t.see("Choose a song or a record");
+    t.keys("e");
+    t.see("Choose a song or a record");
+    t.keys("x");
+    let text = t.see("Add");
+    assert!(!text.contains("To the trash"), "{text}");
+}
+
 #[test]
 fn no_window_is_too_small() {
     let home = home("sizes");
@@ -1635,7 +1875,7 @@ fn no_window_is_too_small() {
     t.see("Orchard");
     t.keys("G\r");
     t.see("/ 1:00");
-    for view in ["1", "2", "3", "4", "/", "?", "f"] {
+    for view in ["1", "2", "3", "4", "/", "?", "f", "ge", "x"] {
         t.keys(view);
         for (columns, rows) in [
             (200, 60),
@@ -1653,6 +1893,8 @@ fn no_window_is_too_small() {
             std::thread::sleep(Duration::from_millis(40));
         }
         t.keys("\x1b");
+        // Followed at once by a letter it would be another key.
+        std::thread::sleep(Duration::from_millis(100));
     }
     t.resize(120, 45);
     t.keys("1");

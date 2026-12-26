@@ -19,6 +19,8 @@ use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoic
 use crate::config::{self, Settings, Source};
 use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::engine::{self, Engine, EngineEvent};
+use crate::files::{self, Change, Filed};
+use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
 use crate::mpv::EntryId;
@@ -26,12 +28,15 @@ use crate::notes::Notes;
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
 use crate::resume::{Keeper, Stand};
+use crate::text::clean;
+use crate::typed::Typed;
 use crate::ui;
 
 pub enum Msg {
     Term(Event),
     Engine(EngineEvent),
     Scanned(Scanned),
+    Filed(Filed),
     /// From a media key or the panel.
     Desktop(Wish),
     /// More of what is drawn has been made.
@@ -51,7 +56,13 @@ macro_rules! message_from {
         })*
     };
 }
-message_from!(Term(Event), Engine(EngineEvent), Scanned(Scanned), Desktop(Wish));
+message_from!(
+    Term(Event),
+    Engine(EngineEvent),
+    Scanned(Scanned),
+    Filed(Filed),
+    Desktop(Wish)
+);
 
 /// What the main loop does after an update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +92,7 @@ pub enum Hit {
     Found(usize),
     /// A part of what comes next, by the number of its first song.
     Queued(u32),
-    /// A row of the menu.
+    /// A row of the menu, or of the names that are edited.
     Item(usize),
     /// A row of the list of commands.
     Choice(usize),
@@ -126,7 +137,15 @@ pub struct MenuItem {
     pub label: &'static str,
     /// The key that does the same without the menu.
     pub key: Option<String>,
-    command: Command,
+    act: Act,
+}
+
+/// What a row of the menu does.
+enum Act {
+    Run(Command),
+    /// Put these in the trash, now that it was asked.
+    Trash(Vec<Arc<Song>>),
+    Close,
 }
 
 impl Menu {
@@ -235,20 +254,25 @@ pub struct App {
     pub reading: BTreeMap<PathBuf, (usize, usize)>,
     /// Folders that could not be read, as when their disk is not there.
     away: Vec<PathBuf>,
-    /// The last scan, and how to stop it.
+    /// The last scan, and how to stop it. Files are changed ahead of one.
     scan: Option<(JoinHandle<()>, Arc<AtomicBool>)>,
+    pub at_work: Option<Work>,
+    /// Close mutty as soon as files are no longer being changed.
+    is_leaving: bool,
     pub browser: Browser,
     /// The cursor of the index is on a place rather than on a record.
     pub at_places: bool,
     pub queue: Queue,
     /// The cursor in what comes next: the first song of its part, by its number.
     queue_at: u32,
-    /// The queue before each of the last changes to it.
+    /// How things were before each of the last changes.
     before: Vec<Before>,
     /// Songs to do something with together, in the order they were marked.
     pub marked: Vec<Arc<Song>>,
     /// What can be done with the row under the cursor, while that is asked.
     pub menu: Option<Menu>,
+    /// The names of songs while they are edited.
+    pub form: Option<Form>,
     pub playback: Playback,
     /// Keeps where things stand, unless files were opened for once.
     keeper: Option<Keeper>,
@@ -265,7 +289,7 @@ pub struct App {
     pub song: Option<Pane>,
     pub hidden: Hidden,
     pub focus: Pane,
-    pub typing: Option<(Typing, String)>,
+    pub typing: Option<(Typing, Typed)>,
     /// The row of the list of commands while one is typed.
     pub choice: usize,
     pub message: Option<Message>,
@@ -293,6 +317,12 @@ enum Sound {
 }
 
 struct Before {
+    /// What takes back the change to the files that came with it, and whether
+    /// that has failed once.
+    files: Vec<Change>,
+    has_failed: bool,
+    /// The queue has gone on since, so that only the files go back.
+    is_late: bool,
     queue: Queue,
     sound: Sound,
     /// What the change was, as it was told.
@@ -301,7 +331,27 @@ struct Before {
     moved: Option<u32>,
 }
 
-/// Changes to the queue that can be taken back.
+/// Files that are being changed.
+pub struct Work {
+    pub done: usize,
+    pub all: usize,
+    then: Then,
+    /// Set by whoever comes first: the thread to begin, or the end of mutty to
+    /// have it left alone.
+    is_taken: Arc<AtomicBool>,
+    /// Whether the queue has been changed since.
+    is_late: bool,
+}
+
+/// What follows once files have been changed.
+enum Then {
+    /// Keep how it can be taken back, and say what was done.
+    Keep(String),
+    /// They were the first part of taking a change back.
+    Restore(Box<Before>),
+}
+
+/// Changes that can be taken back.
 const CHANGES: usize = 50;
 
 /// A line of news that goes away by itself.
@@ -332,6 +382,8 @@ impl App {
             here,
             folders: BTreeMap::new(),
             reading: BTreeMap::new(),
+            at_work: None,
+            is_leaving: false,
             away: Vec::new(),
             scan: None,
             browser: Browser::new(places, &open),
@@ -341,6 +393,7 @@ impl App {
             before: Vec::new(),
             marked: Vec::new(),
             menu: None,
+            form: None,
             playback: Playback::default(),
             keeper: None,
             desktop: None,
@@ -511,18 +564,27 @@ impl App {
             Wish::Shuffle(on) if on == self.queue.shuffled => {}
             Wish::Shuffle(_) => return self.run(&Command::Shuffle),
             Wish::Repeat(repeat) => self.reorder(|queue| queue.repeat = repeat),
-            Wish::Quit => return Next::Quit,
+            Wish::Quit => return self.leave(),
         }
         Next::Go
     }
 
     /// Read every folder, the one mutty was opened on first.
     fn scan(&mut self) {
+        self.read_folders(self.folders(), Vec::new(), Arc::default());
+    }
+
+    fn folders(&self) -> Vec<PathBuf> {
         let folder = |row: &PlaceRow| match &row.place {
             Place::Folder(folder) => Some(folder.clone()),
             Place::Everywhere => None,
         };
-        let folders: Vec<PathBuf> = self.browser.places().iter().rev().filter_map(folder).collect();
+        self.browser.places().iter().rev().filter_map(folder).collect()
+    }
+
+    /// Change files unless mutty ends before that begins, and read these folders.
+    /// Whatever is asked meanwhile, the changes are made in full.
+    fn read_folders(&mut self, folders: Vec<PathBuf>, changes: Vec<Change>, is_taken: Arc<AtomicBool>) {
         for folder in &folders {
             self.reading.insert(folder.clone(), (0, 0));
         }
@@ -544,11 +606,18 @@ impl App {
             // One at a time, since two could save the same folder. A scan that
             // panicked has ended the program.
             let _ = before.map(JoinHandle::join);
+            if !changes.is_empty() && !is_taken.swap(true, Ordering::AcqRel) {
+                // Without a receiver mutty is at its end.
+                files::make(changes, &scanners, |news| drop(tx.send(news.into())));
+            }
             scanners.iter().for_each(|s| s.run(&tx));
         };
         match std::thread::Builder::new().name("scan".into()).spawn(read) {
             Ok(scan) => self.scan = Some((scan, stop)),
-            Err(e) => self.complain(format!("The folders cannot be read: {e}")),
+            Err(e) => {
+                self.at_work = None;
+                self.complain(format!("The folders cannot be read: {e}"));
+            }
         }
     }
 
@@ -586,6 +655,12 @@ impl App {
                 }
             }
             Msg::Scanned(scanned) => self.scanned(scanned),
+            Msg::Filed(news) => {
+                self.filed(news);
+                if self.is_leaving && self.at_work.is_none() {
+                    return Next::Quit;
+                }
+            }
             Msg::Desktop(wish) => return self.wished(wish),
             // Every message brings a new drawing.
             Msg::Ready => {}
@@ -640,19 +715,7 @@ impl App {
             return;
         }
         if let ScanNews::Reading(songs, _) | ScanNews::Songs(songs) = &scanned.news {
-            let read = read(songs);
-            self.queue.renew(&read);
-            if let Some(failed) = &mut self.playback.failed {
-                failed.queue.renew(&read);
-            }
-            for before in &mut self.before {
-                before.queue.renew(&read);
-            }
-            for song in &mut self.marked {
-                if let Some(read) = read.get(song.path.as_path()) {
-                    *song = Arc::clone(read);
-                }
-            }
+            self.renew(songs);
         }
         match scanned.news {
             ScanNews::Reading(songs, count) => {
@@ -679,6 +742,161 @@ impl App {
                 }
                 self.complain(why);
             }
+        }
+    }
+
+    /// Take over what was read about songs wherever they are held.
+    fn renew(&mut self, songs: &[Arc<Song>]) {
+        let read = read(songs);
+        self.queue.renew(&read);
+        if let Some(failed) = &mut self.playback.failed {
+            failed.queue.renew(&read);
+        }
+        for before in &mut self.before {
+            before.queue.renew(&read);
+        }
+        for song in &mut self.marked {
+            if let Some(read) = read.get(song.path.as_path()) {
+                *song = Arc::clone(read);
+            }
+        }
+    }
+
+    /// Files have been changed.
+    fn filed(&mut self, news: Filed) {
+        let (back, failed, read) = match news {
+            Filed::Reached(count) => {
+                if let Some(work) = &mut self.at_work {
+                    work.done = count;
+                }
+                return;
+            }
+            Filed::Done { back, failed, read } => (back, failed, read),
+        };
+        let Some(work) = self.at_work.take() else { return };
+        let trouble = failed.first().map(|(change, why)| {
+            let name = change.path().file_name().unwrap_or_default();
+            let name = clean(&name.to_string_lossy());
+            match failed.len() - 1 {
+                0 => format!("{name} stays as it is: {why}"),
+                more => format!("{name} and {more} more stay as they are: {why}"),
+            }
+        });
+        match work.then {
+            Then::Keep(_) if back.is_empty() => {}
+            Then::Keep(told) => {
+                let gone = |change: &Change| match change {
+                    Change::Fetch(trashed) => Some(trashed.from.clone()),
+                    Change::Tell(..) | Change::Retell(..) | Change::Trash(_) => None,
+                };
+                let gone: Vec<PathBuf> = back.iter().filter_map(gone).collect();
+                let queue = self.queue.clone();
+                let sound = self.forget(&gone.iter().map(PathBuf::as_path).collect());
+                self.keep(queue, sound, told.clone());
+                if let Some(before) = self.before.last_mut() {
+                    before.files = back;
+                }
+                self.say(told);
+            }
+            // It can be tried once more. What fails again never will do, and
+            // must not stand in the way of the changes before it.
+            Then::Restore(before) if !failed.is_empty() => {
+                if !before.has_failed {
+                    self.before.push(Before {
+                        files: failed.into_iter().map(|(change, _)| change).collect(),
+                        has_failed: true,
+                        is_late: before.is_late || work.is_late,
+                        ..*before
+                    });
+                }
+            }
+            Then::Restore(before) if before.is_late || work.is_late => self.say(format!("Undone: {}", before.told)),
+            Then::Restore(before) => self.restore(*before),
+        }
+        // Last, since a queue that came back has the names it had.
+        self.renew(&read);
+        if let Some(trouble) = trouble {
+            self.complain(trouble);
+        }
+    }
+
+    /// Let go of songs whose files are gone. When the one that plays is among
+    /// them, the next one begins.
+    fn forget(&mut self, gone: &HashSet<&Path>) -> Sound {
+        if gone.is_empty() {
+            return Sound::Same;
+        }
+        let is_gone = |song: &Arc<Song>| gone.contains(song.path.as_path());
+        self.marked.retain(|song| !is_gone(song));
+        self.catch_up();
+        self.playback.failed = None;
+        let row = self.queue.place(self.queue_at);
+        let above = |place: &usize| self.queue.song(*place).is_some_and(is_gone);
+        let row = row.map(|row| row - (0..row).filter(above).count());
+        self.queue.forget(gone);
+        let mut sound = Sound::Same;
+        if self.queue.current().is_some_and(is_gone) {
+            sound = self.cut();
+            self.pass();
+            // Now that another is on.
+            self.queue.forget(gone);
+        }
+        self.follow();
+        if let Some(row) = row {
+            self.go_to_coming(row);
+        }
+        sound
+    }
+
+    /// Go on to the next song in the same way, or stop at the one before when it
+    /// was the last.
+    fn pass(&mut self) {
+        let at = self.queue.at();
+        let next = self.queue.beside(Step::Next).filter(|next| Some(*next) != at);
+        match next.or(at.and_then(|at| at.checked_sub(1))) {
+            Some(place) if next.is_some() && self.playback.is_on() => {
+                let is_paused = self.playback.paused;
+                self.play_place(place);
+                if is_paused {
+                    self.hold(true);
+                }
+            }
+            Some(place) => {
+                self.queue.jump(place);
+                self.halt();
+            }
+            None => {
+                self.queue.clear();
+                self.halt();
+            }
+        }
+    }
+
+    /// Close mutty, but not in the middle of changing files. When that has to
+    /// wait itself, as for a disk that does not answer, it can be asked again.
+    fn leave(&mut self) -> Next {
+        let has_begun = |work: &Work| work.is_taken.load(Ordering::Acquire);
+        if self
+            .at_work
+            .as_ref()
+            .is_none_or(|work| self.is_leaving && !has_begun(work))
+        {
+            return Next::Quit;
+        }
+        self.is_leaving = true;
+        self.say("mutty closes once the files are written");
+        Next::Go
+    }
+
+    /// Let no file be left half done. What has not been begun is left alone.
+    pub fn finish(&mut self) {
+        let has_begun = |work: &Work| work.is_taken.swap(true, Ordering::AcqRel);
+        if self.at_work.as_ref().is_some_and(has_begun)
+            && let Some((scan, stop)) = self.scan.take()
+        {
+            stop.store(true, Ordering::Relaxed);
+            // One that panicked has ended the program.
+            let _ = scan.join();
         }
     }
 
@@ -1050,10 +1268,18 @@ impl App {
 
     /// Keep a queue to go back to.
     fn keep(&mut self, queue: Queue, sound: Sound, told: String) {
+        if let Some(work) = &mut self.at_work {
+            work.is_late = true;
+        }
         if self.before.len() == CHANGES {
-            self.before.remove(0);
+            // Files are worth more than an old queue.
+            let old = self.before.iter().position(|before| before.files.is_empty());
+            self.before.remove(old.unwrap_or(0));
         }
         self.before.push(Before {
+            files: Vec::new(),
+            has_failed: false,
+            is_late: false,
             queue,
             sound,
             told,
@@ -1062,13 +1288,24 @@ impl App {
     }
 
     fn undo(&mut self) {
-        let Some(before) = self.before.pop() else {
+        if self.is_at_work() {
+            return;
+        }
+        let Some(mut before) = self.before.pop() else {
             return self.say("Nothing to undo");
         };
-        self.catch_up();
         if let Some(earlier) = self.before.last_mut() {
             earlier.moved = None;
         }
+        // Songs that come back can only play once their files are there.
+        match std::mem::take(&mut before.files) {
+            files if files.is_empty() => self.restore(before),
+            files => self.change(files, Then::Restore(before.into())),
+        }
+    }
+
+    fn restore(&mut self, before: Before) {
+        self.catch_up();
         match before.sound {
             Sound::Same => {
                 self.playback.failed = None;
@@ -1255,7 +1492,8 @@ impl App {
         let item = |(label, command): (&'static str, Command)| {
             // The key to let go of marks closes the menu first.
             let key = self.key_of(&command).filter(|_| command != Command::Back);
-            MenuItem { label, key, command }
+            let act = Act::Run(command);
+            MenuItem { label, key, act }
         };
         let (songs, is_one) = self.chosen(Scope::Chosen);
         if songs.is_empty() {
@@ -1302,6 +1540,13 @@ impl App {
         if self.focus == Pane::Queue || songs.iter().any(is_queued) {
             chosen.push(("Remove", Command::Remove));
         }
+        let is_place = self.focus == Pane::Index && self.at_places && self.marked.is_empty();
+        let on_disk = |scope| {
+            [
+                ("Rename", Command::Rename(scope)),
+                ("To the trash", Command::Trash(scope)),
+            ]
+        };
         let mut sections = Vec::new();
         let mut about = |name: String, kind, items: Vec<(&'static str, Command)>| {
             let items = items.into_iter().map(item).collect();
@@ -1316,13 +1561,18 @@ impl App {
                     ("Mark", Command::Mark(scope)),
                     ("Show", Command::Show(scope)),
                 ]
+                .into_iter()
+                .chain(on_disk(scope))
+                .collect::<Vec<_>>()
             };
             // A record that is chosen itself needs no second section.
             let show = Command::Show(Scope::Album);
             if is_one && self.marked.is_empty() {
                 chosen.push(("Show", show));
+                chosen.extend(on_disk(Scope::Chosen));
                 about(told(&songs), "", chosen);
             } else {
+                chosen.extend(on_disk(Scope::Chosen));
                 about(told(&songs), "", chosen);
                 let mut album = more(Scope::Album);
                 // The records show it already.
@@ -1332,6 +1582,7 @@ impl App {
             }
             about(song.album_artist.clone(), "artist", more(Scope::Artist));
         } else {
+            chosen.extend(on_disk(Scope::Chosen).into_iter().filter(|_| !is_place));
             about(told(&songs), "", chosen);
         }
         self.menu = Some(Menu {
@@ -1383,7 +1634,8 @@ impl App {
             | Command::Suspend
             | Command::Quit => return self.run(command),
             own => {
-                let row = menu.items().position(|item| item.command == *own);
+                let is_own = |item: &MenuItem| matches!(&item.act, Act::Run(command) if command == own);
+                let row = menu.items().position(is_own);
                 self.menu = None;
                 if row.is_some() {
                     return self.run(own);
@@ -1395,10 +1647,140 @@ impl App {
 
     /// Do what a row of the menu says.
     fn choose(&mut self, row: usize) -> Next {
-        let menu = self.menu.take();
-        match menu.and_then(|menu| menu.items().nth(row).map(|item| item.command.clone())) {
-            Some(command) => self.run(&command),
-            None => Next::Go,
+        let items = self.menu.take().into_iter().flat_map(|menu| menu.sections);
+        match items.flat_map(|section| section.items).nth(row).map(|item| item.act) {
+            Some(Act::Run(command)) => return self.run(&command),
+            Some(Act::Trash(songs)) => {
+                let told = format!("{} moved to the trash", told(&songs));
+                let trash = |song: &Arc<Song>| Change::Trash(song.path.clone());
+                self.change(songs.iter().map(trash).collect(), Then::Keep(told));
+            }
+            Some(Act::Close) | None => {}
+        }
+        Next::Go
+    }
+
+    // ── Files ──────────────────────────────────────────────────────────────
+
+    fn is_at_work(&mut self) -> bool {
+        if self.at_work.is_some() {
+            self.say("Files are still being written");
+        }
+        self.at_work.is_some()
+    }
+
+    /// Change files, one such piece of work at a time.
+    fn change(&mut self, changes: Vec<Change>, then: Then) {
+        let is_taken = Arc::new(AtomicBool::new(false));
+        self.at_work = Some(Work {
+            done: 0,
+            all: changes.len(),
+            then,
+            is_taken: is_taken.clone(),
+            is_late: false,
+        });
+        // Those that are still being read begin again.
+        let mut folders = self.folders();
+        let is_in = |folder: &PathBuf| changes.iter().any(|change| change.path().starts_with(folder));
+        folders.retain(|folder| self.reading.contains_key(folder) || is_in(folder));
+        self.read_folders(folders, changes, is_taken);
+    }
+
+    /// The songs whose files a command is about, each of them once, and what
+    /// they are called. A whole place is more than anyone means by it.
+    fn on_disk(&mut self, scope: Scope) -> Option<(String, Vec<Arc<Song>>)> {
+        if self.is_at_work() {
+            return None;
+        }
+        let is_place = self.focus == Pane::Index && self.at_places && self.browser.search.is_none();
+        let (mut songs, _) = self.chosen(scope);
+        let mut seen = HashSet::new();
+        songs.retain(|song| seen.insert(song.path.clone()));
+        // The library can have another copy of what plays from elsewhere.
+        if let Some(here) = self
+            .here()
+            .filter(|here| scope != Scope::Chosen && !seen.contains(&here.path))
+        {
+            songs = vec![here];
+        }
+        if songs.is_empty() || is_place && self.marked.is_empty() {
+            self.say("Choose a song or a record");
+            return None;
+        }
+        let name = match scope {
+            Scope::Artist if songs.len() == 1 => songs[0].album_artist.clone(),
+            Scope::Artist => format!("{}, {} songs", songs[0].album_artist, songs.len()),
+            Scope::Chosen | Scope::Album => told(&songs),
+        };
+        Some((name, songs))
+    }
+
+    fn rename(&mut self, scope: Scope) {
+        let Some((name, songs)) = self.on_disk(scope) else {
+            return;
+        };
+        if !songs.iter().any(|song| files::is_written(song)) {
+            return self.complain(format!("The tags of {} files cannot be edited", songs[0].format));
+        }
+        let record = self.browser.alike(&songs[0], Scope::Album);
+        let has_others = record.iter().any(|other| other.path != songs[0].path);
+        self.form = Some(Form::new(name, songs, scope, has_others));
+    }
+
+    /// Ask once more before files go.
+    fn ask_to_trash(&mut self, scope: Scope) {
+        let Some((name, songs)) = self.on_disk(scope) else {
+            return;
+        };
+        let key = |command| self.key_of(&command);
+        let items = vec![
+            MenuItem {
+                label: "Move to the trash",
+                key: key(Command::Play(Scope::Chosen)),
+                act: Act::Trash(songs),
+            },
+            MenuItem {
+                label: "Keep",
+                key: key(Command::Back),
+                act: Act::Close,
+            },
+        ];
+        self.menu = Some(Menu {
+            sections: vec![Section { name, kind: "", items }],
+            at: 0,
+            pointer: None,
+            part: self.queued_row(),
+        });
+    }
+
+    fn type_form(&mut self, key: KeyEvent) {
+        let Some(form) = &mut self.form else { return };
+        match key.code {
+            KeyCode::Enter => self.save_form(),
+            KeyCode::Esc => self.form = None,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.form = None,
+            KeyCode::Tab => form.step(1),
+            KeyCode::BackTab => form.step(-1),
+            _ => match stepped(key) {
+                Some(by) => form.step(by),
+                None => drop(form.rows[form.at].typed.key(key)),
+            },
+        }
+    }
+
+    fn save_form(&mut self) {
+        let Some(mut form) = self.form.take() else { return };
+        match form.changes() {
+            Ok(changes) if changes.is_empty() => {}
+            Ok(changes) => {
+                self.marked.retain(|song| !form.songs.contains(song));
+                self.change(changes, Then::Keep(format!("{} edited", form.name)));
+            }
+            Err((row, why)) => {
+                form.at = row;
+                self.form = Some(form);
+                self.complain(why);
+            }
         }
     }
 
@@ -1703,8 +2085,10 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
             Event::Mouse(mouse) => self.mouse(mouse),
             Event::Paste(text) => {
-                if let Some((_, typed)) = &mut self.typing {
-                    typed.push_str(&crate::text::clean(&text));
+                if let Some(form) = &mut self.form {
+                    form.rows[form.at].typed.put(&text);
+                } else if let Some((_, typed)) = &mut self.typing {
+                    typed.put(&text);
                     self.typed();
                 }
                 Next::Go
@@ -1719,6 +2103,10 @@ impl App {
             self.catch_up();
             self.settle_menu();
             return self.run_in_menu(command.as_ref());
+        }
+        if self.form.is_some() {
+            self.type_form(key);
+            return Next::Go;
         }
         if self.typing.is_some() {
             return self.type_key(key);
@@ -1752,7 +2140,7 @@ impl App {
                         self.end_search(true);
                         Next::Go
                     }
-                    Typing::Command => self.obey_typed(text),
+                    Typing::Command => self.obey_typed(text.text()),
                 };
             }
             KeyCode::Esc => {
@@ -1760,29 +2148,22 @@ impl App {
                 return Next::Go;
             }
             // An empty line closes, as in vi.
-            KeyCode::Backspace if text.is_empty() => {
+            KeyCode::Backspace if text.text().is_empty() => {
                 self.end_search(false);
                 return Next::Go;
             }
-            KeyCode::Backspace => drop(text.pop()),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.end_search(false);
                 return Next::Go;
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                text.truncate(text.trim_end().rfind(' ').map_or(0, |i| i + 1));
-            }
-            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => text.push(c),
             KeyCode::Tab if kind == Typing::Command => {
-                let row = self.choices(&text).nth(self.choice);
-                text = row.map_or(text, |row| row.line);
+                let row = self.choices(text.text()).nth(self.choice);
+                text = row.map_or(text, |row| row.line.into());
             }
-            KeyCode::Down => by = 1,
-            KeyCode::Up => by = -1,
-            KeyCode::Char('n' | 'j') if key.modifiers.contains(KeyModifiers::CONTROL) => by = 1,
-            KeyCode::Char('p' | 'k') if key.modifiers.contains(KeyModifiers::CONTROL) => by = -1,
-            _ => {}
+            _ => match stepped(key) {
+                Some(way) => by = way,
+                None => drop(text.key(key)),
+            },
         }
         if by != 0 {
             self.typing = Some((kind, text));
@@ -1798,7 +2179,7 @@ impl App {
     fn step_typing(&mut self, by: i32) {
         match &self.typing {
             Some((Typing::Command, text)) => {
-                let count = self.choices(text).count();
+                let count = self.choices(text.text()).count();
                 self.choice = browser::step(self.choice, by, count);
             }
             _ => self.step(by),
@@ -1812,13 +2193,13 @@ impl App {
 
     /// Run what was typed if it is whole, else the row of the list that the
     /// cursor is on. One that takes a word more waits for it.
-    fn obey_typed(&mut self, text: String) -> Next {
-        let row = self.choices(&text).nth(self.choice);
+    fn obey_typed(&mut self, text: &str) -> Next {
+        let row = self.choices(text).nth(self.choice);
         let typed: Result<Command, String> = text.parse();
         let command = match (typed, row) {
             (Ok(command), _) if self.choice == 0 => command,
             (_, Some(row)) if row.example.is_some() => {
-                self.typing = Some((Typing::Command, row.line));
+                self.typing = Some((Typing::Command, row.line.into()));
                 self.choice = 0;
                 return Next::Go;
             }
@@ -1863,9 +2244,13 @@ impl App {
     fn typed(&mut self) {
         self.choice = 0;
         if let Some((Typing::Search, text)) = &self.typing
-            && self.browser.search.as_ref().is_none_or(|search| search.text() != text)
+            && self
+                .browser
+                .search
+                .as_ref()
+                .is_none_or(|search| search.text() != text.text())
         {
-            self.browser.look_for(text);
+            self.browser.look_for(text.text());
         }
     }
 
@@ -1892,12 +2277,23 @@ impl App {
                 }
             };
         }
+        if let Some(form) = &mut self.form {
+            if let (MouseEventKind::Down(MouseButton::Left), Some((_, Hit::Item(row)))) = (mouse.kind, hit) {
+                match row.checked_sub(form.rows.len()) {
+                    None => form.at = row,
+                    Some(0) => self.save_form(),
+                    Some(_) => self.form = None,
+                }
+            }
+            return Next::Go;
+        }
         if matches!(self.typing, Some((Typing::Command, _))) {
             match (mouse.kind, hit) {
                 (MouseEventKind::Down(MouseButton::Left), Some((_, Hit::Choice(row)))) => {
-                    let row = self.typing.take().and_then(|(_, text)| self.choices(&text).nth(row));
+                    let typed = self.typing.take();
+                    let row = typed.and_then(|(_, text)| self.choices(text.text()).nth(row));
                     self.choice = 0;
-                    return row.map_or(Next::Go, |row| self.obey_typed(row.line));
+                    return row.map_or(Next::Go, |row| self.obey_typed(&row.line));
                 }
                 (MouseEventKind::Down(_), _) => self.typing = None,
                 (MouseEventKind::ScrollDown, _) => self.step_typing(3),
@@ -2042,6 +2438,8 @@ impl App {
             | Command::Show(_)
             | Command::Menu
             | Command::Undo
+            | Command::Rename(_)
+            | Command::Trash(_)
             | Command::Locate
             | Command::Song
             | Command::Pane(_) => Some(top),
@@ -2107,6 +2505,8 @@ impl App {
             Command::Show(scope) => self.show(*scope),
             Command::Menu => self.open_menu(),
             Command::Undo => self.undo(),
+            Command::Rename(scope) => self.rename(*scope),
+            Command::Trash(scope) => self.ask_to_trash(*scope),
             Command::Locate => self.locate(),
             Command::Song => self.turn_song(),
             Command::Pause => self.pause(),
@@ -2122,10 +2522,10 @@ impl App {
             Command::Search => {
                 self.show_pane(Pane::Records);
                 self.browser.look_for("");
-                self.typing = Some((Typing::Search, String::new()));
+                self.typing = Some((Typing::Search, Typed::default()));
             }
             Command::Prompt => {
-                self.typing = Some((Typing::Command, String::new()));
+                self.typing = Some((Typing::Command, Typed::default()));
                 self.choice = 0;
             }
             Command::Help => self.help = Some(0),
@@ -2153,7 +2553,7 @@ impl App {
             }
             Command::Rescan => {}
             Command::Suspend => return Next::Suspend,
-            Command::Quit => return Next::Quit,
+            Command::Quit => return self.leave(),
         }
         Next::Go
     }
@@ -2167,6 +2567,18 @@ impl App {
         self.message
             .as_ref()
             .map(|m| MESSAGE_FOR.saturating_sub(m.since.elapsed()))
+    }
+}
+
+/// Which way a key goes in the rows that belong to a line while it is typed.
+fn stepped(key: KeyEvent) -> Option<i32> {
+    let is_held = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Down => Some(1),
+        KeyCode::Up => Some(-1),
+        KeyCode::Char('n' | 'j') if is_held => Some(1),
+        KeyCode::Char('p' | 'k') if is_held => Some(-1),
+        _ => None,
     }
 }
 

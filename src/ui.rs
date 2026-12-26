@@ -4,6 +4,7 @@
 mod about;
 mod canvas;
 mod commands;
+mod form;
 mod help;
 mod index;
 mod letters;
@@ -34,7 +35,8 @@ use crate::layout::{Pane, Spot};
 use crate::library::Song;
 use crate::queue::Queue;
 use crate::term::Session;
-use crate::text::{clock, width};
+use crate::text::{clock, fit, width};
+use crate::typed::Typed;
 use canvas::{Canvas, Cells};
 use lines::Lines;
 
@@ -206,9 +208,10 @@ fn stands_in(app: &App) -> Option<Rect> {
 
 /// What is typed above the list that goes with it, with the cursor behind it.
 /// Tells what is left of the area.
-fn asked(c: &mut Canvas, area: Rect, sign: &'static str, text: &str, count: String) -> Rect {
-    let list = looked_for(c, area, sign, text, count);
-    let after = area.x + canvas::PAD + 1 + width(typed(text, room_to_type(area))) as u16;
+fn asked(c: &mut Canvas, area: Rect, sign: &'static str, typed: &Typed, count: String) -> Rect {
+    let (shown, before) = typed.seen(room_to_type(area));
+    let list = looked_for(c, area, sign, shown, count);
+    let after = area.x + canvas::PAD + 1 + before as u16;
     let y = if c.is_framed { area.y.saturating_sub(1) } else { area.y };
     c.f.set_cursor_position((after.min(area.right().saturating_sub(1)), y));
     list
@@ -216,7 +219,7 @@ fn asked(c: &mut Canvas, area: Rect, sign: &'static str, text: &str, count: Stri
 
 /// The same once nothing is typed any more.
 fn looked_for(c: &mut Canvas, area: Rect, sign: &'static str, text: &str, count: String) -> Rect {
-    let shown = typed(text, room_to_type(area)).to_string();
+    let shown = fit(text, room_to_type(area));
     let words = vec![
         Span::styled(sign, c.colors.quiet),
         Span::styled(shown, bold(c.colors.bright)),
@@ -453,6 +456,7 @@ impl Screen {
             None => {}
         }
         menu::draw(&mut canvas, app, area);
+        form::draw(&mut canvas, app, area);
         // The colour of the next record, before it plays.
         let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
         wants.extend(next.map(|song| Want { cut, ..Want::own(song) }));
@@ -530,6 +534,10 @@ fn line(c: &mut Canvas, app: &App, area: Rect) {
         );
         return;
     }
+    if let Some(work) = &app.at_work {
+        let told = format!("Writing {} of {}", work.done, counted(work.all, "file"));
+        return c.text(at, y, &told, c.colors.quiet);
+    }
     let (read, all) = app.reading.values().fold((0, 0), |sum, (r, a)| (sum.0 + r, sum.1 + a));
     if !app.reading.is_empty() && read > 0 {
         c.text(
@@ -544,22 +552,13 @@ fn line(c: &mut Canvas, app: &App, area: Rect) {
     }
 }
 
-/// The end of a text that is typed, which is where the typing happens.
-fn typed(text: &str, room: usize) -> &str {
-    let mut shown = text;
-    while width(shown) > room {
-        shown = shown.split_at(shown.chars().next().map_or(0, char::len_utf8)).1;
-    }
-    shown
-}
-
-fn typing(c: &mut Canvas, kind: Typing, text: &str, area: Rect) {
+fn typing(c: &mut Canvas, kind: Typing, typed: &Typed, area: Rect) {
     let sign = match kind {
         Typing::Search => "/",
         Typing::Command => ":",
     };
-    let shown = typed(text, usize::from(area.width).saturating_sub(2));
-    let x = (1 + width(shown) as u16).min(area.width.saturating_sub(1));
+    let (shown, before) = typed.seen(usize::from(area.width).saturating_sub(2));
+    let x = (1 + before as u16).min(area.width.saturating_sub(1));
     let line = Line::from_iter([
         Span::styled(sign, c.colors.quiet),
         Span::styled(shown.to_string(), c.colors.bright),
@@ -597,13 +596,5 @@ mod tests {
         assert_eq!(blend(black, warm, 0.5), Color::Rgb(100, 50, 25));
         assert_eq!(blend(black, Color::Blue, 0.4), black);
         assert_eq!(blend(Color::Reset, warm, 0.6), warm);
-    }
-
-    #[test]
-    fn a_long_text_shows_where_it_is_typed() {
-        assert_eq!(
-            (typed("abcdef", 3), typed("ab", 3), typed("デス", 3)),
-            ("def", "ab", "ス")
-        );
     }
 }

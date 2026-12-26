@@ -4,10 +4,10 @@
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
-use super::bold;
 use super::canvas::{Canvas, Cells, PAD};
+use super::{bold, stands_in};
 use crate::app::{App, Hit, Menu, MenuItem};
-use crate::text::{fit, width};
+use crate::text::{fit_counted, width};
 
 const WIDTH: u16 = 36;
 /// Cells of a row from which its parts stand side by side.
@@ -17,12 +17,6 @@ const SIDE: u16 = PAD + 1;
 
 pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     let Some(menu) = &app.menu else { return };
-    let (row, name) = app
-        .row
-        .unwrap_or((Rect::new(window.x, window.y, 0, 0), window.x + SIDE));
-    c.step_back(&app.placed, None, Some(row));
-    let pane = app.placed.lists().find(|spot| spot.pane == app.focus);
-    let pane = pane.filter(|spot| spot.is_framed).map(|spot| spot.area);
     let mut first = 0;
     let mut sections = Vec::new();
     for section in &menu.sections {
@@ -38,23 +32,10 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
         .max()
         .unwrap_or(0) as u16
         + 2;
-    if let Some(pane) = pane.filter(|_| row.width >= WIDE)
-        && let Some(y) = beside(high, row, pane)
-    {
-        let parts = c.open_band(pane, row.x, (y, high), sections.len() as u16);
+    let anchor = Anchor::of(c, app, window);
+    if let Some(parts) = anchor.band(c, high, sections.len() as u16) {
         for (part, (first, section)) in parts.into_iter().zip(sections) {
-            let text = Cells::of(part).within(PAD - 1, PAD - 1);
-            let taken = if section.kind.is_empty() {
-                2
-            } else {
-                width(section.kind) + 4
-            };
-            let name = fit(&section.name, usize::from(text.width).saturating_sub(taken));
-            let mut told = vec![Span::raw(" "), Span::styled(name, bold(c.colors.text)), Span::raw(" ")];
-            if !section.kind.is_empty() {
-                told.push(Span::styled(format!(" {} ", section.kind), c.colors.quiet));
-            }
-            c.line(text, i32::from(y), told.into());
+            title(c, part, &section.name, section.kind);
             let labels = section.items.iter().map(|item| width(item.label));
             let keys = labels.max().unwrap_or(0) as u16 + 3;
             for (i, item) in section.items.iter().enumerate() {
@@ -87,20 +68,10 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     }
     // The last of them ends with the box.
     rows.pop();
-    let area = place(rows.len() as u16 + 2, row, menu.pointer.unwrap_or(name), window);
-    // In a narrow list nothing would be left beside it but the ends of names.
-    let area = match pane.filter(|pane| pane.width < WIDTH * 2) {
-        Some(pane) => c
-            .open_band(pane, pane.x, (area.y, area.height), 1)
-            .pop()
-            .unwrap_or_default(),
-        None => c.open_box(area, ""),
-    };
+    let area = anchor.open(c, rows.len() as u16 + 2, menu.pointer);
     let is_at = |row: &Row| matches!(row, Row::Item(i, _) if *i == menu.at);
     let at = rows.iter().position(is_at).unwrap_or(0);
-    // In a low window the row under the cursor stays in sight.
-    let hidden = rows.len().saturating_sub(area.height.into());
-    let top = (at + 2).saturating_sub(area.height.into()).min(hidden);
+    let top = first_seen(at, rows.len(), area.height);
     let whole = Cells::of(area);
     let text = whole.within(PAD, PAD);
     for (y, row) in (i32::from(area.y)..area.bottom().into()).zip(&rows[top..]) {
@@ -118,6 +89,79 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
             }
         }
     }
+}
+
+/// Where something opens that belongs to the row under the cursor.
+pub struct Anchor {
+    window: Rect,
+    row: Rect,
+    /// Where the name in the row begins.
+    name: u16,
+    /// The list that the row is in, if there are lines around it.
+    pane: Option<Rect>,
+    /// Another one with some room.
+    other: Option<Rect>,
+}
+
+impl Anchor {
+    /// The row under the cursor. All the rest steps back behind it.
+    pub fn of(c: &mut Canvas, app: &App, window: Rect) -> Self {
+        let (row, name) = app
+            .row
+            .unwrap_or((Rect::new(window.x, window.y, 0, 0), window.x + SIDE));
+        c.step_back(&app.placed, None, Some(row));
+        let pane = app.placed.lists().find(|spot| spot.pane == app.focus);
+        let pane = pane.filter(|spot| spot.is_framed).map(|spot| spot.area);
+        Anchor {
+            window,
+            row,
+            name,
+            pane,
+            other: stands_in(app).filter(|other| pane.is_some_and(|pane| pane != *other)),
+        }
+    }
+
+    /// Open a band next to it, from line to line of the list, in several parts,
+    /// or where that is too low, in the place of another list. None where both
+    /// have too little room.
+    pub fn band(&self, c: &mut Canvas, high: u16, parts: u16) -> Option<Vec<Rect>> {
+        let pane = self.pane.filter(|_| self.row.width >= WIDE)?;
+        if let Some(y) = beside(high, self.row, pane) {
+            return Some(c.open_band(pane, self.row.x, (y, high), parts));
+        }
+        let has_room = |other: &Rect| other.width >= WIDE && other.height + 2 >= high;
+        let other = self.other.filter(has_room)?;
+        Some(c.open_band(other, other.x, (other.y - 1, high), parts))
+    }
+
+    /// Open a narrow box below or above it, or where the mouse points.
+    pub fn open(&self, c: &mut Canvas, high: u16, pointer: Option<u16>) -> Rect {
+        let area = place(high, self.row, pointer.unwrap_or(self.name), self.window);
+        // In a narrow list nothing would be left beside it but the ends of names.
+        match self.pane.filter(|pane| pane.width < WIDTH * 2) {
+            Some(pane) => { c.open_band(pane, pane.x, (area.y, area.height), 1).pop() }.unwrap_or_default(),
+            None => c.open_box(area, ""),
+        }
+    }
+}
+
+/// The first row to show of so many. In a low window the one under the cursor
+/// stays in sight, with one more below it.
+pub fn first_seen(at: usize, rows: usize, height: u16) -> usize {
+    let height = usize::from(height);
+    (at + 2).saturating_sub(height.max(2)).min(rows.saturating_sub(height))
+}
+
+/// What a part is about, in the line above it.
+pub fn title(c: &mut Canvas, part: Rect, name: &str, kind: &str) {
+    let text = Cells::of(part).within(PAD - 1, PAD - 1);
+    let taken = if kind.is_empty() { 2 } else { width(kind) + 4 };
+    let name = fit_counted(name, usize::from(text.width).saturating_sub(taken));
+    let mut told = vec![Span::raw(" "), Span::styled(name, bold(c.colors.text)), Span::raw(" ")];
+    if !kind.is_empty() {
+        told.push(Span::styled(format!(" {kind} "), c.colors.quiet));
+    }
+    c.line(text, i32::from(part.y) - 1, told.into());
 }
 
 enum Row<'a> {

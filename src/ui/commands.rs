@@ -8,6 +8,7 @@ use super::{asked, bold};
 use crate::app::{App, Hit};
 use crate::prompt::{Choice, choices};
 use crate::text::{fold, found, width};
+use crate::typed::Typed;
 
 /// Cells for the command as it is typed, and for its key.
 const LINE: u16 = 18;
@@ -21,10 +22,10 @@ enum Row {
     Free,
 }
 
-pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &str) {
+pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
     let mut rows = Vec::new();
     let mut count = 0;
-    for (name, choices) in choices(app, typed) {
+    for (name, choices) in choices(app, typed.text()) {
         if !name.is_empty() {
             rows.extend([Row::Free, Row::Name(name)]);
         }
@@ -48,7 +49,7 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &str) {
     let whole = Cells::of(area).within(1, 1);
     let mut text = whole.within(PAD - 1, PAD - 1);
     text.width = text.width.min(MOST);
-    let words: Vec<String> = fold(typed).split_whitespace().map(String::from).collect();
+    let words: Vec<String> = fold(typed.text()).split_whitespace().map(String::from).collect();
     for (y, row) in (i32::from(area.y)..area.bottom().into()).zip(&rows[top..]) {
         let (i, choice) = match row {
             Row::Free => continue,

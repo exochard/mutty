@@ -35,7 +35,9 @@ mutty --check
 | `a` `A` | add to the queue, or play next |
 | `x` | everything you can do with a song, its record and its artist, side by side |
 | `v` `V` | mark a song, or a whole record |
-| `u` | undo the last change to the queue |
+| `u` | undo the last change, to the queue or to your files |
+| `e` | give a song another title, artist, album, number, date or genre |
+| `D` | put its file in the trash |
 | `s` `r` | shuffle, repeat |
 | `b` | put the index away, or back |
 | `N` | the notes of the song as they come |
@@ -45,6 +47,8 @@ mutty --check
 The list behind `:` gets shorter as you type. `Enter` runs the row under the cursor, the arrows move it, and words like `silence` find the command too. What takes a word waits for it: `:seek 1:30`, `:theme nord`. The same words are what you bind keys to.
 
 Songs you add come right after the one that plays, before the rest of the list, and carry `+1`, `+2` in the queue and in their record. They stay when you start another record.
+
+`e` and `D` are about whatever the cursor is on: a song, a whole record in the index, or all that you have marked. `:rename artist` gives an artist another name on all their records in the open place. mutty changes the tags inside Opus, Vorbis, FLAC and MP3 files; the names of the files stay. Only what you edit is written. Covers, other tags and the sound keep every byte they had, and the new file takes the place of the old one only after it has been read again. The trash is that of your desktop, on the disk that the song is on.
 
 The mouse works too: a click chooses a song or a record, a double click plays it, the right button opens the menu, a click on the wave goes to that moment, and one on the cover opens the screen of the song.
 

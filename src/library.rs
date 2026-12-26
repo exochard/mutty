@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, DirEntry, Metadata};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -97,6 +97,16 @@ impl Date {
         let (month, rest) = part(&text[4..], 12).unwrap_or_default();
         let (day, _) = part(rest, 31).unwrap_or_default();
         Some(Date { year, month, day })
+    }
+
+    /// As tags have it: "2008-05-05", or "2008" when no more is known.
+    pub fn written(self) -> String {
+        let Date { year, month, day } = self;
+        match (month, day) {
+            (0, _) => format!("{year:04}"),
+            (_, 0) => format!("{year:04}-{month:02}"),
+            _ => format!("{year:04}-{month:02}-{day:02}"),
+        }
     }
 }
 
@@ -316,6 +326,27 @@ impl Scanner {
         Ok(())
     }
 
+    /// Read again what mutty itself has changed, so that nothing shows as it was
+    /// until the folder is read.
+    pub fn amend(&self, changed: &[PathBuf]) -> Result<()> {
+        let (is_disk, mut known) = self.remembered();
+        let ours: Vec<&PathBuf> = changed.iter().filter(|path| path.starts_with(&self.folder)).collect();
+        // Without anything kept all of it is read anyway.
+        if known.is_empty() || ours.is_empty() {
+            return Ok(());
+        }
+        for path in ours {
+            known.remove(path);
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && let Some(song) = read_song(path, &self.folder)
+            {
+                let (changed, size, song) = (meta.ctime(), meta.size(), Arc::new(song));
+                known.insert(path.clone(), Cached { changed, size, song });
+            }
+        }
+        self.remember(is_disk, &known.into_values().collect::<Vec<_>>())
+    }
+
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -508,7 +539,32 @@ pub fn read_song(path: &Path, within: &Path) -> Option<Song> {
         let size = read.ok()?.len();
         return Some(Song { size, ..place });
     };
-    let tag = file.primary_tag().or_else(|| file.first_tag());
+    let size = path.metadata().map_or(0, |m| m.len());
+    Some(Song {
+        size,
+        ..song(&file, place)
+    })
+}
+
+/// The same for a file that is in memory, and whether its date is that of the
+/// first release. `None` when it cannot be read.
+pub fn read_bytes(place: Song, bytes: &[u8]) -> Option<(Song, bool)> {
+    let options = ParseOptions::new().read_cover_art(false);
+    let read = || {
+        let file = Probe::new(Cursor::new(bytes)).options(options).guess_file_type();
+        file.ok()?.read().ok()
+    };
+    let file = contain(read)??;
+    let is_first = main_tag(&file).is_some_and(has_first_date);
+    Some((song(&file, place), is_first))
+}
+
+fn main_tag(file: &TaggedFile) -> Option<&Tag> {
+    file.primary_tag().or_else(|| file.first_tag())
+}
+
+fn song(file: &TaggedFile, place: Song) -> Song {
+    let tag = main_tag(file);
     let text = |key: ItemKey| tag.and_then(|t| t.get_string(key)).map(clean).filter(|s| !s.is_empty());
     let (artist, album_artist) = (text(ItemKey::TrackArtist), text(ItemKey::AlbumArtist));
     let (artist, album_artist) = (artist.clone().or(album_artist.clone()), album_artist.or(artist));
@@ -517,7 +573,7 @@ pub fn read_song(path: &Path, within: &Path) -> Option<Song> {
     let no = tag.and_then(Tag::track).map_or(place.no, |no| number(Some(no)));
     let sound = file.properties();
     let title = text(ItemKey::TrackTitle).map(|title| bare_title(&title, &artist, &album, no).to_string());
-    Some(Song {
+    Song {
         title: title.unwrap_or(place.title),
         album_artist: album_artist.unwrap_or_else(|| artist.clone()),
         artist,
@@ -530,9 +586,21 @@ pub fn read_song(path: &Path, within: &Path) -> Option<Song> {
         format: format(file.file_type()).to_string(),
         kbps: sound.audio_bitrate().or(sound.overall_bitrate()).unwrap_or(0),
         hertz: sound.sample_rate().unwrap_or(0),
-        size: path.metadata().map_or(0, |m| m.len()),
+        size: 0,
         path: place.path,
-    })
+    }
+}
+
+/// A song by itself, as when it was named on the command line. One that cannot
+/// be read goes by its place.
+pub fn read_alone(file: &Path) -> Song {
+    let within = above(file);
+    read_song(file, within).unwrap_or_else(|| by_place(file, within))
+}
+
+/// Where the music begins for a file of which that is not known.
+fn above(file: &Path) -> &Path {
+    file.ancestors().nth(2).unwrap_or(file)
 }
 
 fn format(kind: FileType) -> &'static str {
@@ -553,12 +621,15 @@ fn format(kind: FileType) -> &'static str {
     }
 }
 
+/// Who a song is by when nothing says it.
+pub const UNKNOWN: &str = "Unknown artist";
+
 /// What a file's place says about it: "Artist/Album/07 - Title.opus".
 pub fn by_place(path: &Path, within: &Path) -> Song {
     let mut above = path.ancestors().skip(1).take_while(|folder| *folder != within);
     let mut name = || Some(clean(&above.next()?.file_name()?.to_string_lossy()));
     let album = name().unwrap_or_default();
-    let artist = name().unwrap_or_else(|| "Unknown artist".to_string());
+    let artist = name().unwrap_or_else(|| UNKNOWN.to_string());
     let stem = clean(&path.file_stem().unwrap_or_default().to_string_lossy());
     let (no, title) = numbered(&stem);
     Song {
@@ -616,6 +687,17 @@ fn number(n: Option<u32>) -> u16 {
 /// its date; the release, where it is known, stands among the notes.
 fn date(tag: &Tag) -> Option<Date> {
     let text = |key: ItemKey| tag.get_string(key);
+    let (released, is_upload) = noted(tag);
+    let tagged = text(ItemKey::RecordingDate)
+        .or_else(|| text(ItemKey::Year))
+        .filter(|_| !is_upload);
+    let dates = [text(ItemKey::OriginalReleaseDate), released, tagged];
+    dates.into_iter().flatten().find_map(Date::parse)
+}
+
+/// What the notes of yt-dlp tell: the release, and whether the date is that of
+/// the upload.
+fn noted(tag: &Tag) -> (Option<&str>, bool) {
     let notes = || {
         tag.get_strings(ItemKey::Comment)
             .chain(tag.get_strings(ItemKey::Description))
@@ -625,12 +707,13 @@ fn date(tag: &Tag) -> Option<Date> {
         .find_map(|line| line.strip_prefix("Released on: "))
         // Written so when only the year is known.
         .map(|day| day.strip_suffix("-01-01").unwrap_or(day));
-    let is_upload = notes().any(|note| note.contains("youtube.com/watch"));
-    let tagged = text(ItemKey::RecordingDate)
-        .or_else(|| text(ItemKey::Year))
-        .filter(|_| !is_upload);
-    let dates = [text(ItemKey::OriginalReleaseDate), released, tagged];
-    dates.into_iter().flatten().find_map(Date::parse)
+    (released, notes().any(|note| note.contains("youtube.com/watch")))
+}
+
+/// Whether `date` goes by the first release, or would if there was one.
+fn has_first_date(tag: &Tag) -> bool {
+    let (released, is_upload) = noted(tag);
+    tag.get(ItemKey::OriginalReleaseDate).is_some() || released.is_some() || is_upload
 }
 
 #[cfg(test)]
@@ -662,6 +745,11 @@ mod tests {
         assert_eq!(told("1973"), "1973");
         assert_eq!(told("1973-00-00"), "1973");
         assert_eq!(told("1973, remastered"), "1973");
+        let written = |text: &str| Date::parse(text).unwrap().written();
+        assert_eq!(
+            ["20080505", "1981-09", "1973-00-00"].map(written),
+            ["2008-05-05", "1981-09", "1973"]
+        );
         assert_eq!(told("May 1973"), "");
         assert_eq!(told("197é"), "");
         assert_eq!(told("1973é"), "1973");

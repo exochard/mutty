@@ -352,6 +352,15 @@ impl Queue {
         gone.iter().map(|entry| places[&entry.id]).collect()
     }
 
+    /// Let go of songs whose files are gone, wherever they are. The one that is
+    /// on stays until another is.
+    pub fn forget(&mut self, gone: &HashSet<&Path>) {
+        let on = self.at.map(|at| self.entries[at].id);
+        self.change()
+            .retain(|entry| Some(entry.id) == on || !gone.contains(entry.song.path.as_path()));
+        self.at = on.and_then(|id| self.place(id));
+    }
+
     /// Take out the entries of these songs from a place on, where one may go.
     fn extract(&mut self, from: usize, songs: &[Arc<Song>], may_go: impl Fn(&Entry) -> bool) -> Vec<Entry> {
         let paths: HashSet<&Path> = songs.iter().map(|song| song.path.as_path()).collect();
@@ -542,6 +551,18 @@ mod tests {
         };
         renew(&mut q, named("Lantern", 9.0));
         assert_eq!(q.current().unwrap().title, "Lantern");
+    }
+
+    #[test]
+    fn a_song_that_is_gone_goes_from_everywhere_but_the_place_that_is_on() {
+        let mut q = queue(5, 2);
+        q.add([song(1)], false, false);
+        let gone = [song(1), song(2)];
+        q.forget(&gone.iter().map(|song| song.path.as_path()).collect());
+        assert_eq!((order(&q), q.current().unwrap().no), (vec![0, 2, 3, 4], 2));
+        q.jump(2);
+        q.forget(&gone.iter().map(|song| song.path.as_path()).collect());
+        assert_eq!((order(&q), q.current().unwrap().no), (vec![0, 3, 4], 3));
     }
 
     #[test]

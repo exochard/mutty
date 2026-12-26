@@ -9,6 +9,8 @@ mod cover;
 mod desktop;
 mod dots;
 mod engine;
+mod files;
+mod form;
 mod gallery;
 mod layout;
 mod library;
@@ -17,9 +19,11 @@ mod notes;
 mod prompt;
 mod queue;
 mod resume;
+mod tags;
 mod template;
 mod term;
 mod text;
+mod typed;
 mod ui;
 
 use std::io::stdout;
@@ -41,7 +45,6 @@ use config::Source;
 use dots::Way;
 use engine::Engine;
 use gallery::Gallery;
-use library::Song;
 
 const HELP: &str = "\
 mutty plays music in the terminal.
@@ -183,16 +186,11 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     if start.files.is_empty() {
         app.resume();
     } else {
-        app.play_songs(start.files.iter().map(|f| song(f).into()).collect(), 0);
+        app.play_songs(start.files.iter().map(|f| library::read_alone(f).into()).collect(), 0);
     }
     let shown = show(&mut app, screen, &session, &rx);
+    app.finish();
     shown.and(app.keep_stand(true))
-}
-
-/// A file named on the command line, which stands for itself when unreadable.
-fn song(file: &Path) -> Song {
-    let within = file.ancestors().nth(2).unwrap_or(file);
-    library::read_song(file, within).unwrap_or_else(|| library::by_place(file, within))
 }
 
 /// Draw, wait for something to happen, repeat.

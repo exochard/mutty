@@ -1,5 +1,8 @@
 //! Display text: untrusted strings cleaned for the terminal, widths and times.
 
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
 use unicode_width::UnicodeWidthStr;
 
 /// Remove control characters (including ESC) so a tag cannot drive the
@@ -44,6 +47,14 @@ pub fn fit(s: &str, max: usize) -> String {
     out
 }
 
+/// The same for a name that can end with a count, as in "Tides, 12 songs", which
+/// stays.
+pub fn fit_counted(name: &str, max: usize) -> String {
+    let at = name.rfind(", ").filter(|_| name.ends_with(" songs"));
+    let (name, count) = name.split_at(at.unwrap_or(name.len()));
+    fit(name, max.saturating_sub(width(count))) + count
+}
+
 /// A path cut to at most `max` columns: the first folders go, the name stays.
 pub fn fit_path(path: &str, max: usize) -> String {
     if width(path) <= max {
@@ -54,6 +65,21 @@ pub fn fit_path(path: &str, max: usize) -> String {
         Some(end) => format!("…{end}"),
         None => fit(path.rsplit('/').next().unwrap_or(path), max),
     }
+}
+
+/// A path as in an address, with everything written out that means something
+/// there.
+pub fn quoted(path: &Path) -> String {
+    let mut quoted = String::new();
+    for byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
+                quoted.push(char::from(*byte))
+            }
+            _ => quoted.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    quoted
 }
 
 /// 75 -> "1:15", 3725 -> "1:02:05".
@@ -143,6 +169,8 @@ mod tests {
         assert_eq!(fit_path("/music/Air/01 Run.flac", 22), "/music/Air/01 Run.flac");
         assert_eq!(fit_path("/music/Air/01 Run.flac", 21), "…/Air/01 Run.flac");
         assert_eq!(fit_path("/music/Air/01 Run.flac", 12), "01 Run.flac");
+        assert_eq!(fit_counted("Moon Safari, 10 songs", 18), "Moon Sa…, 10 songs");
+        assert_eq!(fit_counted("Tomorrow, and the day after", 9), "Tomorrow…");
         // A sign that follows makes the heart two cells wide.
         for room in 0..9 {
             assert!(

@@ -80,6 +80,10 @@ pub enum Command {
     Show(Scope),
     Menu,
     Undo,
+    /// Type what the songs are called anew.
+    Rename(Scope),
+    /// Ask whether to put their files in the trash.
+    Trash(Scope),
     Locate,
     /// Open the screen of the song that plays, or close it.
     Song,
@@ -136,6 +140,8 @@ impl Command {
             Command::Show(scope) => of("show", scope),
             Command::Menu => "menu".into(),
             Command::Undo => "undo".into(),
+            Command::Rename(scope) => of("rename", scope),
+            Command::Trash(scope) => of("to the trash", scope),
             Command::Search => "search".into(),
             Command::Locate => "playing song".into(),
             Command::Song => "song screen".into(),
@@ -278,6 +284,23 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
         ],
     ),
     (
+        "Files",
+        &[
+            spec("rename", &[], "edit its title, artist, album, number, date", |c| {
+                matches!(c, Command::Rename(Scope::Chosen))
+            }),
+            spec("rename", ALIKE, "edit its {} in all its songs", |c| {
+                matches!(c, Command::Rename(Scope::Album | Scope::Artist))
+            }),
+            spec("trash", &[], "put its file in the trash; undo brings it back", |c| {
+                matches!(c, Command::Trash(Scope::Chosen))
+            }),
+            spec("trash", ALIKE, "put every file of its {} in the trash", |c| {
+                matches!(c, Command::Trash(Scope::Album | Scope::Artist))
+            }),
+        ],
+    ),
+    (
         "mutty",
         &[
             spec("menu", &[], "all that can be done with it", |c| {
@@ -398,6 +421,8 @@ impl FromStr for Command {
             ["menu"] => Some(Command::Menu),
             ["undo"] => Some(Command::Undo),
             ["remove"] => Some(Command::Remove),
+            ["rename", ref of @ ..] => scope(of).map(Command::Rename),
+            ["trash", ref of @ ..] => scope(of).map(Command::Trash),
             ["clear"] => Some(Command::Clear),
             ["move", to] => up_or_down(to).map(Command::Move),
             ["search"] => Some(Command::Search),

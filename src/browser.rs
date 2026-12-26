@@ -1,7 +1,7 @@
 //! Finding a way through the songs: a place they come from, its records one
 //! after the other, and a search through all of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -146,9 +146,14 @@ impl Browser {
         })
     }
 
-    /// Show another library and keep the cursor on its song.
+    /// Show another library and keep the cursors on their songs, or on what came
+    /// after one that is gone.
     pub fn set_library(&mut self, library: Library) {
-        let kept = self.kept();
+        let there: HashSet<&Path> = library.0.iter().map(|l| l.song.path.as_path()).collect();
+        let is_there = |song: &&Arc<Song>| there.contains(song.path.as_path());
+        let near = (self.at..self.shown.len()).chain((0..self.at).rev());
+        let near = near.filter_map(|at| self.song(at)).find(is_there);
+        let kept = [near.map(|song| song.path.clone()), self.kept()[1].take()];
         self.samples = library.samples();
         self.library = library;
         for row in &mut self.places {
@@ -202,7 +207,8 @@ impl Browser {
         if let Some(before) = self.search.take() {
             let mut search = self.search_for(&before.text);
             let is_kept = |at: &usize| self.song(*at).map(|song| &song.path) == found.as_ref();
-            search.at = search.found.iter().position(is_kept).unwrap_or(0);
+            let there = || before.at.min(search.found.len().saturating_sub(1));
+            search.at = search.found.iter().position(is_kept).unwrap_or_else(there);
             self.search = Some(search);
         }
     }
@@ -407,6 +413,29 @@ mod tests {
         assert_eq!((b.selected().unwrap().title.as_str(), b.at()), ("t1", 2));
         let search = b.search.as_ref().unwrap();
         assert_eq!((search.found.len(), search.hit()), (3, Some(2)));
+    }
+
+    #[test]
+    fn a_song_that_goes_leaves_the_cursor_to_the_next() {
+        let mut b = browser(&[
+            ("a", "m", "one"),
+            ("a", "m", "one"),
+            ("a", "n", "two"),
+            ("a", "o", "six"),
+        ]);
+        let go = |b: &mut Browser, title: &str| {
+            let left = b.library.0.iter().filter(|l| l.song.title != title);
+            b.set_library(Library::new(left.map(|l| l.song.clone()).collect::<Vec<_>>()));
+            b.selected().map(|song| song.title.clone())
+        };
+        b.go_to(1);
+        b.look_for("t");
+        b.search.as_mut().unwrap().at = 1;
+        assert_eq!(go(&mut b, "t1").as_deref(), Some("t2"));
+        assert_eq!(b.search.as_ref().unwrap().at, 1);
+        b.go_to(2);
+        assert_eq!(go(&mut b, "t3").as_deref(), Some("t2"));
+        assert_eq!((go(&mut b, "t2").as_deref(), go(&mut b, "t0")), (Some("t0"), None));
     }
 
     #[test]

@@ -362,8 +362,8 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         width: text.width + 2,
     };
     let count = counted(search.found.len(), "song");
-    let list = match app.typing {
-        Some((Typing::Search, _)) => asked(c, area, "/", search.text(), count),
+    let list = match &app.typing {
+        Some((Typing::Search, typed)) => asked(c, area, "/", typed, count),
         _ => looked_for(c, area, "/", search.text(), count),
     };
 

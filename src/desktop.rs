@@ -2,10 +2,8 @@
 //! where a player is found by the name MPRIS gives it, and are told what plays.
 
 use std::collections::HashMap;
-use std::fmt::Write;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,6 +19,7 @@ use crate::config;
 use crate::cover;
 use crate::library::Song;
 use crate::queue::Repeat;
+use crate::text::quoted;
 
 const NAME: &str = "org.mpris.MediaPlayer2.mutty";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -266,18 +265,8 @@ fn track(entry: Option<u32>) -> ObjectPath<'static> {
     ObjectPath::try_from(path).expect("letters and numbers between slashes")
 }
 
-/// A file as an address, with everything written out that means something there.
 fn address(file: &Path) -> String {
-    let mut address = String::from("file://");
-    for byte in file.as_os_str().as_bytes() {
-        match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
-                address.push(char::from(*byte))
-            }
-            _ => drop(write!(address, "%{byte:02X}")),
-        }
-    }
-    address
+    format!("file://{}", quoted(file))
 }
 
 fn serve(news: &Receiver<News>, mut covers: Covers, ask: Ask) -> zbus::Result<()> {

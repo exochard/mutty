@@ -889,6 +889,7 @@ dependencies = [
  "postcard",
  "ratatui",
  "realfft",
+ "rustix",
  "serde",
  "signal-hook 0.4.6",
  "toml",
