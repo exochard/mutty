@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT AND OFL-1.1"
-description = "A music player for the terminal"
+description = "A music player for the Linux terminal that takes its colours from the cover of the current song"
+repository = "https://github.com/exochard/mutty"
+keywords = ["music", "player", "tui", "terminal", "mpv"]
+categories = ["command-line-utilities", "multimedia::audio"]
 publish = false
 
 [dependencies]

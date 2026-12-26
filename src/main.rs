@@ -1,4 +1,4 @@
-//! A music player for the terminal.
+//! A music player for the Linux terminal that takes its colours from the cover of the current song.
 
 mod analysis;
 mod app;
@@ -47,7 +47,8 @@ use engine::Engine;
 use gallery::Gallery;
 
 const HELP: &str = "\
-mutty plays music in the terminal.
+mutty plays the music on your disk and takes its colours from the cover of
+the current song. Press ? for the keys, and : for everything it can do.
 
 mutty                 your library, or this folder when it holds songs
 mutty FOLDER          the songs in a folder

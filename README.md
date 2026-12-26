@@ -1,101 +1,131 @@
 # mutty
 
-mutty is a music player for the terminal. It has one screen in the colours of the song that plays: its cover, its title in large letters and the wave of the whole song. The next song brings its own. Below are your records, each with its sleeve and its songs. A line under each name shows every song as long as it is. Beside them stands what comes next, and an index of every artist and record. All of it is made of characters, the covers and the large letters too.
+mutty is a music player for the Linux terminal. The whole screen takes its colours from the cover of the current song: play another record, and the background, lines, text and wave change with it. Even the covers and the large titles are drawn with characters.
 
-```sh
-mutty                 # your Music folder, or this folder when it holds songs
-mutty ~/Downloads/live
-mutty song.flac other.mp3
-```
+![mutty in a terminal: a library of records, then four of them played in turn, each giving the whole screen its colour](docs/mutty.webp)
 
-It plays what mpv plays, without a gap between songs. mutty is developed on Linux for kitty, where covers have eight dots to a cell. In other terminals and in tmux they have two. `pictures = "dots"` turns the fine ones on wherever the terminal or its font has the block characters of Unicode 16.
+Records are listed on the left, with the songs of the one you choose beside them. The broken line above the songs has a piece for each, longer for a longer song. The wave under the title is drawn from the sound of the whole song.
+
+Press `f` to give the current song the whole screen:
+
+![One song on the whole screen: a painting by Van Gogh as its cover, the title, details of the file, the songs that come next and the wave across the full width](docs/song.webp)
 
 ## Install
 
-You need Rust 1.90 or later and libmpv from mpv 0.35 or later. On Arch, libmpv is in the `mpv` package; on Debian it is `libmpv-dev`.
+You need Rust 1.90 or later and libmpv (mpv 0.35 or later). On Arch, libmpv is in the `mpv` package; on Debian it is `libmpv-dev`.
 
 ```sh
+git clone https://github.com/exochard/mutty
+cd mutty
 make install          # to ~/.local/bin
 mutty --check
 ```
 
-`--check` tests your terminal, libmpv and your settings without playing anything.
+`--check` tests your terminal, libmpv and your settings without playing anything. The pictures here are from kitty. [In other terminals](#other-terminals) covers are coarser and titles are ordinary text.
 
-## Keys
+## Use
 
-| Key | |
+```sh
+mutty                 # this folder if it has songs, or ~/Music
+mutty ~/Downloads/live
+mutty song.flac other.mp3
+```
+
+It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between songs, and uses about 1% of one processor core while playing.
+
+| Key | What it does |
 | --- | --- |
-| `Enter` | play from here: a song, a record, a place |
-| `Space` `n` `p` | pause, next, previous |
-| `←` `→` | seek 5 seconds, or 60 with `Shift` |
-| `j` `k` `h` `l` | move in a list, and between index, records and queue |
+| `Enter` | play the song, record or folder under the cursor |
+| `Space`&nbsp;`n`&nbsp;`p` | pause, next, previous |
+| `←`&nbsp;`→` | seek 5 seconds, or 60 with `Shift` |
+| `j`&nbsp;`k`&nbsp;`h`&nbsp;`l` | move up and down, and from list to list |
 | `/` | search as you type; `Enter` goes to the song |
-| `o` | back to the song that plays |
-| `f` | its own screen: the cover as large as it goes, the wave and what there is to tell of the file |
-| `a` `A` | add to the queue, or play next |
-| `x` | everything you can do with a song, its record and its artist, side by side |
-| `v` `V` | mark a song, or a whole record |
+| `o` | go to the current song |
+| `f` | give the current song the whole screen |
+| `a`&nbsp;`A` | add to the queue, or play next |
+| `x` | a menu for the song, its record and its artist |
+| `v`&nbsp;`V` | mark a song, or a whole record |
 | `u` | undo the last change, to the queue or to your files |
-| `e` | give a song another title, artist, album, number, date or genre |
-| `D` | put its file in the trash |
-| `s` `r` | shuffle, repeat |
-| `b` | put the index away, or back |
-| `N` | the notes of the song as they come |
-| `:` | every command, with what it does and its key |
+| `e` | edit the tags |
+| `D` | move the file to the trash |
+| `s`&nbsp;`r` | shuffle, repeat |
+| `b` | hide or show the column on the left |
+| `N` | draw the musical notes as they sound |
+| `:` | every command |
 | `?` | every key |
+| `q` | quit |
 
-The list behind `:` gets shorter as you type. `Enter` runs the row under the cursor, the arrows move it, and words like `silence` find the command too. What takes a word waits for it: `:seek 1:30`, `:theme nord`. The same words are what you bind keys to.
+`x` opens the menu, here in a smaller window:
 
-Songs you add come right after the one that plays, before the rest of the list, and carry `+1`, `+2` in the queue and in their record. They stay when you start another record.
+![The menu, in three columns: what can be done with the song, with its record and with its artist](docs/menu.webp)
 
-`e` and `D` are about whatever the cursor is on: a song, a whole record in the index, or all that you have marked. `:rename artist` gives an artist another name on all their records in the open place. mutty changes the tags inside Opus, Vorbis, FLAC and MP3 files; the names of the files stay. Only what you edit is written. Covers, other tags and the sound keep every byte they had, and the new file takes the place of the old one only after it has been read again. The trash is that of your desktop, on the disk that the song is on.
+`:` lists the commands and narrows the list as you type. Other words for a command work too: `silence` finds `mute`. Some commands take a value, as in `:seek 1:30` or `:theme nord`. You can bind any of them to a key.
 
-The mouse works too: a click chooses a song or a record, a double click plays it, the right button opens the menu, a click on the wave goes to that moment, and one on the cover opens the screen of the song.
+![The commands that begin with "re", each with what it does, and its key where it has one](docs/commands.webp)
 
-Close mutty in the middle of a song, and the next time it opens with that song, paused at the same second, with the queue and the cursor where they were. `resume = false` in the settings starts it empty instead.
+**The queue.** Songs you add play after the current one, in the order you added them and before the rest of the list; `A` puts one first. They are marked `+1`, `+2`, and stay queued when you start another record.
 
-Media keys work, and the desktop's panel shows the song and its cover, on every desktop that knows MPRIS. `playerctl` reaches it as `mutty`. `desktop = false` switches that off.
+**Your files.** `e` and `D` act on the song or record under the cursor, or on everything you have marked. `:rename artist` renames an artist on all their records in the open folder. mutty writes the tags of Opus, Vorbis, FLAC and MP3 files and leaves the file names alone. Only the fields you edit change; covers, other tags and the sound stay byte for byte. It reads the new file back before it replaces the old one. `D` moves files to your desktop's trash, and `u` brings them back.
 
-## Make it yours
+**The mouse.** Click to choose, double-click to play, right-click for the menu. Click the wave to seek, or the cover to give the song the whole screen.
 
-Settings live in `~/.config/mutty/config.toml`. `mutty --settings` prints the built-in ones with their explanations; copy the parts you want to change. The running player follows when you save. A mistake is named, and the old settings stay until it is fixed.
+**Where you left off.** mutty opens as you closed it: the same song, paused at the same second, with your queue and cursor in place. `resume = false` starts it empty.
 
-You draw the screens yourself. Each word is a pane or another view, and repeating a word makes it larger:
+**The desktop.** Media keys work, and desktops that support MPRIS show the song and its cover in their panel. In `playerctl` it is called `mutty`. `desktop = false` switches that off.
+
+## Settings
+
+Settings live in `~/.config/mutty/config.toml`. Save the file and the running player changes with it. If there is a mistake in it, mutty names the mistake and keeps the old settings until you fix it.
+
+You can draw your own screens. Each word in `draw` stands for a part of the screen, and repeating a word makes that part larger:
+
+![An editor beside the player: each time the settings are saved, the title, the wave and the queue join the cover on the screen](docs/draw.webp)
 
 ```toml
-theme = "gruvbox"
 views = ["mine"]
 
 [view.mine]
 lines = true
-columns = "46 1fr"
-rows = "9 1 5 1fr"
+rows = "6 11 1fr"
 draw = """
 cover title
-cover title-by
 cover wave
-queue records
+cover queue
 """
+```
 
+Every part has settings of its own, and `[keys]` binds commands:
+
+```toml
 [pane.title]
-text = "8x *{title}* | 8x ~{elapsed}~"
+text = "4x ^{title}^"              # in the colour of the cover
 
 [pane.records]
-columns = "no:3 mark:3 title:2fr genre:14 date:11 time:9"
+columns = "mark:3 title:1fr date:14 time:9"
 sleeve = 12
 
 [keys]
 i = "toggle queue"
 ```
 
-A name with a dash is a form of a pane with settings of its own: `[pane.title-by]` has the line below the title. `toggle` works for every pane and view, and what is left takes over the room. It switches all forms of a name: `records` also switches `records-small`. A view can name another that takes over in a small window, as the built-in ones do twice. The view called `song` is the screen of the song that plays, and yours to draw like the others.
+`mutty --settings` prints the built-in settings with an explanation of each, to copy from. The built-in screens, the ones for small windows included, are drawn the same way, so you can change them too.
 
-`mutty --themes` lists the palettes that ship with it, and `[colors]` changes single colours. Where a colour says `"cover"`, it comes from the cover of the song that plays. That is the built-in look; the other palettes keep to their own.
+`mutty --themes` lists the themes. The built-in look follows the cover; the others have fixed colours. Under `[colors]` you can change one colour at a time; set it to `"cover"` and it follows the cover.
 
-Dates are those of the release. Files saved from YouTube carry the day of the upload instead; mutty then takes the release from their notes, or shows none.
+## Other terminals
+
+In kitty each character of a cover holds eight pixels. Other terminals, and tmux, get two, with titles in ordinary text:
+
+![The same library with coarser covers, a wave of blocks and a plain title](docs/blocks.webp)
+
+If your terminal or its font can draw the block octants of Unicode 16, set `pictures = "dots"` for the sharp covers and the large titles.
+
+## Contributing
+
+Read [CONVENTIONS.md](CONVENTIONS.md) first. [ARCHITECTURE.md](ARCHITECTURE.md) explains how mutty works.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). The large letters come from Terminus Font by Dimitar Toshkov Zhekov and stay under the [SIL Open Font License](src/ui/letters.LICENSE).
+MIT, see [LICENSE](LICENSE). The large letters come from Terminus Font by Dimitar Toshkov Zhekov and are under the [SIL Open Font License](src/ui/letters.LICENSE).
 
-[CONVENTIONS.md](CONVENTIONS.md) is for contributing, and [ARCHITECTURE.md](ARCHITECTURE.md) tells how it works.
+The records in the pictures are by Komiku, Monplaisir and [Loyalty Freak Music](https://loyaltyfreakmusic.com) (three names of one musician), and the [Open Goldberg Variations](https://opengoldbergvariations.org), played by Kimiko Ishizaka. All of them are free for any use under CC0. Several of the covers are prints by Hokusai and paintings by Van Gogh.
