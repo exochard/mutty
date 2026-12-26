@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use super::lines::Lines;
 use super::{Colors, blend, letters};
 use crate::app::Hit;
+use crate::art::{Art, Arts};
 use crate::config::Field;
 use crate::cover::Tint;
 use crate::dots;
@@ -34,6 +35,7 @@ pub struct Heading {
 pub struct Canvas<'a, 'f> {
     pub f: &'a mut Frame<'f>,
     pub gallery: &'a Gallery,
+    pub arts: &'a Arts,
     /// How many dots a cell is made of, and how many pixels wide and high it is.
     pub dots: [u32; 2],
     pub shape: Size,
@@ -360,10 +362,9 @@ impl Canvas<'_, '_> {
     /// The colour of a song's record. Until its cover has been read it is lamp
     /// light.
     pub fn accent(&mut self, song: &Song) -> Color {
-        let want = Want::tint(song);
-        let tint = self.gallery.tint(&want.record);
-        self.wants.push(want);
-        self.colors.accent(tint.unwrap_or(Tint::LAMP))
+        let art = self.arts.record(song);
+        self.wants.push(Want::new(song, art, None));
+        self.colors.accent(art.map_or(Tint::LAMP, |art| art.tint))
     }
 
     /// How many cells a sleeve of so many rows is wide.
@@ -375,41 +376,20 @@ impl Canvas<'_, '_> {
     /// The sleeve of a song's record, cut where the area it stands in ends.
     pub fn sleeve(&mut self, song: &Song, x: u16, y: i32, rows: u16, is_far: bool) {
         let width = self.sleeve_width(rows);
-        self.cover(song, (Cells { x, width }, y, rows), is_far);
+        let art = self.arts.record(song);
+        self.cover((song, art), (Cells { x, width }, y, rows), is_far);
     }
 
-    fn cover(&mut self, song: &Song, place: (Cells, i32, u16), is_far: bool) {
-        let Some(cut) = self.cut(place, is_far) else { return };
-        let want = Want {
-            cut: Some(cut),
-            ..Want::tint(song)
-        };
-        let picture = self.gallery.picture(&want.record, &cut);
-        self.wants.push(want);
-        self.paint(picture.as_deref(), place);
-    }
-
-    /// The cover that a song carries itself, in as many cells as there are. That
-    /// of its record stands in for it while it is read and where it has none.
+    /// The cover that a song is shown with, in as many cells as there are.
     pub fn own_cover(&mut self, song: &Song, place: (Cells, i32, u16)) -> Option<Cut> {
-        let cut = self.cut(place, false)?;
-        let own = Want {
-            cut: Some(cut),
-            ..Want::own(song)
-        };
-        let is_bare = self.gallery.is_bare(song);
-        let picture = self.gallery.picture(&own.record, &cut).filter(|_| !is_bare);
-        match picture {
-            None if is_bare => self.cover(song, place, false),
-            None => {
-                self.wants.push(own);
-                self.cover(song, place, false);
-            }
-            Some(picture) => {
-                self.wants.push(own);
-                self.paint(Some(&picture), place);
-            }
-        }
+        self.cover((song, self.arts.shown(song)), place, false)
+    }
+
+    fn cover(&mut self, (song, art): (&Song, Option<Art>), place: (Cells, i32, u16), is_far: bool) -> Option<Cut> {
+        let cut = self.cut(place, is_far)?;
+        let picture = art.and_then(|art| self.gallery.picture(art, &cut));
+        self.wants.push(Want::new(song, art, Some(cut)));
+        self.paint(picture.as_deref(), place);
         Some(cut)
     }
 

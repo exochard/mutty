@@ -1,7 +1,7 @@
 //! Finding a way through the songs: a place they come from, its records one
 //! after the other, and a search through all of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,7 +91,6 @@ impl Search {
 #[derive(Default)]
 pub struct Browser {
     library: Library,
-    samples: HashMap<String, Vec<PathBuf>>,
     places: Vec<PlaceRow>,
     open: usize,
     /// Library places of the songs in the open place, in order.
@@ -154,7 +153,6 @@ impl Browser {
         let near = (self.at..self.shown.len()).chain((0..self.at).rev());
         let near = near.filter_map(|at| self.song(at)).find(is_there);
         let kept = [near.map(|song| song.path.clone()), self.kept()[1].take()];
-        self.samples = library.samples();
         self.library = library;
         for row in &mut self.places {
             row.songs = self.library.0.iter().filter(|l| row.place.holds(&l.song)).count();
@@ -211,11 +209,6 @@ impl Browser {
             search.at = search.found.iter().position(is_kept).unwrap_or_else(there);
             self.search = Some(search);
         }
-    }
-
-    /// The first song of a record and some more, to tell its cover by.
-    pub fn samples(&self, record: &str) -> Option<&[PathBuf]> {
-        self.samples.get(record).map(Vec::as_slice)
     }
 
     /// Whether there is no song in any place.

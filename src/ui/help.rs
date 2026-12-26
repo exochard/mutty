@@ -31,8 +31,8 @@ pub struct Page {
 }
 
 /// Over the whole window but its last line, for one without a list that has the
-/// room.
-pub fn draw_over(c: &mut Canvas, app: &mut App, window: Rect) {
+/// room. Tells which row of it comes first.
+pub fn draw_over(c: &mut Canvas, app: &App, window: Rect) -> usize {
     let whole = Rect {
         height: window.height.saturating_sub(1),
         ..window
@@ -40,10 +40,10 @@ pub fn draw_over(c: &mut Canvas, app: &mut App, window: Rect) {
     let mut page = Page::new(whole, whole.inner(FREE), groups(app), &c.colors);
     page.area = page.body.outer(FREE).intersection(whole);
     let top = app.help.unwrap_or(0).min(page.hidden());
-    app.help = Some(top);
     c.step_back(&app.placed, None, None);
     c.open_box(page.area, NAME);
     page.text(c, top);
+    top
 }
 
 fn groups(app: &App) -> Vec<Group> {

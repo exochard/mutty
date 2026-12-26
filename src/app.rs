@@ -14,6 +14,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::layout::{Position, Rect, Size};
 
 use crate::analysis::Analysis;
+use crate::art::{Art, Arts, Store};
 use crate::browser::{self, Browser, Place, PlaceRow};
 use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume};
 use crate::config::{self, ReplayGain, Settings, Source};
@@ -42,6 +43,8 @@ pub enum Msg {
     Desktop(Wish),
     /// More of what is drawn has been made.
     Ready,
+    /// The cover of a song that had not been read.
+    Cover(PathBuf, Art),
     /// A song has been heard, and has its recipe.
     Heard,
     /// The settings file has changed.
@@ -262,6 +265,8 @@ pub struct App {
     pub at_work: Option<Work>,
     /// Close mutty as soon as files are no longer being changed.
     is_leaving: bool,
+    covers: Arc<Store>,
+    pub arts: Arts,
     pub browser: Browser,
     /// The cursor of the index is on a place rather than on a record.
     pub at_places: bool,
@@ -372,7 +377,14 @@ const REST: Duration = Duration::from_millis(150);
 const DOUBLE: Duration = Duration::from_millis(400);
 
 impl App {
-    pub fn new(settings: Settings, source: Source, here: Option<PathBuf>, engine: Engine, tx: Sender<Msg>) -> Self {
+    pub fn new(
+        settings: Settings,
+        source: Source,
+        here: Option<PathBuf>,
+        engine: Engine,
+        covers: Arc<Store>,
+        tx: Sender<Msg>,
+    ) -> Self {
         let places = places(&settings.folders, here.as_ref());
         let open = here.clone().map_or(Place::Everywhere, Place::Folder);
         let volume = settings.audio.volume;
@@ -390,6 +402,8 @@ impl App {
             is_leaving: false,
             away: Vec::new(),
             scan: None,
+            covers,
+            arts: Arts::default(),
             browser: Browser::new(places, &open),
             at_places: false,
             queue: Queue::default(),
@@ -517,13 +531,9 @@ impl App {
             .queue
             .at()
             .and_then(|at| Some((self.queue.id(at)?, self.queue.song(at)?.clone())));
-        let cover = |song: &Song| {
-            self.browser
-                .samples(&song.record())
-                .map_or_else(|| vec![song.path.clone()], <[_]>::to_vec)
-        };
+        let art = song.as_ref().and_then(|(_, song)| self.arts.shown(song));
         let facts = Facts {
-            cover: song.as_ref().map(|(_, song)| cover(song)),
+            cover: art.and_then(|art| self.covers.file(art)),
             length: song.as_ref().map_or(0.0, |_| self.length()),
             song,
             status: match self.playback.is_on() {
@@ -605,11 +615,12 @@ impl App {
             .into_iter()
             .map(|folder| Scanner {
                 cache: cache_file(&folder),
+                covers: self.covers.clone(),
                 folder,
                 stop: stop.clone(),
             })
             .collect();
-        let tx = self.tx.clone();
+        let (tx, covers, is_stopped) = (self.tx.clone(), self.covers.clone(), stop.clone());
         let read = move || {
             // One at a time, since two could save the same folder. A scan that
             // panicked has ended the program.
@@ -619,6 +630,10 @@ impl App {
                 files::make(changes, &scanners, |news| drop(tx.send(news.into())));
             }
             scanners.iter().for_each(|s| s.run(&tx));
+            // Else some folders may not have told what covers their songs have.
+            if !is_stopped.load(Ordering::Relaxed) {
+                covers.tidy();
+            }
         };
         match std::thread::Builder::new().name("scan".into()).spawn(read) {
             Ok(scan) => self.scan = Some((scan, stop)),
@@ -672,6 +687,7 @@ impl App {
             Msg::Desktop(wish) => return self.wished(wish),
             // Every message brings a new drawing.
             Msg::Ready => {}
+            Msg::Cover(song, art) => drop(self.arts.found.insert(song, art)),
             Msg::Heard => self.heard_song(),
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
@@ -718,8 +734,9 @@ impl App {
     }
 
     fn show_folders(&mut self) {
-        self.browser
-            .set_library(Library::new(self.folders.values().flatten().cloned()));
+        let library = Library::new(self.folders.values().flatten().cloned());
+        self.arts.records = library.arts();
+        self.browser.set_library(library);
     }
 
     // ── What the workers report ────────────────────────────────────────────
@@ -977,9 +994,6 @@ impl App {
         }
         self.away.retain(|folder| !is_back(folder));
         self.tuning.come_back();
-        if let Some(desktop) = &self.desktop {
-            desktop.look_again();
-        }
         if let Some(analysis) = self.analysis.take() {
             analysis.cancel();
         }
@@ -2681,6 +2695,7 @@ impl App {
             Command::Rescan if self.reading.is_empty() => {
                 self.say("Reading the music folders again");
                 self.scan();
+                self.arts.found.clear();
                 return Next::ReadCovers;
             }
             Command::Rescan => {}
@@ -2773,7 +2788,7 @@ fn cache_file(folder: &Path) -> PathBuf {
     cache_folder().join(name)
 }
 
-fn cache_folder() -> PathBuf {
+pub fn cache_folder() -> PathBuf {
     config::base_dir("XDG_CACHE_HOME", ".cache").join("mutty")
 }
 

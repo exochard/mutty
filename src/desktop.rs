@@ -2,7 +2,6 @@
 //! where a player is found by the name MPRIS gives it, and are told what plays.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -15,8 +14,6 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
 
 use crate::command::Step;
-use crate::config;
-use crate::cover;
 use crate::library::Song;
 use crate::queue::Repeat;
 use crate::text::quoted;
@@ -70,8 +67,8 @@ pub struct Facts {
     pub volume: f64,
     pub is_shuffled: bool,
     pub repeat: Repeat,
-    /// Songs of its record, to tell the cover by.
-    pub cover: Option<Vec<PathBuf>>,
+    /// Where its cover lies.
+    pub cover: Option<PathBuf>,
 }
 
 /// Where a song was at some moment, and whether it has gone on since.
@@ -95,10 +92,6 @@ impl Clock {
 
 enum News {
     Now(Facts, Clock),
-    /// The picture that these songs have, if they have one.
-    Cover(Vec<PathBuf>, Option<Vec<u8>>),
-    /// A disk is back, and there may be a cover where there was none.
-    Again,
     End,
 }
 
@@ -106,36 +99,19 @@ enum News {
 pub struct Desktop {
     told: Option<(Facts, Clock)>,
     news: Sender<News>,
-    /// Where the cover of the song that plays lies, for as long as this lives.
-    covers: PathBuf,
 }
 
 impl Desktop {
     pub fn start<T: From<Wish> + Send + 'static>(wishes: Sender<T>) -> io::Result<Desktop> {
         let (news, told) = channel();
-        // In memory where the system has a place for that.
-        let covers = config::base_dir("XDG_RUNTIME_DIR", ".cache").join(format!("mutty-{}", std::process::id()));
-        // Where this fails there are no covers. One that is found too late finds
-        // no folder, and so leaves nothing behind.
-        let _ = fs::create_dir_all(&covers);
-        let covers_there = Covers {
-            folder: covers.clone(),
-            count: 0,
-            is_seeking: false,
-            news: news.clone(),
-        };
         let serve = move || {
             // Once the main loop has ended there is nothing left to ask for.
             let ask = move |wish: Wish| drop(wishes.send(wish.into()));
             // Without a bus, as on a machine far away, there is nobody to talk to.
-            let _ = serve(&told, covers_there, Box::new(ask));
+            let _ = serve(&told, Box::new(ask));
         };
         std::thread::Builder::new().name("desktop".into()).spawn(serve)?;
-        Ok(Desktop {
-            told: None,
-            news,
-            covers,
-        })
+        Ok(Desktop { told: None, news })
     }
 
     /// Tell what is new since the last time, if anything is.
@@ -149,18 +125,12 @@ impl Desktop {
             self.told = Some((facts, clock));
         }
     }
-
-    pub fn look_again(&self) {
-        // As above.
-        let _ = self.news.send(News::Again);
-    }
 }
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        // It may have ended before, or never had a cover to keep.
+        // It may have ended before.
         let _ = self.news.send(News::End);
-        let _ = fs::remove_dir_all(&self.covers);
     }
 }
 
@@ -170,8 +140,6 @@ type Ask = Box<dyn Fn(Wish) + Send + Sync>;
 struct Shared {
     facts: Facts,
     clock: Clock,
-    /// The songs whose cover was looked for, and the address of what was found.
-    cover: Option<(Vec<PathBuf>, Option<String>)>,
 }
 
 impl Shared {
@@ -191,10 +159,8 @@ impl Shared {
             }
         };
         put("xesam:album", &song.album);
-        if let Some((of, Some(cover))) = &self.cover
-            && self.facts.cover.as_ref() == Some(of)
-        {
-            put("mpris:artUrl", cover);
+        if let Some(cover) = &self.facts.cover {
+            put("mpris:artUrl", &address(cover));
         }
         for (name, text) in [
             ("xesam:artist", &song.artist),
@@ -224,12 +190,6 @@ impl Shared {
             Repeat::All => "Playlist",
             Repeat::One => "Track",
         }
-    }
-
-    /// The songs whose cover has yet to be looked for.
-    fn missing(&self) -> Option<Vec<PathBuf>> {
-        let found = self.cover.as_ref().map(|(songs, _)| songs);
-        self.facts.cover.clone().filter(|songs| Some(songs) != found)
     }
 
     fn can_seek(&self) -> bool {
@@ -269,15 +229,11 @@ fn address(file: &Path) -> String {
     format!("file://{}", quoted(file))
 }
 
-fn serve(news: &Receiver<News>, mut covers: Covers, ask: Ask) -> zbus::Result<()> {
+fn serve(news: &Receiver<News>, ask: Ask) -> zbus::Result<()> {
     let Ok(News::Now(facts, clock)) = news.recv() else {
         return Ok(());
     };
-    let shared = Arc::new(Mutex::new(Shared {
-        facts,
-        clock,
-        cover: None,
-    }));
+    let shared = Arc::new(Mutex::new(Shared { facts, clock }));
     let ask = Arc::new(ask);
     let player = Player {
         shared: shared.clone(),
@@ -294,35 +250,19 @@ fn serve(news: &Receiver<News>, mut covers: Covers, ask: Ask) -> zbus::Result<()
     }
     let shared = || shared.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        let wanted = shared().missing();
-        covers.seek(wanted);
-        let news = news.recv();
-        // Nobody is kept waiting for what is told meanwhile.
-        let before = shared().all();
-        let mut sought = None;
-        match news {
-            Ok(News::Now(facts, clock)) => {
-                let mut shared = shared();
-                let is_same = shared.facts.song == facts.song;
-                let is_elsewhere = (shared.clock.now() - clock.now()).abs() >= DRIFT;
-                sought = (is_same && is_elsewhere).then_some(clock.now());
-                (shared.facts, shared.clock) = (facts, clock);
-            }
-            Ok(News::Cover(songs, picture)) => {
-                covers.is_seeking = false;
-                // Another song may be on by now.
-                if shared().facts.cover.as_ref() == Some(&songs) {
-                    let address = picture.and_then(|picture| covers.keep(&picture));
-                    shared().cover = Some((songs, address));
-                }
-            }
-            Ok(News::Again) => {
-                let mut shared = shared();
-                shared.cover.take_if(|(_, address)| address.is_none());
-            }
-            Ok(News::End) | Err(_) => return Ok(()),
-        }
-        let now = shared().all();
+        let Ok(News::Now(facts, clock)) = news.recv() else {
+            return Ok(());
+        };
+        // Nobody is kept waiting while the others are told.
+        let (before, now, sought) = {
+            let mut shared = shared();
+            let before = shared.all();
+            let is_same = shared.facts.song == facts.song;
+            let is_elsewhere = (shared.clock.now() - clock.now()).abs() >= DRIFT;
+            let sought = (is_same && is_elsewhere).then_some(clock.now());
+            *shared = Shared { facts, clock };
+            (before, shared.all(), sought)
+        };
         changed(&bus, before, now)?;
         if let Some(secs) = sought {
             bus.emit_signal(None::<&str>, PATH, PLAYER, "Seeked", &micros(secs))?;
@@ -351,44 +291,6 @@ fn changed(bus: &Connection, before: All, now: All) -> zbus::Result<()> {
         "PropertiesChanged",
         &(PLAYER, changes, gone.as_slice()),
     )
-}
-
-/// Covers as files, since others are told where one is and not what it shows.
-struct Covers {
-    folder: PathBuf,
-    count: usize,
-    is_seeking: bool,
-    news: Sender<News>,
-}
-
-impl Covers {
-    /// Look for the cover of a record, one at a time. It has a thread of its own,
-    /// for a disk that is away can take minutes to say so.
-    fn seek(&mut self, songs: Option<Vec<PathBuf>>) {
-        let Some(songs) = songs.filter(|_| !self.is_seeking) else {
-            return;
-        };
-        self.is_seeking = true;
-        let news = self.news.clone();
-        let look = move || {
-            let picture = cover::of_record(&songs);
-            // At the end of the program nobody waits for it any more.
-            let _ = news.send(News::Cover(songs, picture));
-        };
-        // Without a thread for it there is no cover, and all else goes on.
-        let _ = std::thread::Builder::new().name("panel-cover".into()).spawn(look);
-    }
-
-    /// Each under a new name, or what has shown the last one would not look again.
-    fn keep(&mut self, picture: &[u8]) -> Option<String> {
-        let last = self.folder.join(self.count.to_string());
-        self.count += 1;
-        let file = self.folder.join(self.count.to_string());
-        fs::write(&file, picture).ok()?;
-        // There is none before the first.
-        let _ = fs::remove_file(last);
-        Some(address(&file))
-    }
 }
 
 struct Root {

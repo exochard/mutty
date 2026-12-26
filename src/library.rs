@@ -2,13 +2,14 @@
 //! so the next start does not read it again.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::fs::{self, DirEntry, Metadata};
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -20,6 +21,7 @@ use lofty::tag::{ItemKey, Tag};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::art::{self, Art, Store};
 use crate::term::contain;
 use crate::text::{clean, fold};
 
@@ -42,6 +44,10 @@ pub struct Song {
     pub hertz: u32,
     /// Bytes on the disk.
     pub size: u64,
+    /// The cover it carries, or the one beside it. `None` while that is not known.
+    /// The cache keeps it apart, and what goes on next time does without.
+    #[serde(skip)]
+    pub art: Option<Art>,
 }
 
 impl Song {
@@ -179,27 +185,20 @@ impl Listed {
     }
 }
 
-/// So many songs tell which cover is that of their record.
-const SAMPLES: usize = 5;
-
 /// Sorted by artist, year, album, disc and number.
 #[derive(Debug, Default)]
 pub struct Library(pub Vec<Listed>);
 
 impl Library {
-    /// The first song of every record and some more of them, by what
+    /// The cover of every record of which a song has been read, by what
     /// `Song::record` calls it.
-    pub fn samples(&self) -> HashMap<String, Vec<PathBuf>> {
+    pub fn arts(&self) -> HashMap<String, Art> {
         let records = self.0.chunk_by(Listed::same_record);
-        let some = |songs: &[Listed]| {
-            let count = songs.len().min(SAMPLES);
-            let at = |i: usize| i * (songs.len() - 1) / (count - 1).max(1);
-            (
-                record_name(&songs[0].owner, &songs[0].record),
-                (0..count).map(|i| songs[at(i)].song.path.clone()).collect(),
-            )
+        let art = |songs: &[Listed]| {
+            let art = art::of_most(songs.iter().filter_map(|l| l.song.art))?;
+            Some((record_name(&songs[0].owner, &songs[0].record), art))
         };
-        records.map(some).collect()
+        records.filter_map(art).collect()
     }
 
     pub fn new(songs: impl IntoIterator<Item = Arc<Song>>) -> Self {
@@ -251,22 +250,100 @@ const FORMATS: [&str; 14] = [
 /// again at every `PACE`.
 const PATIENCE: Duration = Duration::from_millis(150);
 const PACE: Duration = Duration::from_millis(400);
-/// When to save for the first time while still reading; then at twice that, and so on.
+/// How often to save while still reading, or after an eighth of the time it has
+/// taken so far when that is longer. Leaving early costs no more than this.
 const SAVE: Duration = Duration::from_secs(2);
 /// How long to look for a first song when mutty starts inside a folder.
 const GLANCE: Duration = Duration::from_millis(150);
 
 /// Stands for the time of change of a file that has not been read.
 const UNREAD: i64 = i64::MIN;
+/// Goes up when a song is kept in another form.
+pub const SONG_VERSION: u32 = 7;
 /// The cache is thrown away when its version differs.
-pub const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = SONG_VERSION + 1;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
     /// When the file, its tags or its permissions last changed.
     changed: i64,
     size: u64,
+    /// The same of the cover beside it.
+    beside: Option<(i64, u64)>,
+    art: Option<Art>,
     song: Arc<Song>,
+}
+
+impl Cached {
+    fn new(song: Song, (changed, size): (i64, u64), beside: Option<&Beside>) -> Self {
+        Cached {
+            changed,
+            size,
+            beside: beside.map(|b| b.stamp),
+            art: song.art,
+            song: Arc::new(song),
+        }
+    }
+
+    /// What there is to show of a song that has to be read.
+    fn unread(song: Arc<Song>) -> Self {
+        Cached {
+            changed: UNREAD,
+            size: song.size,
+            beside: None,
+            art: song.art,
+            song,
+        }
+    }
+
+    /// Whether nothing has changed since. A cover that could not be read is tried
+    /// again.
+    fn is_fresh(&self, found: &Found) -> bool {
+        let beside = found.beside.as_ref().map(|b| b.stamp);
+        self.art.is_some() && (self.changed, self.size) == found.stamp && self.beside == beside
+    }
+}
+
+/// When a file last changed, in nanoseconds, and its size.
+fn stamp(meta: &Metadata) -> (i64, u64) {
+    (meta.ctime() * 1_000_000_000 + meta.ctime_nsec(), meta.size())
+}
+
+/// The cover that lies in a folder, for all songs in it that carry none.
+struct Beside {
+    file: PathBuf,
+    stamp: (i64, u64),
+    art: OnceLock<Option<Art>>,
+}
+
+impl Beside {
+    fn new(file: PathBuf) -> Option<Self> {
+        // It may be a link to one for several folders.
+        let meta = fs::metadata(&file).ok().filter(Metadata::is_file)?;
+        Some(Beside {
+            stamp: stamp(&meta),
+            file,
+            art: OnceLock::new(),
+        })
+    }
+
+    /// Read for the first song that needs it, and `None` if the disk failed.
+    fn art(&self, covers: &Store, song: &Path) -> Option<Art> {
+        let read = || match fs::read(&self.file) {
+            Ok(picture) => Some(covers.keep(&picture, song)),
+            // Once that is allowed, the file has changed.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(Art::NONE),
+            Err(_) => None,
+        };
+        *self.art.get_or_init(read)
+    }
+}
+
+/// A song that the scan has come across.
+struct Found {
+    path: PathBuf,
+    stamp: (i64, u64),
+    beside: Option<Arc<Beside>>,
 }
 
 /// Reads one folder and everything below it.
@@ -274,6 +351,7 @@ pub struct Scanner {
     pub folder: PathBuf,
     /// Where to keep what was read.
     pub cache: PathBuf,
+    pub covers: Arc<Store>,
     /// Set when nobody wants the songs any more.
     pub stop: Arc<AtomicBool>,
 }
@@ -307,10 +385,19 @@ impl Scanner {
         let disk = fs::metadata(&self.folder)?.dev();
         fs::read_dir(&self.folder)?;
         let is_disk = is_disk(&self.folder, disk);
-        let mut files = Vec::new();
-        self.walk(&self.folder, disk, &mut files);
+        let (mut files, start, mut next) = (Vec::new(), Instant::now(), PATIENCE);
+        self.walk(&self.folder, disk, &mut files, &mut |files| {
+            // With nothing to show from before, names are better than nothing.
+            if known.is_empty() && start.elapsed() >= next {
+                let songs = files.iter().map(|found| by_place(&found.path, &self.folder).into());
+                tell(ScanNews::Reading(songs.collect(), 0));
+                next = start.elapsed() + PACE;
+            }
+        });
         let before = known.len();
         let (songs, fresh) = self.read_all(files, known, is_disk, tell);
+        // Of the songs known from before some may be gone.
+        self.meet(&songs);
         if self.stopped() {
             return Ok(());
         }
@@ -335,16 +422,39 @@ impl Scanner {
         if known.is_empty() || ours.is_empty() {
             return Ok(());
         }
+        let mut covers = HashMap::new();
         for path in ours {
             known.remove(path);
+            let folder = path.parent().unwrap_or(&self.folder);
+            let beside = covers
+                .entry(folder)
+                .or_insert_with(|| art::beside(folder).and_then(Beside::new));
             if let Ok(meta) = fs::symlink_metadata(path)
-                && let Some(song) = read_song(path, &self.folder)
+                && let Ok(song) = self.read(path, beside.as_ref())
             {
-                let (changed, size, song) = (meta.ctime(), meta.size(), Arc::new(song));
-                known.insert(path.clone(), Cached { changed, size, song });
+                known.insert(path.clone(), Cached::new(song, stamp(&meta), beside.as_ref()));
             }
         }
         self.remember(is_disk, &known.into_values().collect::<Vec<_>>())
+    }
+
+    /// A song and its cover, for which its file is opened once if all is well.
+    /// An error is the disk's, and the song is tried again the next time.
+    fn read(&self, path: &Path, beside: Option<&Beside>) -> io::Result<Song> {
+        let (file, own) = match tags(path, ParseOptions::new())? {
+            Some(file) => {
+                let own = art::own_picture(&file).map(|picture| self.covers.keep(picture, path));
+                (Some(file), own)
+            }
+            // A damaged picture is no reason to do without the tags.
+            None => (tags(path, ParseOptions::new().read_cover_art(false))?, None),
+        };
+        let beside = || beside.map_or(Some(Art::NONE), |beside| beside.art(&self.covers, path));
+        let art = own.filter(|art| !art.is_none()).or_else(beside);
+        Ok(Song {
+            art,
+            ..read_song(path, &self.folder, file)
+        })
     }
 
     fn stopped(&self) -> bool {
@@ -354,16 +464,28 @@ impl Scanner {
     /// Whether the folder was where a disk begins, and the songs in it.
     fn remembered(&self) -> (bool, HashMap<PathBuf, Cached>) {
         let kept: (bool, Vec<Cached>) = read_kept(&self.cache, CACHE_VERSION).unwrap_or_default();
-        let songs = kept.1.into_iter().map(|c| (c.song.path.clone(), c));
-        (kept.0, songs.collect())
+        let songs = kept.1.into_iter().map(|mut c| {
+            Arc::make_mut(&mut c.song).art = c.art;
+            (c.song.path.clone(), c)
+        });
+        let songs: HashMap<PathBuf, Cached> = songs.collect();
+        self.meet(songs.values());
+        (kept.0, songs)
+    }
+
+    fn meet<'a>(&self, songs: impl IntoIterator<Item = &'a Cached>) {
+        let known = |c: &Cached| Some((c.art?, c.song.path.clone()));
+        self.covers.meet(songs.into_iter().filter_map(known));
     }
 
     fn remember(&self, is_disk: bool, songs: &[Cached]) -> Result<()> {
         write_whole(&self.cache, &pack(CACHE_VERSION, &(is_disk, songs))?)
     }
 
-    /// Audio files below a folder. Hidden folders, links and other disks stay out.
-    fn walk(&self, folder: &Path, disk: u64, out: &mut Vec<(PathBuf, Metadata)>) {
+    /// Audio files below a folder, in the order of their names, and those `so_far`
+    /// after each folder. Hidden folders, links and other disks stay out.
+    fn walk(&self, folder: &Path, disk: u64, out: &mut Vec<Found>, so_far: &mut impl FnMut(&[Found])) {
+        let (mut songs, mut folders, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for entry in entries(folder) {
             if self.stopped() {
                 return;
@@ -373,55 +495,65 @@ impl Scanner {
             let Ok(meta) = entry.metadata() else { continue };
             let path = entry.path();
             if meta.is_dir() && meta.dev() == disk {
-                self.walk(&path, disk, out);
+                folders.push(path);
             } else if meta.is_file() && is_audio(&path) {
-                out.push((path, meta));
+                songs.push((path, stamp(&meta)));
+            } else {
+                others.push(path);
             }
+        }
+        let beside = art::best(others).and_then(Beside::new).map(Arc::new);
+        songs.sort_unstable();
+        folders.sort_unstable();
+        out.extend(songs.into_iter().map(|(path, stamp)| Found {
+            path,
+            stamp,
+            beside: beside.clone(),
+        }));
+        so_far(out);
+        for folder in folders {
+            self.walk(&folder, disk, out, so_far);
         }
     }
 
     /// Every song, and how many of them had to be read: new and changed files
-    /// only, on every core. When that takes a while, those still to come are
-    /// told by their names.
+    /// only, on every core. When that takes a while, those still to come are told
+    /// by their names or as they were.
     fn read_all(
         &self,
-        files: Vec<(PathBuf, Metadata)>,
+        files: Vec<Found>,
         mut known: HashMap<PathBuf, Cached>,
         is_disk: bool,
         tell: &impl Fn(ScanNews) -> bool,
     ) -> (Vec<Cached>, usize) {
         let mut songs = Vec::with_capacity(files.len());
         let mut unread = Vec::new();
-        for (path, meta) in files {
-            let (changed, size) = (meta.ctime(), meta.size());
-            match known.remove(&path) {
-                Some(c) if c.changed == changed && c.size == size => songs.push(c),
-                _ => {
-                    let song = Arc::new(by_place(&path, &self.folder));
-                    unread.push((songs.len(), path, changed));
-                    songs.push(Cached {
-                        changed: UNREAD,
-                        size,
-                        song,
-                    });
-                }
+        for found in files {
+            let mut before = known.remove(&found.path);
+            if let Some(c) = before.take_if(|c| c.is_fresh(&found)) {
+                songs.push(c);
+                continue;
             }
+            let song = before.map_or_else(|| by_place(&found.path, &self.folder).into(), |c| c.song);
+            songs.push(Cached::unread(song));
+            unread.push((songs.len() - 1, found));
         }
+        let jobs = in_turn(&unread);
         let next = AtomicUsize::new(0);
         let so_far = Mutex::new((songs, 0));
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
             .min(unread.len());
         let work = || {
-            while let Some((place, path, changed)) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+            while let Some((place, found)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                 if self.stopped() {
                     return;
                 }
-                let song = read_song(path, &self.folder);
+                let beside = found.beside.as_deref();
+                let song = self.read(&found.path, beside);
                 let (songs, read) = &mut *so_far.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(song) = song {
-                    songs[*place].changed = *changed;
-                    songs[*place].song = Arc::new(song);
+                if let Ok(song) = song {
+                    songs[*place] = Cached::new(song, found.stamp, beside);
                 }
                 *read += 1;
             }
@@ -441,17 +573,24 @@ impl Scanner {
                 let (songs, read) = &*so_far.lock().unwrap_or_else(PoisonError::into_inner);
                 tell(ScanNews::Reading(songs.iter().map(|c| c.song.clone()).collect(), *read));
                 wait = PACE;
-                // Leaving early costs at most half of what has been read. The
-                // last save tells when it goes wrong.
+                // The last save tells when it goes wrong.
                 if start.elapsed() >= save && !self.stopped() {
                     let _ = self.remember(is_disk, songs);
-                    save *= 2;
+                    save = start.elapsed() + SAVE.max(start.elapsed() / 8);
                 }
             }
         });
         let (songs, ..) = so_far.into_inner().unwrap_or_else(PoisonError::into_inner);
         (songs, unread.len())
     }
+}
+
+/// The order in which to read songs: one of each folder, so that every record
+/// soon has its name and its cover, and then the others.
+fn in_turn(unread: &[(usize, Found)]) -> Vec<&(usize, Found)> {
+    let folders = || unread.chunk_by(|(_, a), (_, b)| a.path.parent() == b.path.parent());
+    let firsts = folders().map(|songs| &songs[0]);
+    firsts.chain(folders().flat_map(|songs| &songs[1..])).collect()
 }
 
 /// What an earlier run kept, if it was written in the same form.
@@ -516,37 +655,38 @@ pub fn holds_songs(folder: &Path) -> bool {
     fs::metadata(folder).is_ok_and(|meta| look(folder, meta.dev(), Instant::now() + GLANCE))
 }
 
-/// A file's tags; `None` when it has none that can be read.
-pub fn tags(path: &Path, pictures: bool) -> Option<TaggedFile> {
-    let options = ParseOptions::new().read_cover_art(pictures);
-    contain(|| {
-        Probe::open(path)
-            .ok()?
-            .options(options)
-            .guess_file_type()
-            .ok()?
-            .read()
-            .ok()
-    })?
+/// A file's tags, or `None` when it has none that can be made out. An error is
+/// the disk's.
+pub fn tags(path: &Path, options: ParseOptions) -> io::Result<Option<TaggedFile>> {
+    let read = || Probe::open(path)?.options(options).guess_file_type()?.read();
+    let why = match contain(read) {
+        Some(Ok(file)) => return Ok(Some(file)),
+        Some(Err(why)) => why,
+        None => return Ok(None),
+    };
+    let mut cause: Option<&(dyn Error + 'static)> = Some(&why);
+    while let Some(why) = cause {
+        // One without a number is that a file ended too early, or the like.
+        if let Some(number) = why.downcast_ref().and_then(io::Error::raw_os_error) {
+            return Err(io::Error::from_raw_os_error(number));
+        }
+        cause = why.source();
+    }
+    Ok(None)
 }
 
 /// A song from its tags; what they leave out comes from the file's place.
-/// `None` when the file cannot be read at all.
-pub fn read_song(path: &Path, within: &Path) -> Option<Song> {
+fn read_song(path: &Path, within: &Path, file: Option<TaggedFile>) -> Song {
     let place = by_place(path, within);
-    let Some(file) = tags(path, false) else {
-        let read = fs::File::open(path).and_then(|mut f| f.read(&mut [0]).and(f.metadata()));
-        let size = read.ok()?.len();
-        return Some(Song { size, ..place });
-    };
     let size = path.metadata().map_or(0, |m| m.len());
-    Some(Song {
-        size,
-        ..song(&file, place)
-    })
+    let song = match file {
+        Some(file) => song(&file, place),
+        None => place,
+    };
+    Song { size, ..song }
 }
 
-/// The same for a file that is in memory, and whether its date is that of the
+/// A song from a file that is in memory, and whether its date is that of the
 /// first release. `None` when it cannot be read.
 pub fn read_bytes(place: Song, bytes: &[u8]) -> Option<(Song, bool)> {
     let options = ParseOptions::new().read_cover_art(false);
@@ -587,15 +727,17 @@ fn song(file: &TaggedFile, place: Song) -> Song {
         kbps: sound.audio_bitrate().or(sound.overall_bitrate()).unwrap_or(0),
         hertz: sound.sample_rate().unwrap_or(0),
         size: 0,
+        art: place.art,
         path: place.path,
     }
 }
 
-/// A song by itself, as when it was named on the command line. One that cannot
-/// be read goes by its place.
+/// A song by itself, as when it was named on the command line, without its cover.
+/// One that cannot be read goes by its place.
 pub fn read_alone(file: &Path) -> Song {
     let within = above(file);
-    read_song(file, within).unwrap_or_else(|| by_place(file, within))
+    let found = tags(file, ParseOptions::new().read_cover_art(false));
+    read_song(file, within, found.ok().flatten())
 }
 
 /// Where the music begins for a file of which that is not known.
@@ -647,6 +789,7 @@ pub fn by_place(path: &Path, within: &Path) -> Song {
         kbps: 0,
         hertz: 0,
         size: 0,
+        art: None,
     }
 }
 
@@ -721,6 +864,8 @@ mod tests {
     use lofty::tag::TagType;
 
     use super::*;
+    use crate::art::tests::png;
+    use crate::tags::tests::flac;
 
     fn song(artist: &str, year: u16, album: &str, no: u16) -> Song {
         let path = PathBuf::from(format!("/{artist}/{album}/{no}"));
@@ -793,15 +938,11 @@ mod tests {
             .collect();
         assert_eq!(order, ["A 1", "First 1", "Second 1", "Second 2", "Z 1"]);
         let second = song("The Beta Band", 1999, "Second", 2);
-        assert_eq!(
-            library.samples().get(&second.record()),
-            Some(&library.0[2..4].iter().map(|l| l.song.path.clone()).collect())
-        );
-        // Of a long one some from all of it.
-        let long = Library::new((1..=30).map(|no| Arc::new(song("Zed", 1990, "Z", no))));
-        let some = &long.samples()[&long.0[0].song.record()];
-        let whole = [0, 7, 14, 21, 29].map(|i| long.0[i].song.path.clone());
-        assert_eq!(some[..], whole);
+        // Nothing is known of its cover before one of its songs has been read.
+        assert_eq!(library.arts().get(&second.record()), None);
+        let art = Some(Art::NONE);
+        let library = Library::new([Arc::new(Song { art, ..second.clone() })]);
+        assert_eq!(library.arts().get(&second.record()), art.as_ref());
     }
 
     #[test]
@@ -814,17 +955,191 @@ mod tests {
         let scanner = Scanner {
             folder: PathBuf::from("/"),
             cache: folder.join("deep/enough"),
+            covers: Arc::new(Store::new(folder.join("covers"))),
             stop: Arc::default(),
         };
-        let cached = Cached {
-            changed: 5,
-            size: 6,
-            song: Arc::new(odd.clone()),
-        };
+        odd.art = Some(Art::NONE);
+        let cached = Cached::new(odd.clone(), (5, 6), None);
         scanner.remember(true, &[cached]).unwrap();
         let (was_disk, songs) = scanner.remembered();
         assert!(was_disk);
         assert_eq!(*songs[&odd.path].song, odd);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A folder of music with these files in it, and a scanner for it.
+    fn music(name: &str, files: &[(&str, &[u8])]) -> (PathBuf, Scanner) {
+        let folder = std::env::temp_dir().join(format!("mutty-{name}-{}", std::process::id()));
+        for (file, bytes) in files {
+            let file = folder.join("music").join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        let scanner = Scanner {
+            folder: folder.join("music"),
+            cache: folder.join("cache"),
+            covers: Arc::new(Store::new(folder.join("covers"))),
+            stop: Arc::default(),
+        };
+        (folder, scanner)
+    }
+
+    /// The songs of a folder once it has been read.
+    fn read(scanner: &Scanner) -> Vec<Arc<Song>> {
+        let (tx, rx) = mpsc::channel::<Scanned>();
+        scanner.run(&tx);
+        match rx.try_iter().last().unwrap().news {
+            ScanNews::Songs(songs) => songs,
+            _ => panic!("not all of it has been read"),
+        }
+    }
+
+    #[test]
+    fn a_song_with_a_damaged_picture_keeps_its_name() {
+        // An MP3 file of a few silent frames.
+        let mp3 = |encoding: u8| {
+            let frame = |id: &[u8], what: &[u8]| [id, &(what.len() as u32).to_be_bytes(), &[0; 2], what].concat();
+            let picture = [&[encoding][..], b"image/png\0\x03\0", &png(8, |_, _| [200, 20, 30])].concat();
+            let tag = [frame(b"TIT2", b"\0Run"), frame(b"APIC", &picture)].concat();
+            let size = [tag.len() >> 21, tag.len() >> 14, tag.len() >> 7, tag.len()].map(|part| part as u8 & 127);
+            let sound = [&[0xff, 0xfb, 0x90, 0][..], &[0; 413]].concat().repeat(9);
+            [b"ID3\x03\0\0", &size[..], &tag, &sound].concat()
+        };
+        let blue = png(8, |_, _| [20, 30, 200]);
+        let files = [
+            ("a/1.mp3", mp3(0)),
+            ("a/2.mp3", mp3(9)),
+            ("b/3.mp3", mp3(9)),
+            ("a/cover.png", blue),
+        ];
+        let files = files.each_ref().map(|(name, file)| (*name, &file[..]));
+        let (folder, scanner) = music("damaged", &files);
+        let songs = read(&scanner);
+        assert!(songs.iter().all(|song| song.title == "Run" && song.secs > 0.0));
+        // The one beside it stands in, as for a song that carries none.
+        let art = |picture: &[u8]| scanner.covers.keep(picture, Path::new("1"));
+        let red = art(&png(8, |_, _| [200, 20, 30]));
+        assert_eq!(
+            [0, 1, 2].map(|at| songs[at].art.unwrap()),
+            [red, art(files[3].1), Art::NONE]
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_cover_that_could_not_be_read_is_tried_again() {
+        let red = png(8, |_, _| [200, 20, 30]);
+        let song = flac(&["TITLE=Run"]);
+        let (folder, scanner) = music("again", &[("1.flac", &song), ("cover.png", &red)]);
+        let art = read(&scanner)[0].art;
+        assert!(art.is_some_and(|art| !art.is_none()));
+        let (_, known) = scanner.remembered();
+        let without = known.into_values().map(|known| Cached { art: None, ..known });
+        scanner.remember(false, &without.collect::<Vec<_>>()).unwrap();
+        assert_eq!(read(&scanner)[0].art, art);
+        // As it is not known when the disk fails.
+        let beside = Beside::new(scanner.folder.join("cover.png")).unwrap();
+        fs::remove_file(&beside.file).unwrap();
+        assert_eq!(beside.art(&scanner.covers, Path::new("1")), None);
+        // Nor is anything of a song then, unlike one that has no tags.
+        fs::write(scanner.folder.join("2.flac"), "no sound").unwrap();
+        assert!(scanner.read(&scanner.folder.join("2.flac"), None).is_ok());
+        assert!(scanner.read(&scanner.folder.join("3.flac"), None).is_err());
+        assert!(scanner.read(&scanner.folder, None).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_lost_copy_comes_back_from_a_song_that_is_still_there() {
+        let (song, red) = (flac(&["TITLE=Run"]), png(8, |_, _| [200, 20, 30]));
+        let files = ["a/1.flac", "b/1.flac"].map(|file| (file, &song[..]));
+        let covers = ["a/cover.png", "b/cover.png"].map(|file| (file, &red[..]));
+        for gone in ["a", "b"] {
+            let (folder, scanner) = music("lost", &[files, covers].concat());
+            let art = read(&scanner)[0].art.unwrap();
+            fs::remove_dir_all(scanner.folder.join(gone)).unwrap();
+            fs::remove_dir_all(folder.join("covers")).unwrap();
+            read(&scanner);
+            assert!(!scanner.covers.open(art).is_bare(), "without {gone}");
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_song_of_each_folder_is_read_before_the_others() {
+        let files = [
+            "b/1.mp3",
+            "a/2.mp3",
+            "a/1.mp3",
+            "3.mp3",
+            "a/c/4.mp3",
+            "a/c/5.mp3",
+            ".d/6.mp3",
+        ];
+        let (folder, scanner) = music("turn", &files.map(|file| (file, &b"no sound"[..])));
+        let disk = fs::metadata(&folder).unwrap().dev();
+        let (mut found, mut so_far) = (Vec::new(), Vec::new());
+        scanner.walk(&scanner.folder, disk, &mut found, &mut |found| so_far.push(found.len()));
+        assert_eq!(so_far, [1, 3, 5, 6]);
+        let unread: Vec<_> = found.into_iter().enumerate().collect();
+        let name = |(_, found): &&(usize, Found)| found.path.strip_prefix(&scanner.folder).unwrap().to_path_buf();
+        let order: Vec<_> = in_turn(&unread).iter().map(name).collect();
+        let wanted = ["3.mp3", "a/1.mp3", "a/c/4.mp3", "b/1.mp3", "a/2.mp3", "a/c/5.mp3"];
+        assert_eq!(order, wanted.map(PathBuf::from));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_changed_song_is_what_it_was_until_it_has_been_read() {
+        let [old, new] = ["TITLE=Run", "TITLE=Hide"].map(|title| flac(&[title]));
+        let red = png(8, |_, _| [200, 20, 30]);
+        let (folder, mut scanner) = music("until", &[("1.flac", &old), ("cover.png", &red)]);
+        let before = read(&scanner);
+        let song = scanner.folder.join("1.flac");
+        fs::write(&song, new).unwrap();
+        // One that was told to stop reads nothing.
+        scanner.stop = Arc::new(AtomicBool::new(true));
+        let found = Found {
+            stamp: stamp(&fs::metadata(&song).unwrap()),
+            path: song.clone(),
+            beside: None,
+        };
+        let known = scanner.remembered().1;
+        let (songs, fresh) = scanner.read_all(vec![found], known, false, &|_| true);
+        assert_eq!((&songs[0].song, songs[0].art, fresh), (&before[0], before[0].art, 1));
+        // What mutty has changed itself shows at once, with its cover.
+        scanner.amend(std::slice::from_ref(&song)).unwrap();
+        let known = &scanner.remembered().1[&song];
+        assert_eq!((known.song.title.as_str(), known.art), ("Hide", before[0].art));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn another_cover_beside_songs_is_noticed() {
+        let song = flac(&["TITLE=Run"]);
+        let files = ["1.flac", "2.flac", "inner/3.flac"].map(|file| (file, &song[..]));
+        let (folder, scanner) = music("beside", &files);
+        let (music, covers) = (&scanner.folder, &scanner.covers);
+        let arts = || read(&scanner).iter().map(|song| song.art.unwrap()).collect::<Vec<_>>();
+        assert_eq!(arts(), [Art::NONE; 3]);
+        let [red, blue] = [[200, 20, 30], [20, 30, 200]].map(|color| png(8, |_, _| color));
+        for picture in [&red, &blue] {
+            // Both are as large, and only a moment lies between them. The clock of
+            // some disks goes by a few thousandths of a second.
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(music.join("folder.png"), picture).unwrap();
+            let art = covers.keep(picture, music);
+            // One folder further down it says nothing.
+            assert_eq!(arts(), [art, art, Art::NONE]);
+        }
+        // A better name goes first, also as a link to a file elsewhere.
+        fs::write(folder.join("red.png"), &red).unwrap();
+        std::os::unix::fs::symlink(folder.join("red.png"), music.join("cover.png")).unwrap();
+        assert_eq!(arts()[0], covers.keep(&red, music));
+        for name in ["cover.png", "folder.png"] {
+            fs::remove_file(music.join(name)).unwrap();
+        }
+        assert_eq!(arts(), [Art::NONE; 3]);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -835,18 +1150,14 @@ mod tests {
         let scanner = Scanner {
             folder: folder.join("music"),
             cache: folder.join("cache"),
+            covers: Arc::new(Store::new(folder.join("covers"))),
             stop: Arc::default(),
         };
         // What is told at the end, with one song known from before.
         let told = |was_disk: bool| {
-            let song = Arc::new(song("x", 2000, "y", 1));
-            let known = Cached {
-                changed: 5,
-                size: 6,
-                song,
-            };
+            let known = Cached::new(song("x", 2000, "y", 1), (5, 6), None);
             scanner.remember(was_disk, &[known]).unwrap();
-            let (tx, rx) = std::sync::mpsc::channel::<Scanned>();
+            let (tx, rx) = mpsc::channel::<Scanned>();
             scanner.run(&tx);
             match rx.try_iter().last().unwrap().news {
                 ScanNews::Songs(songs) => Ok(songs.len()),

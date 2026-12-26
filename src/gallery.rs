@@ -1,13 +1,14 @@
-//! The pictures of the records on screen, made in the background from their
-//! covers and kept as long as there is room.
+//! The sleeves on screen, made in the background from covers and kept as long as
+//! there is room.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use image::RgbaImage;
 
-use crate::cover::{Cover, Tint};
+use crate::art::{Art, Store};
 use crate::library::Song;
 
 /// Bytes of pictures to keep. Those asked for last are kept in any case.
@@ -26,47 +27,40 @@ pub struct Cut {
 
 #[derive(Clone, Debug)]
 pub struct Want {
-    /// The name of the record, the same for all of its songs.
-    pub record: String,
-    /// Songs of it. The cover that most of them have is that of the record.
-    pub songs: Vec<PathBuf>,
+    /// Nothing while it is not known, and has to be read from the song.
+    pub art: Option<Art>,
+    pub song: PathBuf,
     /// Nothing, when only the colour is needed.
     pub cut: Option<Cut>,
 }
 
+/// What one worker does while the others do something else.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Job {
+    Paint(u64),
+    Read(PathBuf),
+}
+
 impl Want {
-    /// The colour of a song's record.
-    pub fn tint(song: &Song) -> Self {
-        Want {
-            record: song.record(),
-            songs: vec![song.path.clone()],
-            cut: None,
-        }
+    pub fn new(song: &Song, art: Option<Art>, cut: Option<Cut>) -> Self {
+        let song = song.path.clone();
+        Want { art, song, cut }
     }
 
-    /// The cover that one song carries itself, which can be another than that of
-    /// its record: a single, or the picture of its video.
-    pub fn own(song: &Song) -> Self {
-        Want {
-            record: own_name(song),
-            ..Want::tint(song)
+    fn job(&self) -> Job {
+        match self.art {
+            Some(art) => Job::Paint(art.id()),
+            None => Job::Read(self.song.clone()),
         }
     }
 }
 
-/// No record is called so, as each of them has the name of its artist first.
-fn own_name(song: &Song) -> String {
-    format!("\0{}", song.path.display())
-}
-
-/// What there is to know of a cover without painting it.
-struct Known {
-    tint: Tint,
-    /// There is no cover.
-    is_bare: bool,
-    /// How many songs told which cover it is. While the folders are read there
-    /// come more.
-    songs: usize,
+/// What the gallery has to tell.
+pub enum News {
+    /// More sleeves are ready.
+    Ready,
+    /// The cover of a song that had not been read.
+    Found(PathBuf, Art),
 }
 
 struct Made {
@@ -77,30 +71,30 @@ struct Made {
 
 #[derive(Default)]
 struct State {
-    known: HashMap<String, Known>,
-    made: HashMap<String, HashMap<Cut, Made>>,
+    /// By the number of the cover.
+    made: HashMap<u64, HashMap<Cut, Made>>,
     /// What is on screen and not made yet, the last of it first.
     wanted: Vec<Want>,
-    /// Records whose cover is being read.
-    at_work: HashSet<String>,
+    at_work: HashSet<Job>,
     /// Counts how often everything was forgotten. What was begun before is old.
     round: u64,
     time: u64,
 }
 
 struct Shared {
+    covers: Arc<Store>,
     state: Mutex<State>,
     /// There is something to make.
     news: Condvar,
-    /// More is ready.
-    tell: Box<dyn Fn() + Send + Sync>,
+    tell: Box<dyn Fn(News) + Send + Sync>,
 }
 
 pub struct Gallery(Arc<Shared>);
 
 impl Gallery {
-    pub fn open(tell: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn open(covers: Arc<Store>, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
         let shared = Arc::new(Shared {
+            covers,
             state: Mutex::default(),
             news: Condvar::new(),
             tell: Box::new(tell),
@@ -120,89 +114,65 @@ impl Gallery {
         Gallery(shared)
     }
 
-    /// `None` until the cover has been read.
-    pub fn tint(&self, record: &str) -> Option<Tint> {
-        Some(self.0.state().known.get(record)?.tint)
-    }
-
-    /// The colour of one song: from the cover it carries, else from its record.
-    pub fn tint_of(&self, song: &Song) -> Option<Tint> {
-        let state = self.0.state();
-        let own = state.known.get(&own_name(song))?;
-        match own.is_bare {
-            true => Some(state.known.get(&song.record())?.tint),
-            false => Some(own.tint),
-        }
-    }
-
-    /// Whether a song is known to carry no cover.
-    pub fn is_bare(&self, song: &Song) -> bool {
-        let state = self.0.state();
-        state.known.get(&own_name(song)).is_some_and(|own| own.is_bare)
-    }
-
     /// `None` until it has been made.
-    pub fn picture(&self, record: &str, cut: &Cut) -> Option<Arc<RgbaImage>> {
-        Some(self.0.state().made.get(record)?.get(cut)?.image.clone())
+    pub fn picture(&self, art: Art, cut: &Cut) -> Option<Arc<RgbaImage>> {
+        Some(self.0.state().made.get(&art.id())?.get(cut)?.image.clone())
     }
 
     /// Make these next, the first of them first, and forget what was wanted
     /// before.
-    pub fn want(&self, wants: Vec<Want>) {
+    pub fn want(&self, mut wants: Vec<Want>) {
         let mut state = self.0.state();
         state.time += 1;
         let time = state.time;
-        let mut wanted = Vec::new();
-        for want in wants {
-            let is_known = state.is_known(&want);
-            let made = want.cut.and_then(|cut| state.made.get_mut(&want.record)?.get_mut(&cut));
-            let is_made = made.map(|made| made.asked = time).is_some();
-            if !(is_known && (is_made || want.cut.is_none())) {
-                wanted.push(want);
+        wants.retain(|want| {
+            if let Some((art, cut)) = want.art.zip(want.cut)
+                && let Some(made) = state.made.get_mut(&art.id()).and_then(|cuts| cuts.get_mut(&cut))
+            {
+                made.asked = time;
             }
-        }
-        wanted.reverse();
-        state.wanted = wanted;
+            state.is_missing(want)
+        });
+        wants.reverse();
+        state.wanted = wants;
         if !state.wanted.is_empty() {
             self.0.news.notify_all();
         }
     }
 
-    /// Read every cover again.
+    /// Make all of them again.
     pub fn forget(&self) {
         let mut state = self.0.state();
         state.round += 1;
         state.wanted.clear();
-        state.known.clear();
         state.made.clear();
     }
 }
 
 impl State {
-    /// Whether its cover has been read, and from no fewer songs.
-    fn is_known(&self, want: &Want) -> bool {
-        let known = self.known.get(&want.record);
-        known.is_some_and(|known| known.songs >= want.songs.len())
+    /// Whether there is something to do for it.
+    fn is_missing(&self, want: &Want) -> bool {
+        let Some(art) = want.art else { return true };
+        let made = self.made.get(&art.id());
+        want.cut
+            .is_some_and(|cut| made.is_none_or(|cuts| !cuts.contains_key(&cut)))
     }
 
-    /// The next record to work on and all that is wanted of it.
+    /// The next cover to work on and all that is wanted of it.
     fn next(&mut self) -> Option<Vec<Want>> {
         let mut wanted = std::mem::take(&mut self.wanted);
         // It may have been made since it was asked for.
-        wanted.retain(|want| {
-            let made = self.made.get(&want.record);
-            let is_made = want
-                .cut
-                .is_none_or(|cut| made.is_some_and(|cuts| cuts.contains_key(&cut)));
-            !(is_made && self.is_known(want))
-        });
-        self.wanted = wanted;
-        let is_free = |want: &Want| !self.at_work.contains(&want.record);
-        let record = self.wanted.iter().rev().find(|want| is_free(want))?.record.clone();
-        let (mut own, rest): (Vec<Want>, Vec<Want>) = self.wanted.drain(..).partition(|want| want.record == record);
+        wanted.retain(|want| self.is_missing(want));
+        let job = wanted
+            .iter()
+            .rev()
+            .map(Want::job)
+            .find(|job| !self.at_work.contains(job));
+        let is_own = |want: &Want| Some(want.job()) == job;
+        let (mut own, rest): (Vec<Want>, Vec<Want>) = wanted.into_iter().partition(is_own);
         own.reverse();
         self.wanted = rest;
-        self.at_work.insert(record);
+        self.at_work.insert(job?);
         Some(own)
     }
 
@@ -240,63 +210,53 @@ impl Shared {
             };
             let round = state.round;
             drop(state);
-            let record = &wants[0].record;
-            let cover = Cover::of(&wants[0].songs);
-            {
-                let mut state = self.state();
-                if state.round == round {
-                    let (tint, songs) = (cover.tint, wants[0].songs.len());
-                    let is_bare = cover.is_bare();
-                    let before = state.known.insert(record.clone(), Known { tint, is_bare, songs });
-                    // With more songs it may be another cover. Then only those stay
-                    // that are made anew now.
-                    if before.is_some_and(|before| before.songs < songs)
-                        && let Some(made) = state.made.get_mut(record)
-                    {
-                        made.retain(|cut, _| wants.iter().any(|want| want.cut == Some(*cut)));
-                    }
-                }
-            }
+            let Want { art: known, song, .. } = &wants[0];
+            let art = known.unwrap_or_else(|| self.covers.read(song));
+            // Of some only the colour is wanted.
+            let cover = LazyCell::new(|| self.covers.open(art));
             for cut in wants.iter().filter_map(|want| want.cut) {
-                let image = cover.sleeve(&cut);
+                let image = Arc::new(cover.sleeve(&cut));
                 let mut state = self.state();
                 if state.round != round {
                     break;
                 }
-                let made = Made {
-                    image: Arc::new(image),
-                    asked: state.time,
-                };
-                state.made.entry(record.clone()).or_default().insert(cut, made);
+                let asked = state.time;
+                state
+                    .made
+                    .entry(art.id())
+                    .or_default()
+                    .insert(cut, Made { image, asked });
                 state.tidy();
             }
             state = self.state();
-            state.at_work.remove(record);
-            // Something of this record may have been wanted meanwhile.
+            state.at_work.remove(&wants[0].job());
+            if state.round == round {
+                // By now it is known, and the next drawing asks for what it lacks.
+                state.wanted.retain(|want| want.job() != Job::Read(song.clone()));
+            }
+            // Something of this cover may have been wanted meanwhile.
             self.news.notify_one();
-            (self.tell)();
+            // Told last, or another would begin to paint it as well. What was read
+            // before all was forgotten may be wrong by now.
+            let is_new = known.is_none() && state.round == round;
+            (self.tell)(match is_new {
+                true => News::Found(song.clone(), art),
+                false => News::Ready,
+            });
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
     use super::*;
-    use crate::library::by_place;
-    use std::path::Path;
+    use crate::art::tests::png;
 
     const LONG: Duration = Duration::from_secs(10);
-
-    fn want(record: &str, side: Option<u32>) -> Want {
-        Want {
-            record: record.into(),
-            songs: vec!["/nowhere/1.mp3".into()],
-            cut: side.map(cut),
-        }
-    }
 
     fn cut(side: u32) -> Cut {
         Cut {
@@ -306,77 +266,113 @@ mod tests {
         }
     }
 
+    fn want(song: &str, art: Option<Art>, side: Option<u32>) -> Want {
+        Want {
+            art,
+            song: song.into(),
+            cut: side.map(cut),
+        }
+    }
+
     #[test]
-    fn a_record_is_read_once_for_all_that_is_wanted_of_it() {
+    fn a_cover_is_opened_once_for_all_that_is_wanted_of_it() {
+        let art = Some(Art::NONE);
         let mut state = State {
             wanted: vec![
-                want("b", Some(1)),
-                want("a", Some(2)),
-                want("b", None),
-                want("a", Some(1)),
+                want("b", None, Some(1)),
+                want("a", art, Some(2)),
+                want("b", None, None),
+                want("c", art, Some(1)),
             ],
             ..State::default()
         };
-        let sides = |wants: Vec<Want>| wants.iter().map(|w| (w.record.clone(), w.cut)).collect::<Vec<_>>();
+        let cuts = |wants: Vec<Want>| wants.iter().map(|w| (w.job(), w.cut)).collect::<Vec<_>>();
+        let (paint, read) = (Job::Paint(0), Job::Read("b".into()));
         assert_eq!(
-            sides(state.next().unwrap()),
-            [("a".into(), Some(cut(1))), ("a".into(), Some(cut(2)))]
+            cuts(state.next().unwrap()),
+            [(paint.clone(), Some(cut(1))), (paint, Some(cut(2)))]
         );
-        // While it is read nobody else begins on it.
-        state.wanted.push(want("a", Some(3)));
+        // While it is painted nobody else begins on it.
+        state.wanted.push(want("a", art, Some(3)));
         assert_eq!(
-            sides(state.next().unwrap()),
-            [("b".into(), None), ("b".into(), Some(cut(1)))]
+            cuts(state.next().unwrap()),
+            [(read.clone(), None), (read, Some(cut(1)))]
         );
-        assert!(state.next().is_none());
+        assert!(state.next().is_none() && state.wanted.len() == 1);
     }
 
     #[test]
-    fn a_record_is_read_again_when_more_of_its_songs_are_known() {
+    fn a_song_that_was_not_read_tells_its_cover_and_shows_it() {
+        let folder = std::env::temp_dir().join(format!("mutty-gallery-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("cover.png"), png(64, |_, _| [20, 40, 200])).unwrap();
         let (tx, news) = channel();
-        let gallery = Gallery::open(move || tx.send(()).unwrap_or_default());
-        let picture = |side| gallery.picture("a", &cut(side));
-        let make = |wants| {
-            gallery.want(wants);
-            news.recv_timeout(LONG).unwrap();
+        let store = Arc::new(Store::new(folder.join("covers")));
+        let gallery = Gallery::open(store, move |news| tx.send(news).unwrap_or_default());
+        let song = folder.join("1.mp3");
+        gallery.want(vec![want(song.to_str().unwrap(), None, Some(4))]);
+        let Ok(News::Found(of, art)) = news.recv_timeout(LONG) else {
+            panic!("nothing was found")
         };
-        make(vec![want("a", Some(4))]);
-        let first = picture(4).unwrap();
-        // Another size leaves the first alone.
-        make(vec![want("a", Some(6))]);
-        assert!(picture(6).is_some() && Arc::ptr_eq(&picture(4).unwrap(), &first));
-        let mut more = want("a", Some(4));
-        more.songs.push("/nowhere/2.mp3".into());
-        make(vec![more.clone()]);
-        assert!(picture(6).is_none() && !Arc::ptr_eq(&picture(4).unwrap(), &first));
-        assert!(gallery.0.state().is_known(&more));
+        assert!(of == song && !art.is_none());
+        let first = gallery.picture(art, &cut(4)).unwrap();
+        assert!(first.get_pixel(1, 1).0[2] > 150);
+        // Another size leaves the first alone, and what is there is not made again.
+        gallery.want(vec![want("1", Some(art), Some(4)), want("1", Some(art), Some(6))]);
+        assert!(matches!(news.recv_timeout(LONG), Ok(News::Ready)));
+        assert!(gallery.picture(art, &cut(6)).is_some());
+        assert!(Arc::ptr_eq(&gallery.picture(art, &cut(4)).unwrap(), &first));
         gallery.forget();
-        assert!(picture(4).is_none() && gallery.0.state().wanted.is_empty());
+        assert!(gallery.picture(art, &cut(4)).is_none());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// What is told of a song when this happens while its cover is read, and
+    /// whether that leaves something to do.
+    fn meanwhile(name: &str, happens: impl FnOnce(&Gallery, Want)) -> (News, bool) {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+        let folder = std::env::temp_dir().join(format!("mutty-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Reading a pipe takes until somebody writes into it.
+        let cover = folder.join("cover.png");
+        mknodat(CWD, &cover, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let (tx, news) = channel();
+        let store = Arc::new(Store::new(folder.join("covers")));
+        let gallery = Gallery::open(store, move |news| tx.send(news).unwrap_or_default());
+        let song = want(folder.join("1.mp3").to_str().unwrap(), None, None);
+        gallery.want(vec![song.clone()]);
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(&cover).unwrap();
+        happens(&gallery, song);
+        std::io::Write::write_all(&mut pipe, &png(8, |_, _| [20, 40, 200])).unwrap();
+        drop(pipe);
+        let told = news.recv_timeout(LONG).unwrap();
+        let state = gallery.0.state();
+        let is_busy = !state.wanted.is_empty() || !state.at_work.is_empty();
+        std::fs::remove_dir_all(folder).unwrap();
+        (told, is_busy)
     }
 
     #[test]
-    fn a_song_without_a_cover_has_that_of_its_record() {
-        let gallery = Gallery::open(|| {});
-        let song = by_place(Path::new("/a/1.mp3"), Path::new("/"));
-        let blue = Tint::like(ratatui::style::Color::Rgb(20, 40, 200));
-        let know = |name: String, tint, is_bare| {
-            let known = Known {
-                tint,
-                is_bare,
-                songs: 1,
-            };
-            gallery.0.state().known.insert(name, known);
-        };
-        // Until its own is read, what was before stays.
-        know(song.record(), blue, false);
-        assert_eq!(gallery.tint_of(&song), None);
-        know(own_name(&song), Tint::LAMP, true);
-        assert_eq!((gallery.tint_of(&song), gallery.is_bare(&song)), (Some(blue), true));
-        know(own_name(&song), Tint::LAMP, false);
-        assert_eq!(
-            (gallery.tint_of(&song), gallery.is_bare(&song)),
-            (Some(Tint::LAMP), false)
-        );
+    fn a_song_that_is_wanted_again_while_it_is_read_is_read_once() {
+        let (told, is_busy) = meanwhile("once", |gallery, song| gallery.want(vec![song]));
+        assert!(matches!(told, News::Found(..)) && !is_busy);
+    }
+
+    #[test]
+    fn what_was_read_before_all_was_forgotten_is_not_told() {
+        let (told, _) = meanwhile("forgotten", |gallery, _| gallery.forget());
+        assert!(matches!(told, News::Ready));
+    }
+
+    #[test]
+    fn a_record_without_a_cover_has_a_sleeve() {
+        let (tx, news) = channel();
+        let store = Arc::new(Store::new(Path::new("/nowhere").into()));
+        let gallery = Gallery::open(store, move |news| tx.send(news).unwrap_or_default());
+        gallery.want(vec![want("/nowhere/1.mp3", Some(Art::NONE), Some(4))]);
+        news.recv_timeout(LONG).unwrap();
+        assert_eq!(gallery.picture(Art::NONE, &cut(4)).unwrap().width(), 4);
     }
 
     #[test]
@@ -390,28 +386,15 @@ mod tests {
             ..State::default()
         };
         let cuts = |times: [u64; 7]| (0..).zip(times).map(|(i, t)| (cut(i), made(t)));
-        state.made.insert("a".into(), cuts([1, 2, 3, 4, 5, 6, 9]).collect());
+        state.made.insert(1, cuts([1, 2, 3, 4, 5, 6, 9]).collect());
         state.tidy();
-        let mut left: Vec<u64> = state.made["a"].values().map(|m| m.asked).collect();
+        let mut left: Vec<u64> = state.made[&1].values().map(|m| m.asked).collect();
         left.sort();
         assert_eq!(left, [2, 3, 4, 5, 6, 9]);
         // Too much of it at once stays all the same, and nothing else does.
-        state.made.insert("a".into(), cuts([9, 9, 9, 9, 9, 9, 8]).collect());
-        state.made.insert("b".into(), cuts([9, 7, 6, 5, 4, 3, 2]).collect());
+        state.made.insert(1, cuts([9, 9, 9, 9, 9, 9, 8]).collect());
+        state.made.insert(2, cuts([9, 7, 6, 5, 4, 3, 2]).collect());
         state.tidy();
-        assert_eq!((state.made["a"].len(), state.made["b"].len()), (6, 1));
-    }
-
-    #[test]
-    fn pictures_come_with_news() {
-        let (tx, news) = channel();
-        let gallery = Gallery::open(move || tx.send(()).unwrap_or_default());
-        assert!(gallery.tint("a").is_none());
-        gallery.want(vec![want("a", Some(4))]);
-        news.recv_timeout(LONG).unwrap();
-        assert_eq!(gallery.tint("a"), Some(Tint::LAMP));
-        assert_eq!(gallery.picture("a", &cut(4)).unwrap().width(), 4);
-        gallery.forget();
-        assert!(gallery.picture("a", &cut(4)).is_none());
+        assert_eq!((state.made[&1].len(), state.made[&2].len()), (6, 1));
     }
 }

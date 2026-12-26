@@ -354,16 +354,18 @@ impl Screen {
         app.tend_notes();
 
         let subject = app.subject().cloned();
-        if let Some(song) = &subject {
-            self.now = self.gallery.tint_of(song).unwrap_or(self.now);
-        }
+        let shown = subject.as_ref().and_then(|song| app.arts.shown(song));
+        // The cover of its record is there first, but a file from elsewhere may
+        // carry another.
+        let own = |song: &Song| Want::new(song, app.arts.own(song), None);
+        self.now = shown.map_or(self.now, |art| art.tint);
         let colors = Colors::of(app, self.now);
         let window = Style::new().fg(colors.text).bg(colors.ground());
         f.buffer_mut().set_style(area, window);
 
         let (mut hits, mut row) = (Vec::new(), None);
         // The colour of the window, also where no sleeve shows.
-        let mut wants: Vec<Want> = subject.iter().map(|song| Want::own(song)).collect();
+        let mut wants: Vec<Want> = subject.iter().map(|song| own(song)).collect();
         let (mut lines, mut headings, mut sleeves) = (Lines::new(area), Vec::new(), Vec::new());
         for frame in &app.placed.frames {
             lines.around(*frame);
@@ -371,6 +373,7 @@ impl Screen {
         let mut canvas = Canvas {
             f,
             gallery: &self.gallery,
+            arts: &app.arts,
             dots: app.settings.pictures.cell(),
             shape: app.cell,
             wants: &mut wants,
@@ -454,22 +457,18 @@ impl Screen {
                     app.row.filter(|_| app.help.is_none()).map(|(row, _)| row),
                 );
             }
-            None if app.help.is_some() => help::draw_over(&mut canvas, app, area),
+            None if app.help.is_some() => app.help = Some(help::draw_over(&mut canvas, app, area)),
             None => {}
         }
         menu::draw(&mut canvas, app, area);
         form::draw(&mut canvas, app, area);
-        // The colour of the next record, before it plays.
+        // The next cover, before it is on.
         let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
-        wants.extend(next.map(|song| Want { cut, ..Want::own(song) }));
-        // Songs of one record can carry different covers. Which of them is that of
-        // the record is not known before the songs are.
+        wants.extend(next.map(|song| Want::new(song, app.arts.shown(song), cut)));
+        wants.extend(next.map(|song| Want::new(song, app.arts.own(song), None)));
+        // Most covers are known as soon as what was kept of the folders has been
+        // read, and need not be looked for in the songs.
         if !app.browser.is_empty() || app.reading.is_empty() {
-            for want in &mut wants {
-                if let Some(songs) = app.browser.samples(&want.record) {
-                    want.songs = songs.to_vec();
-                }
-            }
             self.gallery.want(wants);
         }
         app.hits = hits;

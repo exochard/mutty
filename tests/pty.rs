@@ -1428,6 +1428,9 @@ impl Drop for Bus {
     }
 }
 
+/// What a player says of its song.
+type Data = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
+
 #[test]
 fn media_keys_and_the_panel_work() {
     let home = home("desktop");
@@ -1464,7 +1467,6 @@ fn media_keys_and_the_panel_work() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(player.get_property::<i64>("Position").unwrap() > before + 200_000);
 
-    type Data = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
     let data: Data = player.get_property("Metadata").unwrap();
     let told = format!("{data:?}");
     for wanted in ["Long[31m Way", "Otto", "Fields", "/music/4.opus", "I64(6000"] {
@@ -1495,7 +1497,6 @@ fn media_keys_and_the_panel_work() {
     ask("Stop");
     bus.hear("Stopped");
 
-    // Told to quit, it leaves nothing behind.
     let place = "/org/mpris/MediaPlayer2";
     let root = zbus::blocking::Proxy::new(
         &bus.connection,
@@ -1503,11 +1504,8 @@ fn media_keys_and_the_panel_work() {
         place,
         "org.mpris.MediaPlayer2",
     );
-    let run = t.home.join("run");
-    assert_eq!(fs::read_dir(&run).unwrap().count(), 1);
     root.unwrap().call_method("Quit", &()).unwrap();
     assert!(t.ended().success());
-    assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
 }
 
 #[test]
@@ -1517,20 +1515,19 @@ fn a_cover_reaches_the_panel_and_a_second_player_has_its_own_name() {
     let folder = home.join("covers");
     fs::create_dir_all(&folder).unwrap();
     fs::copy(music().join("4.opus"), folder.join("4.opus")).unwrap();
-    fs::write(folder.join("cover.jpg"), "a picture").unwrap();
+    let picture = folder.join("cover.png");
+    cover(&picture, [200, 20, 30]);
     let mut command = Command::new(BIN);
     command.arg(folder.join("4.opus"));
     let mut t = Term::run(home, command);
     t.see("1/1  0:0");
     bus.hear("mpris:artUrl");
-    let covers = fs::read_dir(t.home.join("run"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let cover = fs::read_dir(covers).unwrap().next().unwrap().unwrap().path();
-    assert_eq!(fs::read_to_string(cover).unwrap(), "a picture");
+    let data: Data = bus.player("mutty").get_property("Metadata").unwrap();
+    let told: &str = data["mpris:artUrl"].downcast_ref().unwrap();
+    // The panel gets the copy on this machine, not the file on a disk that may go.
+    let cover = Path::new(told.strip_prefix("file://").unwrap());
+    assert!(cover.starts_with(t.home.join("cache/mutty/covers")), "{told}");
+    assert_eq!(fs::read(cover).unwrap(), fs::read(picture).unwrap());
 
     let mut command = Command::new(BIN);
     command.arg(music());
@@ -1559,6 +1556,42 @@ fn a_cover_reaches_the_panel_and_a_second_player_has_its_own_name() {
     }
     t.keys("q");
     assert!(t.ended().success());
+}
+
+/// A picture of one colour.
+fn cover(file: &Path, color: [u8; 3]) {
+    let picture = image::RgbImage::from_pixel(8, 8, image::Rgb(color));
+    picture.save(file).unwrap();
+}
+
+#[test]
+fn a_file_from_elsewhere_has_its_own_cover() {
+    let home = home("own-cover");
+    let bus = Bus::start(&home);
+    // The same record is in the library too, with another cover.
+    for (folder, color) in [("empty", [200, 20, 30]), ("elsewhere", [20, 30, 200])] {
+        let folder = home.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::copy(music().join("4.opus"), folder.join("4.opus")).unwrap();
+        cover(&folder.join("cover.png"), color);
+    }
+    let own = fs::read(home.join("elsewhere/cover.png")).unwrap();
+    let mut command = Command::new(BIN);
+    command.arg(home.join("elsewhere/4.opus"));
+    let t = Term::run(home, command);
+    t.see("1/1  0:0");
+    bus.hear("mpris:artUrl");
+    let start = Instant::now();
+    loop {
+        let data: Data = bus.player("mutty").get_property("Metadata").unwrap();
+        let told = data.get("mpris:artUrl").map(|url| url.downcast_ref::<&str>().unwrap());
+        let shown = told.and_then(|url| fs::read(url.strip_prefix("file://")?).ok());
+        if shown.as_ref() == Some(&own) {
+            break;
+        }
+        assert!(start.elapsed() < LIMIT, "it is shown with {told:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

@@ -1,18 +1,15 @@
-//! Covers: where a record keeps its own, the colour it is remembered by, and
-//! the pictures the screen is made of.
+//! Covers: the colour one is remembered by, and the pictures the screen is made
+//! of.
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use image::imageops::FilterType;
-use image::{Rgb, Rgb32FImage, RgbImage, Rgba, RgbaImage, imageops};
-use lofty::prelude::*;
+use image::{DynamicImage, Rgb, Rgb32FImage, RgbImage, Rgba, RgbaImage, imageops};
 use ratatui::style::Color;
+use serde::{Deserialize, Serialize};
 
 use crate::dots;
 use crate::gallery::Cut;
-use crate::library::tags;
 use crate::term::contain;
 
 /// A sleeve that is not in hand keeps this much of its light.
@@ -24,7 +21,7 @@ const CRISP: f32 = 0.9;
 const RIM: u32 = 100;
 
 /// The colour a cover is remembered by, without its lightness.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tint {
     chroma: f32,
     hue: f32,
@@ -164,21 +161,30 @@ pub struct Cover {
 }
 
 impl Cover {
+    /// That of a record which has none.
+    pub const BARE: Cover = Cover {
+        image: None,
+        tint: Tint::LAMP,
+    };
+
+    #[cfg(test)]
     pub fn is_bare(&self) -> bool {
         self.image.is_none()
     }
 
-    pub fn of(songs: &[PathBuf]) -> Self {
-        let image = of_record(songs).and_then(|bytes| contain(|| image::load_from_memory(&bytes).ok()).flatten());
-        let image = image.map(|image| {
-            let side = image.width().min(image.height());
-            let left = side - side / RIM * 2;
-            let (x, y) = ((image.width() - left) / 2, (image.height() - left) / 2);
-            image.crop_imm(x, y, left, left).into_rgb8()
-        });
+    /// A picture from its bytes, if that is what they are.
+    pub fn decode(picture: &[u8]) -> Option<DynamicImage> {
+        contain(|| image::load_from_memory(picture).ok()).flatten()
+    }
+
+    pub fn new(image: &DynamicImage) -> Self {
+        let side = image.width().min(image.height());
+        let left = side - side / RIM * 2;
+        let (x, y) = ((image.width() - left) / 2, (image.height() - left) / 2);
+        let image = image.crop_imm(x, y, left, left).into_rgb8();
         Cover {
-            tint: image.as_ref().map_or(Tint::LAMP, Tint::of),
-            image,
+            tint: Tint::of(&image),
+            image: Some(image),
         }
     }
 
@@ -268,55 +274,6 @@ fn channels(color: Color) -> [f32; 3] {
         Color::Rgb(r, g, b) => [r, g, b].map(f32::from),
         _ => [0.0; 3],
     }
-}
-
-/// The picture that most of these songs have, and among several the first. Now
-/// and then a song comes with one of its own, such as a still of its video.
-pub fn of_record(songs: &[PathBuf]) -> Option<Vec<u8>> {
-    let mut found: Vec<(Vec<u8>, usize)> = Vec::new();
-    let most = |found: &[(Vec<u8>, usize)]| (0..found.len()).rev().max_by_key(|i| found[*i].1);
-    for (i, song) in songs.iter().enumerate() {
-        let Some(own) = picture(song) else { continue };
-        match found.iter_mut().find(|(known, _)| *known == own) {
-            Some((_, count)) => *count += 1,
-            None => found.push((own, 1)),
-        }
-        // Whether those that are left can still change it. Reading them can mean
-        // to wait for a disk.
-        let left = songs.len() - 1 - i;
-        let Some(best) = most(&found) else { continue };
-        let others = found.iter().enumerate().filter(|(other, _)| *other != best);
-        let highest = others.map(|(_, (_, count))| count + left).max().unwrap_or(left);
-        if found[best].1 > highest {
-            break;
-        }
-    }
-    let best = most(&found)?;
-    Some(found.swap_remove(best).0)
-}
-
-/// The cover of a song as it is kept, in the song or beside it.
-fn picture(song: &Path) -> Option<Vec<u8>> {
-    embedded(song).or_else(|| beside(song))
-}
-
-fn embedded(song: &Path) -> Option<Vec<u8>> {
-    let file = tags(song, true)?;
-    let tag = file.primary_tag().or_else(|| file.first_tag())?;
-    Some(tag.pictures().first()?.data().to_vec())
-}
-
-/// `cover.jpg` and its usual relatives in the song's folder.
-fn beside(song: &Path) -> Option<Vec<u8>> {
-    const NAMES: [&str; 4] = ["cover", "folder", "front", "album"];
-    let rank = |path: &Path| {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-        matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp").then(|| NAMES.iter().position(|n| *n == stem))?
-    };
-    let files = fs::read_dir(song.parent()?).ok()?.flatten().map(|e| e.path());
-    let (_, best) = files.filter_map(|p| Some((rank(&p)?, p))).min()?;
-    fs::read(best).ok()
 }
 
 /// The few colours a picture is made of and how many pixels have each: it is
@@ -451,34 +408,9 @@ mod tests {
     }
 
     #[test]
-    fn a_record_has_the_cover_that_most_of_its_songs_have() {
-        let folder = std::env::temp_dir().join(format!("mutty-covers-{}", std::process::id()));
-        let songs: Vec<PathBuf> = (0..5).map(|i| folder.join(format!("{i}/1.mp3"))).collect();
-        let give = |covers: [&str; 5]| {
-            for (song, cover) in songs.iter().zip(covers) {
-                fs::create_dir_all(song.parent().unwrap()).unwrap();
-                fs::write(song.with_file_name("cover.jpg"), cover).unwrap();
-            }
-            String::from_utf8(of_record(&songs).unwrap()).unwrap()
-        };
-        assert_eq!(give(["still", "sleeve", "sleeve", "sleeve", "other"]), "sleeve");
-        assert_eq!(give(["a", "b", "a", "b", "c"]), "a");
-        assert_eq!(give(["a", "b", "b", "a", "c"]), "a");
-        assert_eq!(give(["a", "b", "b", "c", "a"]), "a");
-        assert_eq!(give(["a", "b", "c", "d", "e"]), "a");
-        assert_eq!(give(["a", "b", "c", "d", "b"]), "b");
-        fs::remove_dir_all(&folder).unwrap();
-        assert!(of_record(&songs).is_none() && of_record(&[]).is_none());
-    }
-
-    #[test]
-    fn a_picture_that_cannot_be_read_is_no_picture() {
-        let folder = std::env::temp_dir().join(format!("mutty-cover-{}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("cover.png"), "this is no picture").unwrap();
-        let cover = Cover::of(&[folder.join("1.mp3")]);
-        assert_eq!((cover.tint, cover.sleeve(&cut([9, 8], true)).width()), (Tint::LAMP, 9));
-        fs::remove_dir_all(folder).unwrap();
+    fn a_record_without_a_cover_has_a_plain_sleeve() {
+        assert!(Cover::decode(b"this is no picture").is_none());
+        assert_eq!(Cover::BARE.sleeve(&cut([9, 8], true)).width(), 9);
     }
 
     #[test]

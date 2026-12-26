@@ -9,13 +9,12 @@ mutty is one process. libmpv decodes and plays inside it, and ratatui draws the 
 | main (`main.rs`, `app.rs`) | all state, and every byte written to the terminal | |
 | `mpv-events` (`engine.rs`) | waiting for the events of the playing core | `EngineEvent` |
 | `input` | crossterm's reader | keys, clicks, pastes, sizes |
-| `scan` (`library.rs`) | the walk through the music folders; reads tags on all processors. Changes to files come before it (`files.rs`) | `Filed`, `Scanned` |
-| `covers` (`gallery.rs`) | the covers on screen: finding them, decoding them and making them dots; half as many as there are processors | `Ready`, when more are |
+| `scan` (`library.rs`) | the walk through the music folders; reads tags and covers on all processors. Changes to files come before it (`files.rs`) | `Filed`, `Scanned` |
+| `covers` (`gallery.rs`) | the covers on screen: decoding them and making them dots; half as many as there are processors | `Ready`, when more are; `Cover`, for a song the scan has not come to |
 | `analysis` (`analysis.rs`) | a second, silent mpv core for one song | nothing; the drawing reads what has been heard so far |
 | `notes` (`notes.rs`) | the same for the notes of the song that plays, and then of the next one | `Ready`, when all are found |
 | `tuning` (`tuning.rs`) | the same twice for the song that plays, and then for the next one, while songs are tuned | `Heard`, when a song has its recipe |
 | `desktop` (`desktop.rs`) | the connection to the session's D-Bus; zbus answers calls on threads of its own | `Wish` |
-| `panel-cover` (`desktop.rs`) | finding the cover of the song that plays, for the panel | nothing; `desktop` keeps it as a file |
 | `settings`, `signals` | watching the settings file; SIGTERM, SIGINT, SIGHUP | `Settings`, `End` |
 
 Workers report through one channel. The main loop draws, waits for a message or the next moment that changes the picture, applies everything that has arrived, and draws again. With nothing playing it sleeps.
@@ -29,7 +28,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, what was added by hand, and what comes next as the screen shows it. `resume.rs` keeps both for the next time.
 - `library.rs`: songs, their sorting, the scan and its cache.
 - `files.rs`: changing the tags of songs, and the trash. `tags.rs`: the tags of a file as the bytes they are, taken out and put back. `form.rs`: the names, dates and numbers of songs while they are edited, and what has to be written then. `typed.rs`: a line of text with a cursor in it.
-- `cover.rs`: the cover of a record, the colours in it, and the sleeve made from it in the size it is drawn in. `gallery.rs`: makes them in the background, the first on screen first, and keeps them while there is room.
+- `art.rs`: which cover a song and its record have, and the copy of each cover on this machine. `cover.rs`: the colours in a cover, and the sleeve made from it in the size it is drawn in. `gallery.rs`: makes the sleeves in the background, the first on screen first, and keeps them while there is room.
 - `dots.rs`: cells as dots, eight or two to each. It knows the character for every pattern of dots, and leaves each cell of a cover the two colours that come closest to it.
 - `app.rs`: what each key, click and message does.
 - `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/letters.rs` has the large letters, `ui/lines.rs` the lines between the panes. `ui/stage.rs` has the title and the wave, `ui/about.rs` the facts of the song that plays, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/form.rs` the names that are edited, `ui/commands.rs` the commands while one is typed, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
@@ -51,7 +50,9 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.
-- A record has one cover and one colour, whichever of its songs is asked for: those that most of a few songs spread over it carry, and the first of them where none has more. The song that plays is shown with the cover it carries itself, which also colours the screen, and with that of its record where it has none.
+- A record has one cover and one colour, whichever of its songs is asked for: those that most of its songs carry, and the first of them where none has more. The song that plays is shown with the cover it carries itself, which also colours the screen, and with that of its record where it has none.
+- The disk with the music is taken to be slow, as one over a network is. The scan opens a file once, for its tags and its cover, and only when the file or the cover beside it has changed. A cover goes by a number made from its bytes (`Art`), is copied once to `covers/` in the cache folder, and its colour is kept with the song. So a screen is drawn in its colours without waiting for that disk, and a song's file is opened for its cover only where the copy is missing or the scan has not come to it.
+- A first scan reads one song of each folder before all the others, so that every record soon has a name and a cover. What it has read is saved after two seconds and then again and again, so that leaving early costs little. When the disk fails, nothing is concluded from it: `art: None` stands for a cover that is not known, and such a song is read again the next time. A picture that is damaged counts as none. `SONG_VERSION` goes up when `Song` is kept in another form, and `CACHE_VERSION` when anything else about the cache of a folder changes. Copies that no song has had for thirty days are removed after a scan.
 - Everything on screen is a character in a cell, covers and large letters too, so ratatui sends only the cells that changed and a screen that stands still sends nothing.
 - A view with `lines` has a frame around each of its panes, and neighbours share the line between them. A view inside another uses the lines that are there. What a pane is called stands in the line above it.
 - The sound that is heard is never touched unless songs are tuned, and then only by the filter in `filter/`. What mutty knows of the sound comes from other cores, which write samples into a pipe.

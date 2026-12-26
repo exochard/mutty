@@ -15,7 +15,7 @@ use crate::queue::Queue;
 
 /// What was kept in another form is not read. A queue holds songs, so theirs
 /// counts too.
-const VERSION: u32 = library::CACHE_VERSION * 1000 + 1;
+const VERSION: u32 = library::SONG_VERSION * 1000 + 1;
 /// Between two writings while something changes, for the day the power goes.
 const PACE: Duration = Duration::from_secs(10);
 

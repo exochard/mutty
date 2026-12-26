@@ -2,6 +2,7 @@
 
 mod analysis;
 mod app;
+mod art;
 mod browser;
 mod command;
 mod config;
@@ -29,6 +30,7 @@ mod ui;
 
 use std::io::{ErrorKind, Write, stdout};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,10 +44,11 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use app::{App, Msg, Next};
+use art::Store;
 use config::Source;
 use dots::Way;
 use engine::Engine;
-use gallery::Gallery;
+use gallery::{Gallery, News};
 
 const HELP: &str = "\
 mutty plays the music on your disk and takes its colours from the cover of
@@ -188,14 +191,20 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     watch_signals(tx.clone())?;
 
     let news = tx.clone();
+    let covers = Arc::new(Store::new(app::cache_folder().join("covers")));
     // Without a main loop there is no screen to draw them on.
-    let gallery = Gallery::open(move || drop(news.send(Msg::Ready)));
+    let gallery = Gallery::open(covers.clone(), move |more| {
+        let _ = news.send(match more {
+            News::Ready => Msg::Ready,
+            News::Found(song, art) => Msg::Cover(song, art),
+        });
+    });
     let screen = ui::Screen::new(gallery);
     let session = term::Session::enter(settings.mouse)?;
     read_input(tx.clone())?;
     watch_settings(source.path.clone(), seen, tx.clone())?;
 
-    let mut app = App::new(settings, source, start.here, engine, tx);
+    let mut app = App::new(settings, source, start.here, engine, covers, tx);
     if start.files.is_empty() {
         app.resume();
     } else {
