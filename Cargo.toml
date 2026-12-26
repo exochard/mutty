@@ -13,6 +13,10 @@ publish = false
 [workspace]
 members = ["filter"]
 
+# Tests hear whole songs, and without this seven times slower than mutty does.
+[profile.dev]
+opt-level = 1
+
 # Songs are run through it by the thousand samples, in tests too.
 [profile.dev.package.mutty-filter]
 opt-level = 3
