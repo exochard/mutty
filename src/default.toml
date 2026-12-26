@@ -433,10 +433,10 @@ replaygain = "no"
 output = ""
 
 # mutty's own sound. It hears each song in the background and gives back what
-# that is short of: bass or treble, the edge of drums, quiet detail, width, and
-# the loudness that songs have in common. `S` switches it on and off, and `c`
-# plays the song as it is, equally loud, to compare. While it is on, replaygain
-# rests.
+# that is short of: bass or treble, the edge of drums, quiet detail, width. Quiet
+# songs come up to the loudness of streaming, louder ones stay as they are. `S`
+# switches it on and off, and `c` plays the song as it is, equally loud, to
+# compare. While it is on, replaygain rests.
 [tuning]
 on = false
 # Percent, up to 200.

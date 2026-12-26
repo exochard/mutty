@@ -38,7 +38,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -320,7 +320,7 @@ mod tests {
         let [song, out] = ["song.flac", "out"].map(|name| folder.join(name));
         let made = Command::new("ffmpeg")
             .args(["-loglevel", "error", "-f", "lavfi", "-i"])
-            .arg("aevalsrc=0.3*sin(330*t)*mod(-2*t\\,1)|0.2*sin(2000*t):s=48000:d=2")
+            .arg("aevalsrc=0.9*sin(330*t)*exp(-30*mod(t\\,0.5))|0.02*sin(2000*t):s=48000:d=2")
             .arg(&song)
             .status();
         assert!(made.unwrap().success());

@@ -69,7 +69,7 @@ It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between
 
 **Your files.** `e` and `D` act on the song or record under the cursor, or on everything you have marked. `:rename artist` renames an artist on all their records in the open folder. mutty writes the tags of Opus, Vorbis, FLAC and MP3 files and leaves the file names alone. Only the fields you edit change; covers, other tags and the sound stay byte for byte. It reads the new file back before it replaces the old one. `D` moves files to your desktop's trash, and `u` brings them back.
 
-**The sound.** mutty leaves it alone until you press `S`. Then it hears each song once in the background, compares it with what recordings usually measure, and gives back what the song is short of: bass or treble, the edge of the drums, quiet detail, width. Every song comes out about as loud as the others. `c` switches to the song as it is, at the same loudness, so your ears can judge. It cannot bring back what MP3 or Opus left out, and plays surround sound in stereo. `[tuning]` in the settings has its strength and a bass and treble of your own.
+**The sound.** mutty leaves it alone until you press `S`. Then it hears each song once in the background, compares it with what recordings usually measure, and gives back what the song is short of: bass or treble, the edge of the drums, quiet detail, width. Quiet songs come up to the loudness of streaming; louder ones stay as loud as they are. `c` switches to the song as it is, at the same loudness, so your ears can judge. It cannot bring back what MP3 or Opus left out, and plays surround sound in stereo. `[tuning]` in the settings has its strength and a bass and treble of your own.
 
 **The mouse.** Click to choose, double-click to play, right-click for the menu. Click the wave to seek, or the cover to give the song the whole screen.
 
@@ -135,7 +135,6 @@ The code of the tuning is mutty's own. The ideas in it are other people's:
 - The balance that songs are brought towards is that of 12,345 popular recordings, measured by Anders Elowsson and Anders Friberg in [Long-term Average Spectrum in Popular Music and its Relation to the Level of the Percussion](https://www.diva-portal.org/smash/get/diva2:1108529/FULLTEXT02) (AES 142, 2017), after work by Pedro Pestana and others.
 - Loudness follows ITU-R BS.1770, the standard of broadcasting and streaming.
 - Lifting a hit by the difference of a fast and a slow envelope is the principle of the Transient Designer by SPL.
-- The overtones of the bass come from research on virtual bass by [Adam Hill and Malcolm Hawksford](https://adamjhill.com/AJHILL/wp-content/uploads/2017/05/Hill-Hawksford-CEEC-2010.pdf) and [Eloi Moliner and others](https://dafx2020.mdw.ac.at/proceedings/papers/DAFx2020_paper_40.pdf).
 - Letting the low end cross from ear to ear goes back to Benjamin Bauer, and to [bs2b](https://bs2b.sourceforge.net/) by Boris Mikhaylov.
 - The limiter follows [Geraint Luff's design](https://signalsmith-audio.co.uk/writing/2022/limiter/), the filters Robert Bristow-Johnson's cookbook, and the crossovers Siegfried Linkwitz and Russ Riley.
 

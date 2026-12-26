@@ -12,10 +12,20 @@ use mutty_filter::chain::{CENTRES, Chain, Filter, Memory, Pair, Recipe, decibels
 pub const RATE: usize = 48_000;
 const WINDOW: usize = 8192;
 
-/// How loud every song should be, after ITU-R BS.1770, as streaming has it.
+/// How loud a quiet song becomes, after ITU-R BS.1770, as streaming has it. One
+/// that is louder stays so: made quieter, it would seem to have lost its bass and
+/// its drums.
 const LOUDNESS: f64 = -14.0;
 /// Decibels the limiter may take from the highest peaks to get there.
 const PRESSED: f64 = 3.0;
+/// Decibels between the loudness of a song and its highest peak. At the first a
+/// record is pressed so hard that a drum has no room to stand out further: the
+/// limiter would only take it back. At the second there is room enough.
+const CREST: [f64; 2] = [10.0, 14.0];
+
+/// Decibels of bass that every song is given. The treated song is as loud as it
+/// was, so without them all that comes up above the bass would take some from it.
+const WARMTH: f64 = 2.0;
 
 /// The balance is looked at in steps of a sixth of an octave.
 const STEPS: usize = 54;
@@ -123,6 +133,7 @@ impl Loudness {
 /// Hears a song once and keeps what a recipe is made from.
 pub struct Measure {
     loudness: Loudness,
+    peak: f64,
     fft: Arc<dyn RealToComplex<f64>>,
     shape: Vec<f64>,
     held: Vec<Pair>,
@@ -135,6 +146,7 @@ impl Measure {
         let turn = std::f64::consts::TAU / WINDOW as f64;
         Measure {
             loudness: Loudness::new(),
+            peak: 0.0,
             fft: RealFftPlanner::new().plan_fft_forward(WINDOW),
             shape: (0..WINDOW).map(|i| 0.5 - 0.5 * (i as f64 * turn).cos()).collect(),
             held: Vec::with_capacity(WINDOW),
@@ -144,6 +156,7 @@ impl Measure {
 
     pub fn hear(&mut self, sound: Pair) {
         self.loudness.hear(sound);
+        self.peak = self.peak.max(sound[0].abs()).max(sound[1].abs());
         self.held.push(sound);
         if self.held.len() == WINDOW {
             self.weigh();
@@ -224,6 +237,12 @@ impl Measure {
         decibels(sides) - decibels(middle)
     }
 
+    /// How much room its drums have, from 0 to 1.
+    fn space(&self) -> f64 {
+        let crest = decibels(self.peak * self.peak) - self.loudness.total().unwrap_or(0.0);
+        ((crest - CREST[0]) / (CREST[1] - CREST[0])).clamp(0.0, 1.0)
+    }
+
     /// What the song needs, but for its level.
     pub fn recipe(&self, taste: Taste) -> Recipe {
         let one_sided = self.one_sided();
@@ -235,9 +254,8 @@ impl Measure {
         };
         Recipe {
             tone: fit(&self.curve(taste)).map(|gain| gain as f32),
-            strike: (0.6 * taste.strength) as f32,
+            strike: (0.3 * self.space() * taste.strength) as f32,
             detail: (0.2 * taste.strength) as f32,
-            weight: (0.16 * taste.strength) as f32,
             room: (room * taste.strength) as f32,
             ..Recipe::PLAIN
         }
@@ -252,23 +270,25 @@ impl Measure {
             let off = balance[step];
             // Where there is next to nothing, there is only noise to bring up.
             let there = ((off + 24.0) / 12.0).clamp(0.0, 1.0);
-            // Much bass or treble is mostly meant. Too much in between is mud
-            // below and sharpness above.
-            let kept = if at < 200.0 {
-                8.0
+            // Much bass is meant, and much treble mostly. Too much in between is
+            // mud below and sharpness above.
+            let kept = if at < 140.0 {
+                f64::INFINITY
             } else if at < 4000.0 {
                 2.0
             } else {
                 5.0
             };
+            // What a compressed file has left at the very top is coarse.
+            let most = if at < 7000.0 { 7.0 } else { 4.0 };
             let wanted = if off < 0.0 {
-                (-0.8 * off).min(8.0) * there
+                (-0.8 * off).min(most) * there
             } else {
                 -((off - kept).max(0.0) * 0.5).min(5.0)
             };
             // Below the lowest string and above the last overtone less and less.
             let edge = ((at / 28.0).log2()).clamp(0.0, 1.0) * ((18_000.0 / at).log2() * 2.0).clamp(0.0, 1.0);
-            let own = taste.bass * (1.0 - (at / 110.0).log2()).clamp(0.0, 1.0)
+            let own = (taste.bass + WARMTH * share) * (1.0 - (at / 110.0).log2()).clamp(0.0, 1.0)
                 + taste.treble * ((at / 3500.0).log2()).clamp(0.0, 1.0);
             wanted * edge * share + own
         })
@@ -385,10 +405,12 @@ impl Trial {
         let peak = |peak: f64| decibels(peak * peak);
         let treated = whole + treated - bare - Self::QUIET;
         let treated_peak = peak(self.peaks[0]) - Self::QUIET;
-        // The loudest both can be without pressing their peaks too hard.
+        // As loud as both can be without pressing their peaks too hard, and never
+        // quieter than the song is.
         let loudness = LOUDNESS
             .min(treated - treated_peak + PRESSED)
-            .min(whole - peak(self.peaks[1]) + PRESSED);
+            .min(whole - peak(self.peaks[1]) + PRESSED)
+            .max(whole);
         Recipe {
             level: (loudness - treated) as f32,
             bare_level: (loudness - whole) as f32,
@@ -457,11 +479,7 @@ mod tests {
 
     #[test]
     fn both_versions_of_a_song_are_equally_loud() {
-        let mut measure = Measure::new();
-        sound(12, song).for_each(|pair| measure.hear(pair));
-        let mut trial = Trial::new(&measure, measure.recipe(EVEN));
-        sound(12, song).for_each(|pair| trial.hear(pair));
-        let recipe = trial.recipe();
+        let recipe = recipe_of(song);
         let loudness = [0.0, 1.0].map(|mix| {
             let mut chain = Chain::new(RATE as f64, Recipe { mix, ..recipe });
             let mut loudness = Loudness::new();
@@ -469,7 +487,61 @@ mod tests {
             loudness.total().unwrap()
         });
         assert!((loudness[0] - loudness[1]).abs() < 0.3, "{loudness:?}");
-        assert!(loudness[0] < LOUDNESS + 0.3);
+    }
+
+    /// The same song as it is after a hard limiter.
+    fn pressed(t: f64) -> Pair {
+        song(t).map(|v| (v * 12.0).tanh() * 0.95)
+    }
+
+    fn recipe_of(wave: fn(f64) -> Pair) -> Recipe {
+        let mut measure = Measure::new();
+        sound(12, wave).for_each(|pair| measure.hear(pair));
+        let mut trial = Trial::new(&measure, measure.recipe(EVEN));
+        sound(12, wave).for_each(|pair| trial.hear(pair));
+        trial.recipe()
+    }
+
+    #[test]
+    fn a_loud_song_stays_as_loud_as_it_is() {
+        let recipe = recipe_of(pressed);
+        assert_eq!(recipe.bare_level, 0.0);
+        let mut chain = Chain::new(RATE as f64, recipe);
+        let [mut before, mut after] = [Loudness::new(), Loudness::new()];
+        for pair in sound(12, pressed) {
+            before.hear(pair);
+            after.hear(chain.pass(pair));
+        }
+        let [before, after] = [before, after].map(|loudness| loudness.total().unwrap());
+        assert!(
+            before > LOUDNESS + 3.0 && (before - after).abs() < 0.5,
+            "{before} {after}"
+        );
+    }
+
+    #[test]
+    fn only_drums_with_room_above_them_are_lifted() {
+        let open = |t: f64| {
+            let beat = (t / std::f64::consts::TAU * 2.0).fract();
+            song(t).map(|v| v * 0.1 + (90.0 * t).sin() * (-beat * 30.0).exp() * 0.8)
+        };
+        assert!(recipe_of(open).strike > 0.2);
+        assert_eq!(recipe_of(pressed).strike, 0.0);
+    }
+
+    #[test]
+    fn no_song_loses_its_bass() {
+        let mut measure = Measure::new();
+        // Far more bass than most records have.
+        let deep = |t: f64| {
+            let bass = (50.0 * t).sin() * 0.5;
+            song(t).map(|v| v * 0.1 + bass)
+        };
+        sound(8, deep).for_each(|pair| measure.hear(pair));
+        let curve = measure.curve(EVEN);
+        for (step, gain) in curve.iter().enumerate().filter(|(step, _)| frequency(*step) < 140.0) {
+            assert!(*gain >= 0.0, "{}: {gain}", frequency(step));
+        }
     }
 
     #[test]

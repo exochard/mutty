@@ -1,5 +1,5 @@
-//! What mutty does to the samples of a song: tone, strike, detail, weight, room
-//! and level, then a limiter. It keeps its memory from one song to the next, so
+//! What mutty does to the samples of a song: tone, strike, detail, room and
+//! level, then a limiter. It keeps its memory from one song to the next, so
 //! music that runs on over the join does so here too.
 //!
 //! The filters follow Robert Bristow-Johnson's cookbook, the crossovers
@@ -24,13 +24,20 @@ const PEAK_Q: f64 = 1.1;
 
 /// Between these the strike works on bass, middle and treble by itself.
 const SPLITS: [f64; 2] = [140.0, 2800.0];
+/// Decibels by which two of the three have to rise at once to be a strike. The
+/// one after it counts for less, and beyond another three all of it counts.
+const STRIKE_FROM: f64 = 5.0;
+/// Milliseconds in which a strike dies away.
+const STRIKE_LASTS: f64 = 60.0;
 /// The most a strike is lifted in each of the three, in decibels.
 const STRIKE_MOST: [f64; 3] = [6.0, 5.0, 4.5];
 /// The same for what is quiet. The bass would only get blurred by it.
 const DETAIL_MOST: [f64; 3] = [0.0, 3.0, 4.0];
 
-/// The loudest a sample may be, or the wave between two samples.
-const CEILING: f64 = 0.891;
+/// The loudest a sample may be, or the wave between two samples. Most records
+/// are made to come this close to the limit, and any lower they would have to be
+/// pressed once more to stay as loud as they are.
+const CEILING: f64 = 0.966;
 
 /// How one song is treated.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,8 +48,6 @@ pub struct Recipe {
     pub strike: f32,
     /// How much of what a quiet moment is short of comes back.
     pub detail: f32,
-    /// Overtones of the bass, as a share of it.
-    pub weight: f32,
     /// Below zero, how much of the low end crosses to the other side; above,
     /// how much more the sides are given.
     pub room: f32,
@@ -62,11 +67,10 @@ pub const NUMBERS: usize = MIX + 2;
 /// Where they stand, behind those of the tone. The last one is the glide.
 const STRIKE: usize = CENTRES.len();
 const DETAIL: usize = STRIKE + 1;
-const WEIGHT: usize = STRIKE + 2;
-const ROOM: usize = STRIKE + 3;
-const LEVEL: usize = STRIKE + 4;
-const BARE_LEVEL: usize = STRIKE + 5;
-const MIX: usize = STRIKE + 6;
+const ROOM: usize = STRIKE + 2;
+const LEVEL: usize = STRIKE + 3;
+const BARE_LEVEL: usize = STRIKE + 4;
+const MIX: usize = STRIKE + 5;
 
 impl Recipe {
     /// The song as it is, but for the limiter.
@@ -74,7 +78,6 @@ impl Recipe {
         tone: [0.0; CENTRES.len()],
         strike: 0.0,
         detail: 0.0,
-        weight: 0.0,
         room: 0.0,
         level: 0.0,
         bare_level: 0.0,
@@ -89,7 +92,6 @@ impl Recipe {
         rest.copy_from_slice(&[
             self.strike,
             self.detail,
-            self.weight,
             self.room,
             self.level,
             self.bare_level,
@@ -102,13 +104,11 @@ impl Recipe {
     pub fn from_numbers(numbers: [f32; NUMBERS]) -> Recipe {
         let mut tone = [0.0; CENTRES.len()];
         tone.copy_from_slice(&numbers[..CENTRES.len()]);
-        let [strike, detail, weight, room, level, bare_level, mix, glide] =
-            std::array::from_fn(|i| numbers[CENTRES.len() + i]);
+        let [strike, detail, room, level, bare_level, mix, glide] = std::array::from_fn(|i| numbers[CENTRES.len() + i]);
         Recipe {
             tone,
             strike,
             detail,
-            weight,
             room,
             level,
             bare_level,
@@ -159,10 +159,11 @@ impl Filter {
         Self::new([half, -2.0 * half, half], [1.0 + width, -2.0 * cos, 1.0 - width])
     }
 
-    fn all_pass(rate: f64, at: f64, q: f64) -> Self {
-        let (cos, width) = Self::angle(rate, at, q);
-        let back = [1.0 + width, -2.0 * cos, 1.0 - width];
-        Self::new([back[2], back[1], back[0]], back)
+    /// Low and high pass of the first order. The two add up to what went in.
+    fn gentle(rate: f64, at: f64) -> [Self; 2] {
+        let width = (TAU / 2.0 * (at / rate).min(0.49)).tan();
+        let back = [1.0 + width, width - 1.0, 0.0];
+        [Self::new([width, width, 0.0], back), Self::new([1.0, -1.0, 0.0], back)]
     }
 
     fn peak(rate: f64, at: f64, q: f64, gain: f64) -> Self {
@@ -256,12 +257,13 @@ impl Delay {
     }
 }
 
-/// Bass, middle and treble. Added up again they are the sound they came from,
-/// with its phase turned a little.
+/// Bass, middle and treble, kept well apart. They are only listened to: added
+/// up again their phase would be turned, and a song that was pressed hard for
+/// loudness gets peaks of 3 dB more from that alone.
 struct Split {
-    /// Low pass, high pass and all pass at each of the two frequencies.
-    filters: [[Filter; 3]; 2],
-    memories: [Memory; 9],
+    /// Low pass and high pass at each of the two frequencies.
+    filters: [[Filter; 2]; 2],
+    memories: [Memory; 8],
 }
 
 impl Split {
@@ -271,7 +273,6 @@ impl Split {
                 [
                     Filter::low_pass(rate, at, FRAC_1_SQRT_2),
                     Filter::high_pass(rate, at, FRAC_1_SQRT_2),
-                    Filter::all_pass(rate, at, FRAC_1_SQRT_2),
                 ]
             }),
             memories: Default::default(),
@@ -280,16 +281,40 @@ impl Split {
 
     #[inline(always)]
     fn pass(&mut self, input: Pair) -> [Pair; 3] {
-        let [[low, high, _], [upper_low, upper_high, turn]] = &self.filters;
-        let [a, b, c, d, e, f, g, h, i] = &mut self.memories;
-        let bass = b.pass(low, a.pass(low, input));
+        let [[low, high], [upper_low, upper_high]] = &self.filters;
+        let [a, b, c, d, e, f, g, h] = &mut self.memories;
         let rest = d.pass(high, c.pass(high, input));
         [
-            // As late as the other two are after their second pair of filters.
-            e.pass(turn, bass),
-            g.pass(upper_low, f.pass(upper_low, rest)),
-            i.pass(upper_high, h.pass(upper_high, rest)),
+            b.pass(low, a.pass(low, input)),
+            f.pass(upper_low, e.pass(upper_low, rest)),
+            h.pass(upper_high, g.pass(upper_high, rest)),
         ]
+    }
+}
+
+/// Makes bass, middle and treble louder each by its own gain. With the same gain
+/// for all three, the sound is exactly what it was.
+struct Lift {
+    bass: Filter,
+    treble: Filter,
+    memories: [Memory; 2],
+}
+
+impl Lift {
+    fn new(rate: f64) -> Self {
+        let [[bass, _], [_, treble]] = SPLITS.map(|at| Filter::gentle(rate, at));
+        Lift {
+            bass,
+            treble,
+            memories: Default::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn pass(&mut self, input: Pair, [low, middle, high]: [f64; 3]) -> Pair {
+        let bass = self.memories[0].pass(&self.bass, input);
+        let treble = self.memories[1].pass(&self.treble, input);
+        std::array::from_fn(|side| input[side] * middle + bass[side] * (low - middle) + treble[side] * (high - middle))
     }
 }
 
@@ -303,8 +328,11 @@ struct Rise {
     recent: [f64; Rise::LONGEST],
     now: f64,
     before: f64,
-    /// Its level over the last seconds.
+    /// Its level over the last quarter of a second, and over the last seconds.
+    lately: f64,
     usual: f64,
+    /// What the last strike is still lifted by.
+    lift: f64,
     gains: [f64; Rise::EASE.len()],
 }
 
@@ -315,8 +343,8 @@ impl Rise {
     /// Turns the steps from one millisecond to the next into a curve.
     const EASE: [f64; 5] = [0.1, 0.2, 0.4, 0.2, 0.1];
 
-    /// Take in the power of a millisecond, and tell the gain in decibels.
-    fn hear(&mut self, power: f64, band: usize, strike: f64, detail: f64) -> f64 {
+    /// Take in the power of a millisecond, and tell how many decibels it rose.
+    fn hear(&mut self, power: f64, band: usize) -> f64 {
         self.recent.rotate_right(1);
         self.recent[0] = power + 1e-10;
         let peak = self.recent[..Self::SPANS[band]].iter().copied().fold(0.0, f64::max);
@@ -325,53 +353,27 @@ impl Rise {
         };
         toward(&mut self.now, 0.7, 0.03);
         toward(&mut self.before, 0.03, 0.03);
+        toward(&mut self.lately, 0.004, 0.004);
         toward(&mut self.usual, 0.0005, 0.0005);
-        let [now, before, usual] = [self.now, self.before, self.usual].map(decibels);
-        let quiet = usual - before;
+        decibels(self.now) - decibels(self.before)
+    }
+
+    /// The gain in decibels, with that of a strike on top. It moves no faster
+    /// than one hears as loudness: any faster would sound rough.
+    fn gain(&mut self, strike: f64, band: usize, detail: f64) -> f64 {
+        self.lift = strike
+            .clamp(0.0, STRIKE_MOST[band])
+            .max(self.lift * (-1.0 / STRIKE_LASTS).exp());
+        let quiet = decibels(self.usual) - decibels(self.lately);
         // What is far below the music is its end, or noise.
         let is_music = ((36.0 - quiet) / 12.0).clamp(0.0, 1.0);
         self.gains.rotate_right(1);
-        self.gains[0] = (strike * (now - before)).clamp(0.0, STRIKE_MOST[band])
-            + (detail * quiet).clamp(0.0, DETAIL_MOST[band]) * is_music;
+        self.gains[0] = self.lift + (detail * quiet).clamp(0.0, DETAIL_MOST[band]) * is_music;
         self.gains
             .iter()
             .zip(Self::EASE)
             .map(|(gain, share)| gain * share)
             .sum()
-    }
-}
-
-/// Quiet overtones of the bass. Its wave is brought to one size, bent, and given
-/// its own loudness back, so soft notes get as many as loud ones.
-struct Weight {
-    size: f64,
-    fall: f64,
-    filters: [Filter; 2],
-    memories: [Memory; 2],
-}
-
-impl Weight {
-    fn new(rate: f64) -> Self {
-        Weight {
-            size: 0.0,
-            fall: (-1.0 / (0.06 * rate)).exp(),
-            filters: [
-                Filter::high_pass(rate, 90.0, FRAC_1_SQRT_2),
-                Filter::low_pass(rate, 420.0, FRAC_1_SQRT_2),
-            ],
-            memories: Default::default(),
-        }
-    }
-
-    #[inline(always)]
-    fn pass(&mut self, bass: Pair) -> f64 {
-        let wave = (bass[0] + bass[1]) / 2.0;
-        self.size = wave.abs().max(self.size * self.fall).max(1e-9);
-        let even = wave / self.size;
-        // The second and the third overtone, by Chebyshev's polynomials.
-        let bent = 0.7 * (2.0 * even * even - 1.0) + 0.5 * (4.0 * even * even - 3.0) * even;
-        let low = self.memories[0].pass(&self.filters[0], [bent * self.size, 0.0]);
-        self.memories[1].pass(&self.filters[1], low)[0]
     }
 }
 
@@ -542,15 +544,15 @@ pub struct Chain {
     gains: [(f64, f64); 3],
     /// The same for the mix, which goes over fast enough to be heard as steps.
     mix: (f64, f64),
-    waiting: [Delay; 3],
-    weight: Weight,
+    waiting: Delay,
+    lift: Lift,
     room: Room,
     bare: Delay,
     limiter: Limiter,
 }
 
 impl Chain {
-    /// Milliseconds the bands wait, so that a lift is there when its strike is.
+    /// Milliseconds the sound waits, so that a lift is there when its strike is.
     const AHEAD: usize = 4;
 
     pub fn new(rate: f64, recipe: Recipe) -> Self {
@@ -572,8 +574,8 @@ impl Chain {
             powers: [0.0; 3],
             gains: [(1.0, 0.0); 3],
             mix: (recipe.mix.into(), 0.0),
-            waiting: std::array::from_fn(|_| Delay::new(ahead)),
-            weight: Weight::new(rate),
+            waiting: Delay::new(ahead),
+            lift: Lift::new(rate),
             room: Room::new(rate),
             bare: Delay::new(ahead),
             limiter: Limiter::new(rate),
@@ -623,9 +625,15 @@ impl Chain {
         let [strike, detail, level, bare_level] = [STRIKE, DETAIL, LEVEL, BARE_LEVEL].map(|at| self.values[at].now);
         self.levels = [factor(level), factor(bare_level)];
         self.mix.1 = (self.values[MIX].now - self.mix.0) / self.millisecond as f64;
+        let powers = std::mem::take(&mut self.powers).map(|power| power / self.millisecond as f64);
+        let rises: [f64; 3] = std::array::from_fn(|band| self.rises[band].hear(powers[band], band));
+        // A drum is sudden in more than one band. A voice or a string that wavers
+        // in one of them is not to be touched.
+        let [a, b, c] = rises;
+        let second = a.min(b).max(a.max(b).min(c));
+        let hit = ((second - STRIKE_FROM) / 3.0).clamp(0.0, 1.0);
         for band in 0..3 {
-            let power = std::mem::take(&mut self.powers[band]) / self.millisecond as f64;
-            let gain = factor(self.rises[band].hear(power, band, strike, detail));
+            let gain = factor(self.rises[band].gain(strike * hit * rises[band], band, detail));
             let (now, step) = &mut self.gains[band];
             *step = (gain - *now) / self.millisecond as f64;
         }
@@ -637,7 +645,7 @@ impl Chain {
             self.tick();
         }
         self.passed = (self.passed + 1) % self.millisecond;
-        let [weight, room] = [WEIGHT, ROOM].map(|at| self.values[at].now);
+        let room = self.values[ROOM].now;
         self.mix.0 += self.mix.1;
         let mix = self.mix.0;
 
@@ -645,19 +653,14 @@ impl Chain {
         for (filter, memory) in &mut self.tone {
             sound = memory.pass(filter, sound);
         }
-        let bands = self.split.pass(sound);
-        sound = [0.0; 2];
-        for (band, now) in bands.into_iter().enumerate() {
-            self.powers[band] += now[0] * now[0] + now[1] * now[1];
-            let (gain, step) = &mut self.gains[band];
-            *gain += *step;
-            let lifted = self.waiting[band].pass(now).map(|v| v * *gain);
-            sound = [sound[0] + lifted[0], sound[1] + lifted[1]];
-            if band == 0 {
-                let overtones = self.weight.pass(lifted) * weight;
-                sound = sound.map(|v| v + overtones);
-            }
+        for (power, band) in self.powers.iter_mut().zip(self.split.pass(sound)) {
+            *power += band[0] * band[0] + band[1] * band[1];
         }
+        let gains = self.gains.each_mut().map(|(gain, step)| {
+            *gain += *step;
+            *gain
+        });
+        sound = self.lift.pass(self.waiting.pass(sound), gains);
         sound = self.room.pass(sound, room);
 
         let bare = self.bare.pass(input.map(|v| v * self.levels[1]));
@@ -698,30 +701,24 @@ mod tests {
             tone: [3.0, -2.0, 1.0, 0.0, 2.0, -1.0, 0.0, 2.0, -3.0, 4.0],
             strike: 1.0,
             detail: 0.3,
-            weight: 0.0,
             ..Recipe::PLAIN
         }
     }
 
     #[test]
-    fn a_plain_recipe_changes_no_tone() {
-        for at in [40.0, 140.0, 1000.0, 2800.0, 12_000.0] {
-            let mut chain = Chain::new(RATE, Recipe::PLAIN);
-            let out: Vec<f64> = tone(at, 0.5, 1.5).map(|v| chain.pass([v, v])[0]).collect();
-            let (size, rest) = found(&out[24_000..], at);
-            assert!((size - 0.5).abs() < 0.001 && rest < 0.0005, "{at}: {size} {rest}");
-        }
-    }
-
-    #[test]
-    fn the_song_as_it_is_only_comes_later() {
-        let bare = Recipe { mix: 0.0, ..all() };
-        let mut chain = Chain::new(RATE, bare);
-        let song: Vec<f64> = tone(333.0, 0.8, 0.2).collect();
-        let out: Vec<f64> = song.iter().map(|v| chain.pass([*v, -v])[1]).collect();
-        let late = 2 * 192 + Between::REACH;
-        for (now, before) in out[late..].iter().zip(&song) {
-            assert!((now + before).abs() < 1e-9);
+    fn a_song_that_needs_nothing_only_comes_later() {
+        let untouched = Recipe { mix: 0.0, ..all() };
+        for recipe in [Recipe::PLAIN, untouched] {
+            let mut chain = Chain::new(RATE, recipe);
+            let song: Vec<f64> = tone(61.0, 0.4, 0.5)
+                .zip(tone(3333.0, 0.4, 0.5))
+                .map(|(a, b)| a + b)
+                .collect();
+            let out: Vec<f64> = song.iter().map(|v| chain.pass([*v, -v])[1]).collect();
+            let late = 2 * 192 + Between::REACH;
+            for (now, before) in out[late..].iter().zip(&song) {
+                assert!((now + before).abs() < 1e-9);
+            }
         }
     }
 
@@ -733,6 +730,32 @@ mod tests {
             let (size, rest) = found(&out[96_000..], at);
             assert!(rest / size < most, "{at}: {}", rest / size);
         }
+    }
+
+    #[test]
+    fn music_without_a_hit_is_not_made_rough() {
+        // A chord of a loud guitar, whose tones rub against each other.
+        let chord = |i: usize| {
+            let wave: f64 = [98.0, 147.0, 196.5, 247.0, 294.0]
+                .iter()
+                .map(|at| (TAU * at * i as f64 / RATE).sin())
+                .sum();
+            (wave * 1.5).tanh() * 0.3
+        };
+        let recipe = Recipe {
+            strike: 1.0,
+            ..Recipe::PLAIN
+        };
+        let mut chains = [recipe, Recipe::PLAIN].map(|recipe| Chain::new(RATE, recipe));
+        let (mut apart, mut all) = (0.0, 0.0);
+        for i in 0..96_000 {
+            let [treated, plain] = chains.each_mut().map(|chain| chain.pass([chord(i); 2])[0]);
+            if i > 48_000 {
+                apart += (treated - plain).powi(2);
+                all += plain.powi(2);
+            }
+        }
+        assert!(decibels(apart / all) < -60.0, "{}", decibels(apart / all));
     }
 
     #[test]
