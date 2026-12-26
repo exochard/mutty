@@ -23,7 +23,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let recipe = app.recipe();
     let told = match recipe {
         Some(recipe) => format!("{:+.1} dB", recipe.level),
-        None if app.tuning.is_listening() => "listening".into(),
+        None if app.is_listening() => "listening".into(),
         None => String::new(),
     };
     let title = Span::styled(style.title.clone(), bold(c.colors.text));

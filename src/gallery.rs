@@ -3,12 +3,13 @@
 
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use image::RgbaImage;
 
 use crate::art::{Art, Store};
+use crate::disk::Disk;
 use crate::library::Song;
 
 /// Bytes of pictures to keep. Those asked for last are kept in any case.
@@ -83,6 +84,8 @@ struct State {
 
 struct Shared {
     covers: Arc<Store>,
+    disk: Arc<Disk>,
+    workers: usize,
     state: Mutex<State>,
     /// There is something to make.
     news: Condvar,
@@ -92,15 +95,17 @@ struct Shared {
 pub struct Gallery(Arc<Shared>);
 
 impl Gallery {
-    pub fn open(covers: Arc<Store>, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
+    pub fn open(covers: Arc<Store>, disk: Arc<Disk>, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
+        // Half of the machine stays free for the music and everything else.
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
         let shared = Arc::new(Shared {
             covers,
+            disk,
+            workers,
             state: Mutex::default(),
             news: Condvar::new(),
             tell: Box::new(tell),
         });
-        // Half of the machine stays free for the music and everything else.
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
         for _ in 0..workers {
             let ours = shared.clone();
             let started = std::thread::Builder::new()
@@ -158,16 +163,24 @@ impl State {
             .is_some_and(|cut| made.is_none_or(|cuts| !cuts.contains_key(&cut)))
     }
 
-    /// The next cover to work on and all that is wanted of it.
-    fn next(&mut self) -> Option<Vec<Want>> {
+    /// The next cover to work on and all that is wanted of it. While the disk is
+    /// left to a song no other is read, and of all the workers one never reads:
+    /// those that do may have to wait, and there is always something to paint.
+    fn next(&mut self, left_to: Option<&Path>, workers: usize) -> Option<Vec<Want>> {
         let mut wanted = std::mem::take(&mut self.wanted);
         // It may have been made since it was asked for.
         wanted.retain(|want| self.is_missing(want));
+        let reading = self.at_work.iter().filter(|job| matches!(job, Job::Read(_))).count();
+        let can_begin = |job: &Job| match (job, left_to) {
+            (Job::Read(song), Some(first)) => song == first,
+            (Job::Read(_), None) => reading == 0 || reading + 1 < workers,
+            (Job::Paint(_), _) => true,
+        };
         let job = wanted
             .iter()
             .rev()
             .map(Want::job)
-            .find(|job| !self.at_work.contains(job));
+            .find(|job| can_begin(job) && !self.at_work.contains(job));
         let is_own = |want: &Want| Some(want.job()) == job;
         let (mut own, rest): (Vec<Want>, Vec<Want>) = wanted.into_iter().partition(is_own);
         own.reverse();
@@ -204,14 +217,14 @@ impl Shared {
     fn work(&self) {
         let mut state = self.state();
         loop {
-            let Some(wants) = state.next() else {
+            let Some(wants) = state.next(self.disk.left_to().as_deref(), self.workers) else {
                 state = self.news.wait(state).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
             let round = state.round;
             drop(state);
             let Want { art: known, song, .. } = &wants[0];
-            let art = known.unwrap_or_else(|| self.covers.read(song));
+            let art = known.unwrap_or_else(|| self.covers.read(song, &self.disk));
             // Of some only the colour is wanted.
             let cover = LazyCell::new(|| self.covers.open(art));
             for cut in wants.iter().filter_map(|want| want.cut) {
@@ -249,7 +262,6 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
@@ -275,6 +287,31 @@ mod tests {
     }
 
     #[test]
+    fn covers_are_painted_while_songs_wait_for_the_disk() {
+        let art = Some(Art::NONE);
+        let next = |left_to: Option<&str>, at_work: &[&str], wanted: &[Want]| {
+            let at_work = at_work.iter().map(|song| Job::Read(song.into())).collect();
+            let mut state = State {
+                wanted: wanted.iter().rev().cloned().collect(),
+                at_work,
+                ..State::default()
+            };
+            let wants = state.next(left_to.map(Path::new), 3)?;
+            Some(wants[0].job())
+        };
+        let read = |song: &str| want(song, None, None);
+        let paint = want("p", art, Some(1));
+        let all = [read("a"), read("b"), paint];
+        assert_eq!(next(None, &[], &all), Some(Job::Read("a".into())));
+        assert_eq!(next(Some("b"), &[], &all), Some(Job::Read("b".into())));
+        assert_eq!(next(Some("c"), &[], &all), Some(Job::Paint(0)));
+        // The last of three workers does not read, but for the song that was chosen.
+        assert_eq!(next(None, &["x", "y"], &all), Some(Job::Paint(0)));
+        assert_eq!(next(None, &["x", "y"], &all[..2]), None);
+        assert_eq!(next(Some("b"), &["x", "y"], &all), Some(Job::Read("b".into())));
+    }
+
+    #[test]
     fn a_cover_is_opened_once_for_all_that_is_wanted_of_it() {
         let art = Some(Art::NONE);
         let mut state = State {
@@ -289,16 +326,16 @@ mod tests {
         let cuts = |wants: Vec<Want>| wants.iter().map(|w| (w.job(), w.cut)).collect::<Vec<_>>();
         let (paint, read) = (Job::Paint(0), Job::Read("b".into()));
         assert_eq!(
-            cuts(state.next().unwrap()),
+            cuts(state.next(None, 4).unwrap()),
             [(paint.clone(), Some(cut(1))), (paint, Some(cut(2)))]
         );
         // While it is painted nobody else begins on it.
         state.wanted.push(want("a", art, Some(3)));
         assert_eq!(
-            cuts(state.next().unwrap()),
+            cuts(state.next(None, 4).unwrap()),
             [(read.clone(), None), (read, Some(cut(1)))]
         );
-        assert!(state.next().is_none() && state.wanted.len() == 1);
+        assert!(state.next(None, 4).is_none() && state.wanted.len() == 1);
     }
 
     #[test]
@@ -308,7 +345,7 @@ mod tests {
         std::fs::write(folder.join("cover.png"), png(64, |_, _| [20, 40, 200])).unwrap();
         let (tx, news) = channel();
         let store = Arc::new(Store::new(folder.join("covers")));
-        let gallery = Gallery::open(store, move |news| tx.send(news).unwrap_or_default());
+        let gallery = Gallery::open(store, Arc::default(), move |news| tx.send(news).unwrap_or_default());
         let song = folder.join("1.mp3");
         gallery.want(vec![want(song.to_str().unwrap(), None, Some(4))]);
         let Ok(News::Found(of, art)) = news.recv_timeout(LONG) else {
@@ -339,7 +376,7 @@ mod tests {
         mknodat(CWD, &cover, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
         let (tx, news) = channel();
         let store = Arc::new(Store::new(folder.join("covers")));
-        let gallery = Gallery::open(store, move |news| tx.send(news).unwrap_or_default());
+        let gallery = Gallery::open(store, Arc::default(), move |news| tx.send(news).unwrap_or_default());
         let song = want(folder.join("1.mp3").to_str().unwrap(), None, None);
         gallery.want(vec![song.clone()]);
         let mut pipe = std::fs::OpenOptions::new().write(true).open(&cover).unwrap();
@@ -369,7 +406,7 @@ mod tests {
     fn a_record_without_a_cover_has_a_sleeve() {
         let (tx, news) = channel();
         let store = Arc::new(Store::new(Path::new("/nowhere").into()));
-        let gallery = Gallery::open(store, move |news| tx.send(news).unwrap_or_default());
+        let gallery = Gallery::open(store, Arc::default(), move |news| tx.send(news).unwrap_or_default());
         gallery.want(vec![want("/nowhere/1.mp3", Some(Art::NONE), Some(4))]);
         news.recv_timeout(LONG).unwrap();
         assert_eq!(gallery.picture(Art::NONE, &cut(4)).unwrap().width(), 4);

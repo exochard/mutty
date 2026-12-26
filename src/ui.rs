@@ -350,7 +350,8 @@ impl Screen {
         app.placed = app.place(app.tab, &app.hidden, Some(app.focus));
         app.settle_focus();
         app.settle_menu();
-        self.rest = app.tend_wave();
+        let waits = [app.tend_wave(), app.tend_disk(), app.tend_tuning()];
+        self.rest = waits.into_iter().flatten().min();
         app.tend_notes();
 
         let subject = app.subject().cloned();

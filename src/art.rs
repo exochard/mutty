@@ -16,6 +16,7 @@ use lofty::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::cover::{Cover, Tint};
+use crate::disk::Disk;
 use crate::library::{Song, tags, write_whole};
 
 /// The cover of a song, and the colour it is remembered by.
@@ -81,8 +82,8 @@ impl Store {
     }
 
     /// The cover that a song carries, or else the one beside it.
-    pub fn read(&self, song: &Path) -> Art {
-        let mut arts = pictures(song).map(|picture| self.keep(&picture, song));
+    pub fn read(&self, song: &Path, disk: &Disk) -> Art {
+        let mut arts = pictures(song, disk).map(|picture| self.keep(&picture, song));
         arts.find(|art| !art.is_none()).unwrap_or(Art::NONE)
     }
 
@@ -128,7 +129,7 @@ impl Store {
         let image = copy.and_then(|picture| Cover::decode(&picture)).or_else(|| {
             let song = self.met().get(&art.id)?.1.clone();
             // The song may have got another one since.
-            let picture = pictures(&song).find(|picture| name(picture) == art.id)?;
+            let picture = pictures(&song, &Disk::default()).find(|picture| name(picture) == art.id)?;
             let image = Cover::decode(&picture)?;
             self.write(art, &picture, &image);
             Some(image)
@@ -186,12 +187,12 @@ fn name(bytes: &[u8]) -> u64 {
 
 /// The pictures a song can be shown with: the one it carries, then the one
 /// beside it.
-fn pictures(song: &Path) -> impl Iterator<Item = Vec<u8>> {
+fn pictures(song: &Path, disk: &Disk) -> impl Iterator<Item = Vec<u8>> {
     let carried = move || {
-        let file = tags(song, ParseOptions::new().read_properties(false)).ok()??;
+        let file = tags(song, ParseOptions::new().read_properties(false), disk).ok()??;
         Some(own_picture(&file)?.to_vec())
     };
-    let beside = move || fs::read(beside(song.parent()?)?).ok();
+    let beside = move || disk.read(&beside(song.parent()?)?, song).ok();
     std::iter::once_with(carried)
         .chain(std::iter::once_with(beside))
         .flatten()
@@ -324,7 +325,7 @@ pub mod tests {
             assert_eq!(store.open(art).tint, art.tint);
             assert_eq!(fs::read(&copy).unwrap(), red);
         }
-        assert_eq!(store.read(&song), art);
+        assert_eq!(store.read(&song, &Disk::default()), art);
     }
 
     #[test]

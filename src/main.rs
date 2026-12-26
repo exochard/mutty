@@ -8,6 +8,7 @@ mod command;
 mod config;
 mod cover;
 mod desktop;
+mod disk;
 mod dots;
 mod engine;
 mod files;
@@ -46,6 +47,7 @@ use signal_hook::iterator::Signals;
 use app::{App, Msg, Next};
 use art::Store;
 use config::Source;
+use disk::Disk;
 use dots::Way;
 use engine::Engine;
 use gallery::{Gallery, News};
@@ -193,7 +195,8 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     let news = tx.clone();
     let covers = Arc::new(Store::new(app::cache_folder().join("covers")));
     // Without a main loop there is no screen to draw them on.
-    let gallery = Gallery::open(covers.clone(), move |more| {
+    let disk = Arc::<Disk>::default();
+    let gallery = Gallery::open(covers.clone(), disk.clone(), move |more| {
         let _ = news.send(match more {
             News::Ready => Msg::Ready,
             News::Found(song, art) => Msg::Cover(song, art),
@@ -204,7 +207,7 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     read_input(tx.clone())?;
     watch_settings(source.path.clone(), seen, tx.clone())?;
 
-    let mut app = App::new(settings, source, start.here, engine, covers, tx);
+    let mut app = App::new(settings, source, start.here, engine, covers, disk, tx);
     if start.files.is_empty() {
         app.resume();
     } else {

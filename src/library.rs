@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, DirEntry, Metadata};
-use std::io::{self, Cursor};
+use std::io::{self, BufReader, Cursor};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::art::{self, Art, Store};
+use crate::disk::Disk;
 use crate::term::contain;
 use crate::text::{clean, fold};
 
@@ -328,8 +329,8 @@ impl Beside {
     }
 
     /// Read for the first song that needs it, and `None` if the disk failed.
-    fn art(&self, covers: &Store, song: &Path) -> Option<Art> {
-        let read = || match fs::read(&self.file) {
+    fn art(&self, covers: &Store, song: &Path, disk: &Disk) -> Option<Art> {
+        let read = || match disk.read(&self.file, song) {
             Ok(picture) => Some(covers.keep(&picture, song)),
             // Once that is allowed, the file has changed.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(Art::NONE),
@@ -346,6 +347,16 @@ struct Found {
     beside: Option<Arc<Beside>>,
 }
 
+impl Found {
+    /// The song as far as it is known without reading it.
+    fn by_place(&self, within: &Path) -> Song {
+        Song {
+            size: self.stamp.1,
+            ..by_place(&self.path, within)
+        }
+    }
+}
+
 /// Reads one folder and everything below it.
 pub struct Scanner {
     pub folder: PathBuf,
@@ -354,6 +365,7 @@ pub struct Scanner {
     pub covers: Arc<Store>,
     /// Set when nobody wants the songs any more.
     pub stop: Arc<AtomicBool>,
+    pub disk: Arc<Disk>,
 }
 
 impl Scanner {
@@ -389,7 +401,7 @@ impl Scanner {
         self.walk(&self.folder, disk, &mut files, &mut |files| {
             // With nothing to show from before, names are better than nothing.
             if known.is_empty() && start.elapsed() >= next {
-                let songs = files.iter().map(|found| by_place(&found.path, &self.folder).into());
+                let songs = files.iter().map(|found| found.by_place(&self.folder).into());
                 tell(ScanNews::Reading(songs.collect(), 0));
                 next = start.elapsed() + PACE;
             }
@@ -441,15 +453,18 @@ impl Scanner {
     /// A song and its cover, for which its file is opened once if all is well.
     /// An error is the disk's, and the song is tried again the next time.
     fn read(&self, path: &Path, beside: Option<&Beside>) -> io::Result<Song> {
-        let (file, own) = match tags(path, ParseOptions::new())? {
+        let (file, own) = match tags(path, ParseOptions::new(), &self.disk)? {
             Some(file) => {
                 let own = art::own_picture(&file).map(|picture| self.covers.keep(picture, path));
                 (Some(file), own)
             }
             // A damaged picture is no reason to do without the tags.
-            None => (tags(path, ParseOptions::new().read_cover_art(false))?, None),
+            None => {
+                let without = ParseOptions::new().read_cover_art(false);
+                (tags(path, without, &self.disk)?, None)
+            }
         };
-        let beside = || beside.map_or(Some(Art::NONE), |beside| beside.art(&self.covers, path));
+        let beside = || beside.map_or(Some(Art::NONE), |beside| beside.art(&self.covers, path, &self.disk));
         let art = own.filter(|art| !art.is_none()).or_else(beside);
         Ok(Song {
             art,
@@ -534,7 +549,7 @@ impl Scanner {
                 songs.push(c);
                 continue;
             }
-            let song = before.map_or_else(|| by_place(&found.path, &self.folder).into(), |c| c.song);
+            let song = before.map_or_else(|| found.by_place(&self.folder).into(), |c| c.song);
             songs.push(Cached::unread(song));
             unread.push((songs.len() - 1, found));
         }
@@ -657,8 +672,14 @@ pub fn holds_songs(folder: &Path) -> bool {
 
 /// A file's tags, or `None` when it has none that can be made out. An error is
 /// the disk's.
-pub fn tags(path: &Path, options: ParseOptions) -> io::Result<Option<TaggedFile>> {
-    let read = || Probe::open(path)?.options(options).guess_file_type()?.read();
+pub fn tags(path: &Path, options: ParseOptions, disk: &Disk) -> io::Result<Option<TaggedFile>> {
+    let read = || {
+        let mut probe = Probe::new(BufReader::new(disk.open(path)?));
+        if let Some(kind) = FileType::from_path(path) {
+            probe = probe.set_file_type(kind);
+        }
+        probe.options(options).guess_file_type()?.read()
+    };
     let why = match contain(read) {
         Some(Ok(file)) => return Ok(Some(file)),
         Some(Err(why)) => why,
@@ -736,7 +757,7 @@ fn song(file: &TaggedFile, place: Song) -> Song {
 /// One that cannot be read goes by its place.
 pub fn read_alone(file: &Path) -> Song {
     let within = above(file);
-    let found = tags(file, ParseOptions::new().read_cover_art(false));
+    let found = tags(file, ParseOptions::new().read_cover_art(false), &Disk::default());
     read_song(file, within, found.ok().flatten())
 }
 
@@ -957,6 +978,7 @@ mod tests {
             cache: folder.join("deep/enough"),
             covers: Arc::new(Store::new(folder.join("covers"))),
             stop: Arc::default(),
+            disk: Arc::default(),
         };
         odd.art = Some(Art::NONE);
         let cached = Cached::new(odd.clone(), (5, 6), None);
@@ -980,6 +1002,7 @@ mod tests {
             cache: folder.join("cache"),
             covers: Arc::new(Store::new(folder.join("covers"))),
             stop: Arc::default(),
+            disk: Arc::default(),
         };
         (folder, scanner)
     }
@@ -992,6 +1015,24 @@ mod tests {
             ScanNews::Songs(songs) => songs,
             _ => panic!("not all of it has been read"),
         }
+    }
+
+    #[test]
+    fn a_song_has_its_size_before_it_is_read() {
+        let (folder, scanner) = music("size", &[("1.flac", b"no sound")]);
+        scanner.disk.leave_to(Some(Path::new("/another")));
+        let (tx, rx) = mpsc::channel::<Scanned>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| scanner.run(&tx));
+            let early = rx.recv_timeout(Duration::from_secs(10)).map(|scanned| scanned.news);
+            scanner.disk.leave_to(None);
+            let Ok(ScanNews::Reading(songs, 0)) = early else {
+                panic!("it did not wait")
+            };
+            // What is heard of it meanwhile holds once it is read.
+            assert_eq!(songs[0].size, 8);
+        });
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -1040,7 +1081,7 @@ mod tests {
         // As it is not known when the disk fails.
         let beside = Beside::new(scanner.folder.join("cover.png")).unwrap();
         fs::remove_file(&beside.file).unwrap();
-        assert_eq!(beside.art(&scanner.covers, Path::new("1")), None);
+        assert_eq!(beside.art(&scanner.covers, Path::new("1"), &scanner.disk), None);
         // Nor is anything of a song then, unlike one that has no tags.
         fs::write(scanner.folder.join("2.flac"), "no sound").unwrap();
         assert!(scanner.read(&scanner.folder.join("2.flac"), None).is_ok());
@@ -1152,6 +1193,7 @@ mod tests {
             cache: folder.join("cache"),
             covers: Arc::new(Store::new(folder.join("covers"))),
             stop: Arc::default(),
+            disk: Arc::default(),
         };
         // What is told at the end, with one song known from before.
         let told = |was_disk: bool| {

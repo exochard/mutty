@@ -130,10 +130,59 @@ impl Loudness {
     }
 }
 
+/// Parts of a song on which a recipe is tried: every third stretch of a few
+/// seconds, and of a long song fewer, so that they take no more than 40 MB.
+struct Parts {
+    kept: Vec<Vec<[f32; 2]>>,
+    /// How many stretches lie from the start of one part to that of the next.
+    every: usize,
+    heard: usize,
+}
+
+impl Parts {
+    const STRETCH: usize = 4 * RATE;
+    const MOST: usize = 25;
+
+    fn new() -> Self {
+        Parts {
+            kept: Vec::new(),
+            every: 3,
+            heard: 0,
+        }
+    }
+
+    fn hear(&mut self, sound: Pair) {
+        let (stretch, at) = (self.heard / Self::STRETCH, self.heard % Self::STRETCH);
+        self.heard += 1;
+        if stretch % self.every != 0 {
+            return;
+        }
+        if at == 0 {
+            if self.kept.len() == Self::MOST {
+                let mut place = 0..;
+                self.kept.retain(|_| place.next().is_some_and(|place| place % 2 == 0));
+                self.every *= 2;
+                if stretch % self.every != 0 {
+                    return;
+                }
+            }
+            self.kept.push(Vec::with_capacity(Self::STRETCH));
+        }
+        if let Some(part) = self.kept.last_mut() {
+            part.push(sound.map(|v| v as f32));
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Pair> {
+        self.kept.iter().flatten().map(|pair| pair.map(f64::from))
+    }
+}
+
 /// Hears a song once and keeps what a recipe is made from.
 pub struct Measure {
     loudness: Loudness,
     peak: f64,
+    parts: Parts,
     fft: Arc<dyn RealToComplex<f64>>,
     shape: Vec<f64>,
     held: Vec<Pair>,
@@ -147,6 +196,7 @@ impl Measure {
         Measure {
             loudness: Loudness::new(),
             peak: 0.0,
+            parts: Parts::new(),
             fft: RealFftPlanner::new().plan_fft_forward(WINDOW),
             shape: (0..WINDOW).map(|i| 0.5 - 0.5 * (i as f64 * turn).cos()).collect(),
             held: Vec::with_capacity(WINDOW),
@@ -157,6 +207,7 @@ impl Measure {
     pub fn hear(&mut self, sound: Pair) {
         self.loudness.hear(sound);
         self.peak = self.peak.max(sound[0].abs()).max(sound[1].abs());
+        self.parts.hear(sound);
         self.held.push(sound);
         if self.held.len() == WINDOW {
             self.weigh();
@@ -243,8 +294,13 @@ impl Measure {
         ((crest - CREST[0]) / (CREST[1] - CREST[0])).clamp(0.0, 1.0)
     }
 
-    /// What the song needs, but for its level.
+    /// What the song needs.
     pub fn recipe(&self, taste: Taste) -> Recipe {
+        self.levelled(self.treatment(taste))
+    }
+
+    /// The same but for its level.
+    fn treatment(&self, taste: Taste) -> Recipe {
         let one_sided = self.one_sided();
         let room = if one_sided > 0.12 {
             -((one_sided - 0.12) / 0.4).min(1.0) * 0.7
@@ -258,6 +314,43 @@ impl Measure {
             detail: (0.2 * taste.strength) as f32,
             room: (room * taste.strength) as f32,
             ..Recipe::PLAIN
+        }
+    }
+
+    /// The recipe with the levels at which the treated song and the song as it is
+    /// are equally loud, found by trying it on parts of the song.
+    fn levelled(&self, recipe: Recipe) -> Recipe {
+        /// Low enough for the limiter to stay out of it.
+        const QUIET: f64 = -30.0;
+        let quiet = Recipe {
+            level: QUIET as f32,
+            ..recipe
+        };
+        let mut chain = Chain::new(RATE as f64, quiet);
+        let [mut treated, mut bare] = [Loudness::new(), Loudness::new()];
+        let mut treated_peak = 0.0f64;
+        for sound in self.parts.iter() {
+            let changed = chain.pass(sound);
+            treated_peak = treated_peak.max(changed[0].abs()).max(changed[1].abs());
+            treated.hear(changed);
+            bare.hear(sound);
+        }
+        let (Some(treated), Some(bare), Some(whole)) = (treated.total(), bare.total(), self.loudness.total()) else {
+            return recipe;
+        };
+        let peak = |peak: f64| decibels(peak * peak);
+        let treated = whole + treated - bare - QUIET;
+        let treated_peak = peak(treated_peak) - QUIET;
+        // As loud as both can be without pressing their peaks too hard, and never
+        // quieter than the song is.
+        let loudness = LOUDNESS
+            .min(treated - treated_peak + PRESSED)
+            .min(whole - peak(self.peak) + PRESSED)
+            .max(whole);
+        Recipe {
+            level: (loudness - treated) as f32,
+            bare_level: (loudness - whole) as f32,
+            ..recipe
         }
     }
 
@@ -351,79 +444,12 @@ fn fit(curve: &[f64; STEPS]) -> [f64; CENTRES.len()] {
     gains.map(|gain| gain.clamp(-9.0, 9.0))
 }
 
-/// Hears parts of a song through a recipe, and finds the levels at which the
-/// treated song and the song as it is are equally loud.
-pub struct Trial {
-    chain: Chain,
-    recipe: Recipe,
-    /// How loud the whole song is as it is.
-    whole: Option<f64>,
-    heard: usize,
-    /// The treated parts and the same as they are.
-    loudness: [Loudness; 2],
-    peaks: [f64; 2],
-}
-
-impl Trial {
-    /// One stretch of this many samples is tried, and the next two are not.
-    const STRETCH: usize = 4 * RATE;
-    /// Low enough for the limiter to stay out of it.
-    const QUIET: f64 = -30.0;
-
-    pub fn new(measure: &Measure, recipe: Recipe) -> Self {
-        let quiet = Recipe {
-            level: Self::QUIET as f32,
-            ..recipe
-        };
-        Trial {
-            chain: Chain::new(RATE as f64, quiet),
-            recipe,
-            whole: measure.loudness.total(),
-            heard: 0,
-            loudness: [Loudness::new(), Loudness::new()],
-            peaks: [0.0; 2],
-        }
-    }
-
-    pub fn hear(&mut self, sound: Pair) {
-        self.heard += 1;
-        self.peaks[1] = self.peaks[1].max(sound[0].abs()).max(sound[1].abs());
-        if (self.heard - 1) / Self::STRETCH % 3 != 0 {
-            return;
-        }
-        let treated = self.chain.pass(sound);
-        self.peaks[0] = self.peaks[0].max(treated[0].abs()).max(treated[1].abs());
-        self.loudness[0].hear(treated);
-        self.loudness[1].hear(sound);
-    }
-
-    pub fn recipe(&self) -> Recipe {
-        let [treated, bare] = self.loudness.each_ref().map(Loudness::total);
-        let (Some(treated), Some(bare), Some(whole)) = (treated, bare, self.whole) else {
-            return self.recipe;
-        };
-        let peak = |peak: f64| decibels(peak * peak);
-        let treated = whole + treated - bare - Self::QUIET;
-        let treated_peak = peak(self.peaks[0]) - Self::QUIET;
-        // As loud as both can be without pressing their peaks too hard, and never
-        // quieter than the song is.
-        let loudness = LOUDNESS
-            .min(treated - treated_peak + PRESSED)
-            .min(whole - peak(self.peaks[1]) + PRESSED)
-            .max(whole);
-        Recipe {
-            level: (loudness - treated) as f32,
-            bare_level: (loudness - whole) as f32,
-            ..self.recipe
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use mutty_filter::chain::factor;
 
     use super::*;
+    use crate::tuning::tone_at;
 
     const EVEN: Taste = Taste {
         strength: 1.0,
@@ -497,9 +523,7 @@ mod tests {
     fn recipe_of(wave: fn(f64) -> Pair) -> Recipe {
         let mut measure = Measure::new();
         sound(12, wave).for_each(|pair| measure.hear(pair));
-        let mut trial = Trial::new(&measure, measure.recipe(EVEN));
-        sound(12, wave).for_each(|pair| trial.hear(pair));
-        trial.recipe()
+        measure.recipe(EVEN)
     }
 
     #[test]
@@ -538,9 +562,10 @@ mod tests {
             song(t).map(|v| v * 0.1 + bass)
         };
         sound(8, deep).for_each(|pair| measure.hear(pair));
-        let curve = measure.curve(EVEN);
-        for (step, gain) in curve.iter().enumerate().filter(|(step, _)| frequency(*step) < 140.0) {
-            assert!(*gain >= 0.0, "{}: {gain}", frequency(step));
+        let recipe = measure.recipe(EVEN);
+        for at in [35.0, 50.0, 70.0, 100.0] {
+            let given = tone_at(&recipe, at);
+            assert!(given > 0.0, "{at}: {given}");
         }
     }
 
@@ -560,11 +585,24 @@ mod tests {
     }
 
     #[test]
+    fn a_long_song_is_tried_on_parts_from_all_of_it() {
+        for (stretches, parts, every) in [(1, 1, 3), (3 * Parts::MOST, 25, 3), (400, 17, 24)] {
+            let mut song = Parts::new();
+            for i in 0..stretches * Parts::STRETCH {
+                song.hear([(i / Parts::STRETCH) as f64; 2]);
+            }
+            assert_eq!((song.kept.len(), song.every), (parts, every), "{stretches}");
+            for (part, at) in song.kept.iter().zip((0..).step_by(every)) {
+                assert_eq!(part.len(), Parts::STRETCH);
+                assert!(part.iter().all(|pair| *pair == [at as f32; 2]), "{at}");
+            }
+        }
+    }
+
+    #[test]
     fn silence_asks_for_nothing_impossible() {
         let mut measure = Measure::new();
         sound(1, |_| [0.0; 2]).for_each(|pair| measure.hear(pair));
-        let mut trial = Trial::new(&measure, measure.recipe(EVEN));
-        sound(1, |_| [0.0; 2]).for_each(|pair| trial.hear(pair));
-        assert!(trial.recipe().to_numbers().iter().all(|n| n.is_finite()));
+        assert!(measure.recipe(EVEN).to_numbers().iter().all(|n| n.is_finite()));
     }
 }

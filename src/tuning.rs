@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use mutty_filter::chain::{Filter, NUMBERS, heard};
 use mutty_filter::{CONTROLS, JOINED, SENT, SONG};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -27,7 +27,7 @@ use crate::mpv::{EndReason, Event, Load};
 mod measure;
 
 pub use measure::Taste;
-use measure::{Measure, RATE, Trial};
+use measure::{Measure, RATE};
 pub use mutty_filter::chain::Recipe;
 
 /// What the filter is called in mpv's list of them.
@@ -71,9 +71,9 @@ impl Tuning {
         Some(Recipe { mix, ..recipe })
     }
 
-    /// Whether a song is being heard, the one that plays before the next.
-    pub fn is_listening(&self) -> bool {
-        self.at_work.is_some()
+    /// Whether this song is being heard now.
+    pub fn is_listening(&self, song: &Song) -> bool {
+        self.at_work.as_ref().is_some_and(|work| work.file == song.path)
     }
 
     fn next_number(&self) -> f32 {
@@ -107,37 +107,50 @@ impl Tuning {
         Some(controls.filter(|(at, _)| *at < SONG || *at == SENT))
     }
 
-    /// Hear the first of these songs that is not known, and `tell` when it is.
+    /// Hear the first song that is not known, and `tell` when it is. Those needed
+    /// `now` are not kept waiting by one that is only heard for `later`.
     pub fn listen<'a>(
         &mut self,
-        songs: impl IntoIterator<Item = &'a Song>,
+        now: impl IntoIterator<Item = &'a Song>,
+        later: impl IntoIterator<Item = &'a Song>,
         taste: Taste,
         tell: impl Fn() + Send + 'static,
     ) {
-        let mut unknown = songs
-            .into_iter()
-            .filter(|song| self.is_on && self.known.find(song, taste).is_none());
-        let song = unknown.next();
-        let is_same = |old: &Arc<Listener>| {
-            song.is_some_and(|song| old.file == song.path && old.entry == Entry::new(song, taste))
-        };
-        if self.at_work.as_ref().is_some_and(is_same) {
-            return;
-        }
-        if let Some(old) = self.at_work.take() {
+        let is_unknown = |song: &&Song| self.is_on && self.known.find(song, taste).is_none();
+        let now = now.into_iter().find(is_unknown);
+        if let Some(old) = &self.at_work {
+            let goes_on = match now {
+                Some(song) => old.file == song.path && old.entry == Entry::new(song, taste),
+                None => self.is_on && old.entry.taste == taste,
+            };
+            if goes_on {
+                return;
+            }
             old.cancelled.store(true, Ordering::Relaxed);
         }
+        // Of one file two forms may be about, as before and after a change. To hear
+        // both in turn would never end.
+        let is_new = |song: &&Song| {
+            let known = self.known.songs.get(&song.path);
+            self.is_on && known.is_none_or(|(entry, _)| entry.taste != taste)
+        };
+        let song = now.or_else(|| later.into_iter().find(is_new));
         // Without a thread for it the song plays as it is.
         self.at_work = song.and_then(|song| Listener::start(song, taste, tell).ok());
     }
 
-    /// Take in the song that has been heard, once one is.
-    pub fn heard(&mut self) -> bool {
-        let done = self.at_work.take_if(|work| work.found.get().is_some());
-        if let Some(done) = &done {
-            self.known.keep(done);
+    /// Take in the song that has been heard, once one is, and tell which.
+    pub fn heard(&mut self) -> Option<PathBuf> {
+        let done = self.at_work.take_if(|work| work.found.get().is_some())?;
+        self.known.keep(&done);
+        Some(done.file.clone())
+    }
+
+    /// A song that could not be heard is tried again, since it is played.
+    pub fn try_again(&mut self, song: &Song) {
+        if let Some((_, None)) = self.known.songs.get(&song.path) {
+            self.known.songs.remove(&song.path);
         }
-        done.is_some()
     }
 
     /// Songs that could not be heard are tried again: their disk is back.
@@ -228,17 +241,14 @@ impl Listener {
     }
 }
 
-/// Hear a song twice: what it measures, and how loud it is once that is mended.
+/// Hear a song and work out what it needs.
 fn find(file: &Path, taste: Taste, cancelled: &AtomicBool) -> Result<Recipe> {
     let mut measure = Measure::new();
     listen(file, RATE, cancelled, |samples| {
         samples.iter().for_each(|pair| measure.hear(heard(*pair)));
     })?;
-    let mut trial = Trial::new(&measure, measure.recipe(taste));
-    listen(file, RATE, cancelled, |samples| {
-        samples.iter().for_each(|pair| trial.hear(heard(*pair)));
-    })?;
-    Ok(trial.recipe())
+    ensure!(!cancelled.load(Ordering::Relaxed), "nobody waits for it");
+    Ok(measure.recipe(taste))
 }
 
 /// The controls of the filter in their order.
@@ -399,16 +409,56 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let listen = |tuning: &mut Tuning| {
             let tx = tx.clone();
-            tuning.listen([&song], EVEN, move || tx.send(()).unwrap());
+            tuning.listen([&song], [], EVEN, move || tx.send(()).unwrap());
         };
         listen(&mut tuning);
         rx.recv().unwrap();
-        assert!(tuning.heard());
+        assert_eq!(tuning.heard(), Some(song.path.clone()));
         listen(&mut tuning);
-        assert!(!tuning.is_listening() && tuning.recipe(&song, EVEN).is_none());
+        assert!(!tuning.is_listening(&song) && tuning.recipe(&song, EVEN).is_none());
+        tuning.try_again(&song);
+        listen(&mut tuning);
+        rx.recv().unwrap();
+        tuning.heard().unwrap();
         tuning.come_back();
         listen(&mut tuning);
-        assert!(tuning.is_listening());
+        assert!(tuning.is_listening(&song));
         let _ = std::fs::remove_file(kept);
+    }
+
+    #[test]
+    fn a_song_that_is_needed_now_goes_before_others() {
+        let mut tuning = Tuning::new(PathBuf::from("/nowhere/tuning"));
+        let songs = ["now", "first", "second"].map(|name| by_place(&Path::new("/nowhere").join(name), Path::new("/")));
+        let [now, first, second] = &songs;
+        let known = |tuning: &mut Tuning, song: &Song| {
+            tuning
+                .known
+                .songs
+                .insert(song.path.clone(), (Entry::new(song, EVEN), None));
+        };
+        tuning.listen([], [first], EVEN, || {});
+        assert!(tuning.at_work.is_none(), "while it is off");
+        tuning.is_on = true;
+        tuning.listen([], [first, second], EVEN, || {});
+        assert!(tuning.is_listening(first));
+        // The cursor has moved on.
+        tuning.listen([], [second, first], EVEN, || {});
+        assert!(tuning.is_listening(first));
+        let old = tuning.at_work.clone().unwrap();
+        tuning.listen([now], [second], EVEN, || {});
+        assert!(tuning.is_listening(now) && old.cancelled.load(Ordering::Relaxed));
+        known(&mut tuning, now);
+        tuning.at_work = None;
+        tuning.listen([now], [second], EVEN, || {});
+        assert!(tuning.is_listening(second));
+        // The same file as it was before it changed.
+        let mut old = now.clone();
+        old.size = 5;
+        tuning.at_work = None;
+        tuning.listen([now], [&old], EVEN, || {});
+        assert!(tuning.at_work.is_none(), "in turn for ever");
+        tuning.listen([now], [second], Taste { bass: 1.0, ..EVEN }, || {});
+        assert!(tuning.is_listening(now), "for another taste");
     }
 }

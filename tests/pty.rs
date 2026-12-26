@@ -422,6 +422,24 @@ fn a_song_is_tuned_and_compared_with_itself() {
     t.see("0:01 / 1:00");
 }
 
+#[test]
+fn a_song_is_heard_before_it_is_chosen() {
+    let home = home("before");
+    settings(&home, "[tuning]\non = true");
+    let kept = home.join("cache/mutty/tuning");
+    let mut command = Command::new(BIN);
+    command.arg(music());
+    let _t = Term::run(home, command);
+    let start = Instant::now();
+    let folder = music().as_os_str().as_encoded_bytes();
+    // A song that cannot be heard is not among those that are kept.
+    let is_heard = || fs::read(&kept).is_ok_and(|kept| kept.windows(folder.len()).any(|part| part == folder));
+    while !is_heard() {
+        assert!(start.elapsed() < LIMIT, "it waits to be chosen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// What mutty plays: mpv writes it into a pipe, which is read twenty times as
 /// fast as it would be heard: until it has been, mpv answers to nothing.
 struct Sound(Arc<Mutex<Vec<f32>>>);

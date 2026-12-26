@@ -19,6 +19,7 @@ use crate::browser::{self, Browser, Place, PlaceRow};
 use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume};
 use crate::config::{self, ReplayGain, Settings, Source};
 use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
+use crate::disk::Disk;
 use crate::engine::{self, Engine, EngineEvent};
 use crate::files::{self, Change, Filed};
 use crate::form::Form;
@@ -262,6 +263,7 @@ pub struct App {
     away: Vec<PathBuf>,
     /// The last scan, and how to stop it. Files are changed ahead of one.
     scan: Option<(JoinHandle<()>, Arc<AtomicBool>)>,
+    disk: Arc<Disk>,
     pub at_work: Option<Work>,
     /// Close mutty as soon as files are no longer being changed.
     is_leaving: bool,
@@ -291,8 +293,9 @@ pub struct App {
     pub analysis: Option<Arc<Analysis>>,
     /// The notes of the song that plays and of the next, while they show.
     pub notes: Vec<Arc<Notes>>,
-    /// The song the cursor is on while the queue is empty, and since when.
-    resting: Option<(PathBuf, Instant)>,
+    /// The songs the cursor is on, in the records and in the list that has the
+    /// keys, and since when.
+    resting: Option<([Option<PathBuf>; 2], Instant)>,
     pub tab: usize,
     /// While the screen of the song that plays is open, the list to go back to.
     pub song: Option<Pane>,
@@ -373,6 +376,8 @@ pub struct Message {
 const MESSAGE_FOR: Duration = Duration::from_secs(5);
 /// A cursor passes many songs. One it stays on this long is worth a wave.
 const REST: Duration = Duration::from_millis(150);
+/// How many of the songs to come are heard before their turn.
+const HEARD_AHEAD: usize = 5;
 /// Two clicks within this are one double click.
 const DOUBLE: Duration = Duration::from_millis(400);
 
@@ -383,6 +388,7 @@ impl App {
         here: Option<PathBuf>,
         engine: Engine,
         covers: Arc<Store>,
+        disk: Arc<Disk>,
         tx: Sender<Msg>,
     ) -> Self {
         let places = places(&settings.folders, here.as_ref());
@@ -402,6 +408,7 @@ impl App {
             is_leaving: false,
             away: Vec::new(),
             scan: None,
+            disk,
             covers,
             arts: Arts::default(),
             browser: Browser::new(places, &open),
@@ -618,6 +625,7 @@ impl App {
                 covers: self.covers.clone(),
                 folder,
                 stop: stop.clone(),
+                disk: self.disk.clone(),
             })
             .collect();
         let (tx, covers, is_stopped) = (self.tx.clone(), self.covers.clone(), stop.clone());
@@ -927,6 +935,7 @@ impl App {
             && let Some((scan, stop)) = self.scan.take()
         {
             stop.store(true, Ordering::Relaxed);
+            self.disk.leave_to(None);
             // One that panicked has ended the program.
             let _ = scan.join();
         }
@@ -1047,6 +1056,9 @@ impl App {
         self.playback.read_at = None;
         self.playback.wanted = None;
         self.playback.length = self.queue.current().map_or(0.0, |s| s.secs);
+        if let Some(song) = self.queue.current() {
+            self.tuning.try_again(song);
+        }
         self.follow();
     }
 
@@ -1069,18 +1081,40 @@ impl App {
             old.cancel();
         }
         let song = song?;
-        if self.queue.current().is_none() {
-            if self.resting.as_ref().is_none_or(|(on, _)| *on != song) {
-                self.resting = Some((song.clone(), Instant::now()));
-            }
-            let since = self.resting.as_ref().map_or(REST, |(_, at)| at.elapsed());
-            if let Some(left) = REST.checked_sub(since).filter(|left| !left.is_zero()) {
-                return Some(left);
-            }
+        if self.queue.current().is_none()
+            && let Some(left) = self.unrest()
+        {
+            return Some(left);
         }
         // Without a thread for it the song plays all the same, only unseen.
         self.analysis = Analysis::start(&song).ok();
         None
+    }
+
+    /// How long until the cursor has rested where it is.
+    fn unrest(&mut self) -> Option<Duration> {
+        let songs = [self.browser.selected().cloned(), self.here()];
+        let songs = songs.map(|song| song.map(|song| song.path.clone()));
+        if self.resting.as_ref().is_none_or(|(on, _)| *on != songs) {
+            self.resting = Some((songs, Instant::now()));
+        }
+        let (_, since) = self.resting.as_ref()?;
+        REST.checked_sub(since.elapsed()).filter(|left| !left.is_zero())
+    }
+
+    /// Leave the disk to the song that plays while it is opened and heard. How long
+    /// until that ends in any case.
+    pub fn tend_disk(&self) -> Option<Duration> {
+        let is_wanted = |song: &&Arc<Song>| {
+            let is_heard = self
+                .analysis
+                .as_ref()
+                .is_some_and(|a| a.file == song.path && a.is_done());
+            self.playback.phase != Phase::Open || !is_heard || self.tuning.is_listening(song)
+        };
+        let song = self.queue.current().filter(|_| self.playback.is_playing());
+        let song = song.filter(is_wanted).map(|song| song.path.clone());
+        self.disk.leave_to(song.as_deref())
     }
 
     /// Find the notes of the song that plays and then those of the next one, as
@@ -1119,7 +1153,6 @@ impl App {
         let next = next.as_ref().map(|next| (&*next.path, filter.as_deref()));
         let entry = self.engine.follow_with(next);
         self.playback.next = self.check(entry).flatten().zip(place);
-        self.listen_ahead();
     }
 
     // ── Tuning ─────────────────────────────────────────────────────────────
@@ -1129,21 +1162,48 @@ impl App {
         self.tuning.recipe(self.queue.current()?, self.settings.tuning.taste())
     }
 
-    /// Find out what the song that plays needs, and then the next one.
-    fn listen_ahead(&mut self) {
-        let places = [self.queue.at(), self.queue.upcoming()].into_iter().flatten();
-        let songs = places.filter_map(|place| self.queue.song(place)).map(|song| &**song);
+    /// Whether that is being found out.
+    pub fn is_listening(&self) -> bool {
+        self.queue.current().is_some_and(|song| self.tuning.is_listening(song))
+    }
+
+    /// Find out what the song that plays needs and what the next one does. Then
+    /// hear those that may well be chosen, once the disk is free: the one under the
+    /// cursor, when that rests there, and some of those to come. How long until it
+    /// rests.
+    pub fn tend_tuning(&mut self) -> Option<Duration> {
+        let left = self.unrest().filter(|_| self.tuning.is_on);
+        let queued = |place| self.queue.song(place).map(|song| &**song);
+        let at = self.queue.at().filter(|_| self.playback.is_playing());
+        let now = [at, at.and(self.queue.upcoming())]
+            .into_iter()
+            .flatten()
+            .filter_map(queued);
+        let under = self.here().filter(|_| left.is_none());
+        let to_come = at
+            .into_iter()
+            .flat_map(|at| at + 1..=at + HEARD_AHEAD)
+            .filter_map(queued);
+        let is_free = self.disk.left_to().is_none();
+        let later = under.as_deref().into_iter().chain(to_come).filter(|_| is_free);
         let tx = self.tx.clone();
         // Without a main loop there is nobody to tell.
         let tell = move || drop(tx.send(Msg::Heard));
-        self.tuning.listen(songs, self.settings.tuning.taste(), tell);
+        self.tuning.listen(now, later, self.settings.tuning.taste(), tell);
+        left
     }
 
     fn heard_song(&mut self) {
-        if self.tuning.heard() {
-            self.catch_up();
+        let Some(heard) = self.tuning.heard() else {
+            return;
+        };
+        self.catch_up();
+        if self.queue.current().is_some_and(|song| song.path == heard) {
             self.adjust();
-            // The next song may be the one that was heard. mpv has it without.
+        }
+        // mpv has the next song without what it needs.
+        let next = self.playback.next.and_then(|(_, place)| self.queue.song(place));
+        if next.is_some_and(|song| song.path == heard) {
             self.follow();
         }
     }
