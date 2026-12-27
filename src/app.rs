@@ -197,6 +197,9 @@ pub struct Playback {
     phase: Phase,
     /// The place in the queue that mpv goes on to by itself.
     next: Option<(EntryId, usize)>,
+    /// Gapless end-trim currently active on `entry`, and on `next`.
+    end: Option<f64>,
+    next_end: Option<f64>,
     /// Where the song was, and when that was read.
     position: f64,
     read_at: Option<Instant>,
@@ -774,6 +777,7 @@ impl App {
             Msg::Cover(song, art) => drop(self.arts.found.insert(song, art)),
             Msg::Heard => self.heard_song(),
             Msg::Edge => self.measured_edge(),
+            Msg::Verified(news) => self.verified(news),
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -1113,6 +1117,7 @@ impl App {
         if let Some((_, place)) = self.playback.next.take_if(|(next, _)| *next == entry) {
             self.queue.jump(place);
             self.playback.entry = Some(entry);
+            self.playback.end = self.playback.next_end.take();
             self.begin();
         }
         if self.playback.entry == Some(entry) && self.playback.phase == Phase::Asked {
@@ -1252,16 +1257,31 @@ impl App {
         };
         self.catch_up();
         let touches = |song: &Arc<Song>| song.path == file;
-        let is_cur = self.queue.current().is_some_and(touches);
-        let is_next = self
-            .queue
-            .upcoming()
-            .and_then(|p| self.queue.song(p))
-            .is_some_and(touches);
-        if is_cur || is_next {
-            self.follow();
-            self.tend_edges();
+        let current = self.queue.current().cloned();
+        let next = self.queue.upcoming().and_then(|p| self.queue.song(p)).cloned();
+        let is_cur = current.as_ref().is_some_and(touches);
+        let is_next = next.as_ref().is_some_and(touches);
+        if !is_cur && !is_next {
+            return;
         }
+        let (end_cur, start_next) = match &current {
+            Some(cur) => self.join_cut(cur, next.as_deref()),
+            None => (None, None),
+        };
+        let end_cur = end_cur.filter(|end| self.playback.position() < end - 0.1);
+        let after_next = self.queue.upcoming().and_then(|p| self.queue.song(p + 1));
+        let end_next = next
+            .as_ref()
+            .and_then(|n| self.join_cut(n, after_next.map(|s| s.as_ref())).0);
+        if start_next.is_some() || end_next != self.playback.next_end {
+            self.follow();
+        } else if is_cur && end_cur != self.playback.end && self.engine.entry() == self.playback.entry {
+            let set = self.engine.end(end_cur);
+            if self.check(set).is_some() {
+                self.playback.end = end_cur;
+            }
+        }
+        self.tend_edges();
     }
 
     /// Exact end of `before` and start of `after` for a consecutive-album join.
@@ -1290,8 +1310,12 @@ impl App {
         };
         if self.engine.entry() == self.playback.entry {
             let end_cur = end_cur.filter(|end| self.playback.position() < end - 0.1);
-            let set = self.engine.end(end_cur);
-            self.check(set);
+            if end_cur != self.playback.end {
+                let set = self.engine.end(end_cur);
+                if self.check(set).is_some() {
+                    self.playback.end = end_cur;
+                }
+            }
         }
         let after_next = place.and_then(|p| self.queue.song(p + 1));
         let end_next = next
@@ -1309,6 +1333,7 @@ impl App {
         });
         let entry = self.engine.follow_with(next);
         self.playback.next = self.check(entry).flatten().zip(place);
+        self.playback.next_end = self.playback.next.and(end_next);
     }
 
     // ── Tuning ─────────────────────────────────────────────────────────────
@@ -1521,6 +1546,8 @@ impl App {
         if let Some(entry) = self.check(entry) {
             self.playback.entry = Some(entry);
             self.playback.next = None;
+            self.playback.end = end;
+            self.playback.next_end = None;
             self.playback.waits = false;
             self.begin();
             self.playback.position = secs;

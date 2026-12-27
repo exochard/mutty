@@ -572,14 +572,16 @@ fn songs_that_run_on_do_so_while_they_are_tuned() {
 #[test]
 fn songs_with_encoder_silence_join_without_a_gap() {
     let home = home("join-trim");
-    let first = home.join("1.opus");
-    let second = home.join("2.opus");
-    // Track 1: 10.0s sustained tone + 60ms trailing silence (like re-encoded Opus).
+    let album = home.join("medley");
+    fs::create_dir_all(&album).unwrap();
+    let first = album.join("1.opus");
+    let second = album.join("2.opus");
+    // Track 1: 20.0s sustained tone + 60ms trailing silence (like re-encoded Opus).
     // Track 2: 200ms leading silence + 10.0s sustained tone (like Eclipse).
     for (file, expr, track) in [
         (
             &first,
-            "aevalsrc=if(lt(t\\,10.0)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=10.06:c=stereo",
+            "aevalsrc=if(lt(t\\,20.0)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=20.06:c=stereo",
             "1",
         ),
         (
@@ -602,13 +604,13 @@ fn songs_with_encoder_silence_join_without_a_gap() {
     fs::write(config, text.replace("\"null\"", "\"pcm\"")).unwrap();
     let sound = Sound::of(&home);
     let mut command = Command::new(BIN);
-    command.args([&first, &second]);
+    command.arg(&album);
     let mut t = Term::run(home.clone(), command);
-    t.see("1/2");
-    // Pause while `edges` measures both tracks (~90ms), just as in real playback where
-    // songs are minutes long instead of 20x-speed `ao=pcm`.
-    t.keys(" ");
+    t.see("Medley");
+    // Start track 1 and pause immediately while `edges` measures both tracks.
+    t.keys("g\r ");
     t.see("paused");
+    t.see("1/2");
     let edges_cache = home.join("cache/mutty/edges");
     let start = Instant::now();
     // Wait until both tracks are recorded in the edges cache (~90 bytes each).
@@ -620,16 +622,16 @@ fn songs_with_encoder_silence_join_without_a_gap() {
     t.keys("0 ");
     t.see("2/2");
     let start = Instant::now();
-    while sound.0.lock().unwrap().len() < 15 * Sound::RATE {
+    while sound.0.lock().unwrap().len() < 25 * Sound::RATE {
         assert!(start.elapsed() < LIMIT, "waited for sound past join");
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(t);
     let samples = sound.0.lock().unwrap();
-    // Skip first 50ms of startup, then check every 15ms window across the join (around 10.0s).
+    // Skip first 50ms of startup, then check every 15ms window across the join (around 20.0s).
     let rate = Sound::RATE;
     let win = rate * 15 / 1000;
-    let end = samples.len().min(rate * 15);
+    let end = samples.len().min(rate * 25);
     let mut quietest = (f32::MAX, 0usize);
     for (idx, chunk) in samples[rate / 20..end].chunks_exact(win).enumerate() {
         let rms = (chunk.iter().map(|v| v * v).sum::<f32>() / chunk.len() as f32).sqrt();
