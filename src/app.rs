@@ -868,8 +868,9 @@ impl App {
                 self.reading.remove(&scanned.folder);
                 self.away.retain(|folder| *folder != scanned.folder);
                 self.folders.insert(scanned.folder.clone(), songs);
+                let there: HashSet<&Path> = paths(self.folders.values().flatten());
+                self.tuning.prune_folder(&scanned.folder, &there);
                 if !self.marked.is_empty() {
-                    let there: HashSet<&Path> = paths(self.folders.values().flatten());
                     let is_there = |song: &Song| there.contains(song.path.as_path());
                     self.marked
                         .retain(|song| !song.path.starts_with(&scanned.folder) || is_there(song));
@@ -1376,8 +1377,9 @@ impl App {
             .filter_map(queued);
         let under = self.here().filter(|_| left.is_none());
         let to_come = at
+            .map(|_| self.queue.ahead_places(HEARD_AHEAD))
             .into_iter()
-            .flat_map(|at| at + 1..=at + HEARD_AHEAD)
+            .flatten()
             .filter_map(queued);
         let is_free = self.disk.left_to().is_none();
         let later = under.as_deref().into_iter().chain(to_come).filter(|_| is_free);

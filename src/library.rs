@@ -262,15 +262,16 @@ const UNREAD: i64 = i64::MIN;
 /// Goes up when a song is kept in another form.
 pub const SONG_VERSION: u32 = 7;
 /// The cache is thrown away when its version differs.
-const CACHE_VERSION: u32 = SONG_VERSION + 1;
+const CACHE_VERSION: u32 = SONG_VERSION + 2;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
     /// When the file, its tags or its permissions last changed.
     changed: i64,
     size: u64,
-    /// The same of the cover beside it.
-    beside: Option<(i64, u64)>,
+    /// The same of the cover beside it, with its inode so another file of the
+    /// same size and timestamp is still noticed.
+    beside: Option<(i64, u64, u64)>,
     art: Option<Art>,
     song: Arc<Song>,
 }
@@ -313,7 +314,7 @@ fn stamp(meta: &Metadata) -> (i64, u64) {
 /// The cover that lies in a folder, for all songs in it that carry none.
 struct Beside {
     file: PathBuf,
-    stamp: (i64, u64),
+    stamp: (i64, u64, u64),
     art: OnceLock<Option<Art>>,
 }
 
@@ -321,8 +322,9 @@ impl Beside {
     fn new(file: PathBuf) -> Option<Self> {
         // It may be a link to one for several folders.
         let meta = fs::metadata(&file).ok().filter(Metadata::is_file)?;
+        let (changed, size) = stamp(&meta);
         Some(Beside {
-            stamp: stamp(&meta),
+            stamp: (changed, size, meta.ino()),
             file,
             art: OnceLock::new(),
         })

@@ -488,6 +488,21 @@ impl Queue {
         }
     }
 
+    /// Up to `count` places that follow the current song, wrapping around to
+    /// the start when repeating all.
+    pub fn ahead_places(&self, count: usize) -> Vec<usize> {
+        let Some(at) = self.at else {
+            return Vec::new();
+        };
+        let len = self.entries.len();
+        if len == 0 || self.repeat == Repeat::One {
+            return Vec::new();
+        }
+        let after = (at + 1)..len;
+        let wrapped = (self.repeat == Repeat::All).then_some(0..at).into_iter().flatten();
+        after.chain(wrapped).take(count).collect()
+    }
+
     /// Mix what is still to come of the list, or put it back in its order.
     pub fn toggle_shuffle(&mut self) {
         self.shuffled = !self.shuffled;
@@ -875,9 +890,17 @@ mod tests {
     fn what_follows_depends_on_repeat() {
         let mut q = queue(2, 1);
         assert_eq!(q.upcoming(), None);
+        assert_eq!(q.ahead_places(3), Vec::<usize>::new());
         q.repeat = Repeat::All;
         assert_eq!(q.upcoming(), Some(0));
+        assert_eq!(q.ahead_places(3), vec![0]);
         q.repeat = Repeat::One;
         assert_eq!((q.upcoming(), q.beside(Step::Next)), (Some(1), Some(0)));
+        assert_eq!(q.ahead_places(3), Vec::<usize>::new());
+
+        let mut q = queue(5, 3);
+        assert_eq!(q.ahead_places(3), vec![4]);
+        q.repeat = Repeat::All;
+        assert_eq!(q.ahead_places(3), vec![4, 0, 1]);
     }
 }

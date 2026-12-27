@@ -3,7 +3,7 @@
 //! with what it is short of. Off until it is asked for.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
@@ -163,6 +163,12 @@ impl Tuning {
     pub fn come_back(&mut self) {
         self.known.songs.retain(|_, (_, numbers)| numbers.is_some());
     }
+
+    /// Drop cached recipes for files removed from a folder that finished
+    /// scanning cleanly, leaving other folders and offline disks untouched.
+    pub fn prune_folder(&mut self, folder: &Path, keep: &HashSet<&Path>) {
+        self.known.prune_folder(folder, keep);
+    }
 }
 
 /// Recipes by song. One that could not be heard has none, and is not tried again
@@ -209,6 +215,19 @@ impl Known {
         let recipe = heard.found.get().copied().flatten();
         self.songs
             .insert(heard.file.clone(), (heard.entry, recipe.map(Recipe::to_numbers)));
+        self.save();
+    }
+
+    fn prune_folder(&mut self, folder: &Path, keep: &HashSet<&Path>) {
+        let before = self.songs.len();
+        self.songs
+            .retain(|path, _| !path.starts_with(folder) || keep.contains(path.as_path()));
+        if self.songs.len() < before {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
         let songs = self.songs.iter().filter_map(|(path, (entry, numbers))| {
             Some((path.as_os_str().as_bytes(), entry, numbers.as_ref()?.as_slice()))
         });
@@ -495,5 +514,29 @@ mod tests {
         assert!(tuning.at_work.is_none(), "in turn for ever");
         tuning.listen([now], [second], &Taste { bass: 1.0, ..even }, || {});
         assert!(tuning.is_listening(now), "for another taste");
+    }
+
+    #[test]
+    fn deleted_files_are_pruned_from_their_scanned_folder_only() {
+        let kept = std::env::temp_dir().join(format!("mutty-prune-{}", std::process::id()));
+        let mut tuning = Tuning::new(kept.clone());
+        let even = even();
+        let kept_song = by_place(Path::new("/lib/a/kept.flac"), Path::new("/"));
+        let gone_song = by_place(Path::new("/lib/a/gone.flac"), Path::new("/"));
+        let other_song = by_place(Path::new("/lib/b/other.flac"), Path::new("/"));
+        for song in [&kept_song, &gone_song, &other_song] {
+            tuning.known.songs.insert(
+                song.path.clone(),
+                (Entry::new(song, even.key()), Some(Recipe::PLAIN.to_numbers())),
+            );
+        }
+        tuning.known.save();
+        let keep = HashSet::from([kept_song.path.as_path()]);
+        tuning.prune_folder(Path::new("/lib/a"), &keep);
+        let reloaded = Known::read(kept.clone());
+        assert!(reloaded.find(&kept_song, even.key()).is_some());
+        assert!(reloaded.find(&gone_song, even.key()).is_none());
+        assert!(reloaded.find(&other_song, even.key()).is_some());
+        let _ = std::fs::remove_file(kept);
     }
 }
