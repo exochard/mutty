@@ -34,9 +34,11 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 realfft = "3"
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 toml = "1"
 unicode-width = "0.2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]

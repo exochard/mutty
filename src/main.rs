@@ -29,6 +29,7 @@ mod text;
 mod tuning;
 mod typed;
 mod ui;
+mod verify;
 
 use std::io::{ErrorKind, Write, stdout};
 use std::path::{Path, PathBuf};
@@ -65,6 +66,7 @@ mutty FILE...         play these files
   --themes            list the themes
   --settings          print the built-in settings, to copy from
   --check             test the terminal, libmpv and the settings
+  --verify            check albums against official release track lengths
   -h, --help
   -V, --version";
 
@@ -73,6 +75,7 @@ struct Args {
     paths: Vec<PathBuf>,
     theme: Option<String>,
     check: bool,
+    verify: bool,
 }
 
 fn main() -> Result<()> {
@@ -83,6 +86,9 @@ fn main() -> Result<()> {
     };
     if args.check {
         return check(&source);
+    }
+    if args.verify {
+        return verify_cli(&source, &args.paths);
     }
     run(source, &args.paths)
 }
@@ -100,6 +106,10 @@ fn parse_args() -> Result<Option<Args>> {
             Long("settings") => tell(config::DEFAULT.trim_end())?,
             Long("check") => {
                 args.check = true;
+                continue;
+            }
+            Long("verify") => {
+                args.verify = true;
                 continue;
             }
             Long("theme") => {
@@ -145,6 +155,42 @@ fn check(source: &Source) -> Result<()> {
     let has_dots = settings.pictures.cell() == Way::Dots.cell();
     tell(&format!("pictures  {}", if has_dots { "dots" } else { "blocks" }))?;
     Ok(())
+}
+
+fn verify_cli(source: &Source, paths: &[PathBuf]) -> Result<()> {
+    let settings = source.load()?;
+    let start = start(paths)?;
+    let songs: Vec<Arc<library::Song>> = if !start.files.is_empty() {
+        start.files.iter().map(|f| library::read_alone(f).into()).collect()
+    } else {
+        let folders = match start.here {
+            Some(here) => vec![here],
+            None => settings.folders,
+        };
+        let (tx, rx) = channel::<library::Scanned>();
+        let covers = Arc::new(Store::new(app::cache_folder().join("covers")));
+        let disk = Arc::<Disk>::default();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut all = Vec::new();
+        for folder in folders {
+            let scanner = library::Scanner {
+                cache: app::cache_file(&folder),
+                covers: covers.clone(),
+                folder,
+                stop: stop.clone(),
+                disk: disk.clone(),
+            };
+            scanner.run(&tx);
+        }
+        drop(tx);
+        for scanned in rx {
+            if let library::ScanNews::Songs(songs) = scanned.news {
+                all.extend(songs);
+            }
+        }
+        all
+    };
+    verify::cli_report(app::cache_folder().join("verify"), &songs)
 }
 
 /// What to open first: a folder, or files to play.

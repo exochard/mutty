@@ -22,16 +22,20 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         let row = Rect::new(area.x + 1, above, area.width.saturating_sub(2), 0);
         *c.row = Some((row, at.x));
     }
-    let facts = style.facts.iter().map(|field| (*field, named(*field, song)));
-    let facts: Vec<_> = facts.filter(|(_, (_, told))| !told.is_empty()).collect();
+    let facts = style.facts.iter().map(|field| (Some(*field), named(*field, song)));
+    let mut facts: Vec<_> = facts.filter(|(_, (_, told))| !told.is_empty()).collect();
+    if let Some(verdict) = app.verdict(song) {
+        facts.push((None, ("official", verdict.summary(song.secs))));
+    }
     let names = facts.iter().map(|(_, (name, _))| width(name)).max().unwrap_or(0) as u16 + 2;
     let room = at.within(names, 0);
     let first = i32::from(area.y) + i32::from(area.height > facts.len() as u16 + 1);
     for (y, (field, (name, told))) in (first..area.bottom().into()).zip(facts) {
         c.text(at, y, name, c.colors.quiet);
         match field {
-            Field::File => c.text(room, y, &fit_path(&told, room.width.into()), c.colors.text),
-            Field::Title => c.text(room, y, &told, bold(c.colors.text)),
+            Some(Field::File) => c.text(room, y, &fit_path(&told, room.width.into()), c.colors.text),
+            Some(Field::Title) => c.text(room, y, &told, bold(c.colors.text)),
+            None if app.verdict(song).is_some_and(|v| v.is_suspect()) => c.text(room, y, &told, c.colors.error),
             _ => c.text(room, y, &told, c.colors.text),
         }
     }

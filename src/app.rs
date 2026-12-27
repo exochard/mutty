@@ -35,6 +35,7 @@ use crate::text::clean;
 use crate::tuning::{self, Recipe, Tuning};
 use crate::typed::Typed;
 use crate::ui;
+use crate::verify::{self, Checker, Verdict, VerifyNews};
 
 pub enum Msg {
     Term(Event),
@@ -51,6 +52,8 @@ pub enum Msg {
     Heard,
     /// The head and tail of a song have been measured for gapless joining.
     Edge,
+    /// Official track lengths for an album have been checked.
+    Verified(VerifyNews),
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -299,6 +302,8 @@ pub struct App {
     chosen_theme: Option<String>,
     pub tuning: Tuning,
     edges: Edges,
+    verdicts: HashMap<PathBuf, Verdict>,
+    verifying: Option<Arc<AtomicBool>>,
     pub analysis: Option<Arc<Analysis>>,
     /// The notes of the song that plays and of the next, while they show.
     pub notes: Vec<Arc<Notes>>,
@@ -436,6 +441,8 @@ impl App {
             chosen_theme: None,
             tuning: Tuning::new(cache_folder().join("tuning")),
             edges: Edges::new(cache_folder().join("edges")),
+            verdicts: HashMap::new(),
+            verifying: None,
             analysis: None,
             notes: Vec::new(),
             resting: None,
@@ -847,6 +854,10 @@ impl App {
         if let ScanNews::Reading(songs, _) | ScanNews::Songs(songs) = &scanned.news {
             self.renew(songs);
         }
+        if let ScanNews::Songs(songs) = &scanned.news {
+            let cached = Checker::new(cache_folder().join("verify")).cached_verdicts(songs);
+            self.verdicts.extend(cached);
+        }
         match scanned.news {
             ScanNews::Reading(songs, count) => {
                 self.reading.insert(scanned.folder.clone(), (count, songs.len()));
@@ -1020,6 +1031,9 @@ impl App {
 
     /// Let no file be left half done. What has not been begun is left alone.
     pub fn finish(&mut self) {
+        if let Some(stop) = self.verifying.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
         let has_begun = |work: &Work| work.is_taken.swap(true, Ordering::AcqRel);
         if self.at_work.as_ref().is_some_and(has_begun)
             && let Some((scan, stop)) = self.scan.take()
@@ -1960,12 +1974,14 @@ impl App {
             let show = Command::Show(Scope::Album);
             if is_one && self.marked.is_empty() {
                 chosen.push(("Show", show));
+                chosen.push(("Verify", Command::Verify(false)));
                 chosen.extend(on_disk(Scope::Chosen));
                 about(told(&songs), "", chosen);
             } else {
                 chosen.extend(on_disk(Scope::Chosen));
                 about(told(&songs), "", chosen);
                 let mut album = more(Scope::Album);
+                album.push(("Verify", Command::Verify(false)));
                 // The records show it already.
                 let shows = self.focus == Pane::Records && self.browser.search.is_none();
                 album.retain(|(_, command)| !shows || *command != show);
@@ -2106,6 +2122,89 @@ impl App {
             Scope::Chosen | Scope::Album => told(&songs),
         };
         Some((name, songs))
+    }
+
+    /// Cached official-release verdict for a song, if its album was verified.
+    pub fn verdict(&self, song: &Song) -> Option<&Verdict> {
+        self.verdicts.get(&song.path)
+    }
+
+    fn start_verify(&mut self, all: bool) {
+        let songs: Vec<Arc<Song>> = if all {
+            self.browser.songs().cloned().collect()
+        } else {
+            let Some(song) = self.here() else {
+                return self.say("Nothing to verify");
+            };
+            self.browser.alike(&song, Scope::Album)
+        };
+        let albums = verify::group_by_album(&songs);
+        if albums.is_empty() {
+            return self.say("No tagged album to verify");
+        }
+        if let Some(old) = self.verifying.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let count = albums.len();
+        let label = if count == 1 {
+            format!("Verifying {}…", albums[0].0.1)
+        } else {
+            format!("Verifying {count} albums…")
+        };
+        self.say(label);
+        let tx = self.tx.clone();
+        if verify::start(cache_folder().join("verify"), albums, cancelled.clone(), move |news| {
+            let _ = tx.send(Msg::Verified(news));
+        })
+        .is_ok()
+        {
+            self.verifying = Some(cancelled);
+        } else {
+            self.complain("Could not start verification");
+        }
+    }
+
+    fn verified(&mut self, news: VerifyNews) {
+        if let Some(err) = news.error {
+            self.complain(format!("Verify {}: {err}", news.album));
+        } else {
+            let suspects: Vec<_> = news
+                .results
+                .iter()
+                .filter(|(_, v)| v.is_suspect())
+                .map(|(p, _)| p.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string())
+                .collect();
+            let unknown = news.results.iter().all(|(_, v)| matches!(v, Verdict::Unknown));
+            for (path, verdict) in news.results {
+                self.verdicts.insert(path, verdict);
+            }
+            if news.total == 1 {
+                if unknown {
+                    self.say(format!("{}: no official release found", news.album));
+                } else if suspects.is_empty() {
+                    self.say(format!("{}: all tracks match official release", news.album));
+                } else {
+                    self.complain(format!(
+                        "{}: {} suspect ({})",
+                        news.album,
+                        suspects.len(),
+                        suspects.join(", ")
+                    ));
+                }
+            } else if news.done == news.total {
+                let total_suspect = self.verdicts.values().filter(|v| v.is_suspect()).count();
+                self.say(format!(
+                    "Verified {} albums: {} suspect track(s)",
+                    news.total, total_suspect
+                ));
+            } else {
+                self.say(format!("Verified {}/{}: {}", news.done, news.total, news.album));
+            }
+        }
+        if news.done >= news.total {
+            self.verifying = None;
+        }
     }
 
     fn rename(&mut self, scope: Scope) {
@@ -2843,6 +2942,7 @@ impl App {
             | Command::Undo
             | Command::Rename(_)
             | Command::Trash(_)
+            | Command::Verify(_)
             | Command::Locate
             | Command::Song
             | Command::Pane(_) => Some(top),
@@ -2912,6 +3012,7 @@ impl App {
             Command::Undo => self.undo(),
             Command::Rename(scope) => self.rename(*scope),
             Command::Trash(scope) => self.ask_to_trash(*scope),
+            Command::Verify(all) => self.start_verify(*all),
             Command::Locate => self.locate(),
             Command::Song => self.turn_song(),
             Command::Pause => self.pause(),
@@ -3041,7 +3142,7 @@ fn lies(r: Rect, side: Side, from: Rect) -> bool {
 }
 
 /// One file per folder, at the folder's own path below the cache.
-fn cache_file(folder: &Path) -> PathBuf {
+pub fn cache_file(folder: &Path) -> PathBuf {
     let mut name = folder.strip_prefix("/").unwrap_or(folder).as_os_str().to_owned();
     name.push(".songs");
     cache_folder().join(name)

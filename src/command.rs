@@ -84,6 +84,8 @@ pub enum Command {
     Rename(Scope),
     /// Ask whether to put their files in the trash.
     Trash(Scope),
+    /// Check songs against official release track lengths (`true` = all albums).
+    Verify(bool),
     Locate,
     /// Open the screen of the song that plays, or close it.
     Song,
@@ -146,6 +148,8 @@ impl Command {
             Command::Undo => "undo".into(),
             Command::Rename(scope) => of("rename", scope),
             Command::Trash(scope) => of("to the trash", scope),
+            Command::Verify(false) => "verify album".into(),
+            Command::Verify(true) => "verify all albums".into(),
             Command::Search => "search".into(),
             Command::Locate => "playing song".into(),
             Command::Song => "song screen".into(),
@@ -308,6 +312,15 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("trash", ALIKE, "put every file of its {} in the trash", |c| {
                 matches!(c, Command::Trash(Scope::Album | Scope::Artist))
             }),
+            spec("verify", &[], "check this album against official tracks", |c| {
+                matches!(c, Command::Verify(false))
+            }),
+            spec(
+                "verify",
+                &["all"],
+                "check every album here against official tracks",
+                |c| matches!(c, Command::Verify(true)),
+            ),
         ],
     ),
     (
@@ -435,6 +448,8 @@ impl FromStr for Command {
             ["remove"] => Some(Command::Remove),
             ["rename", ref of @ ..] => scope(of).map(Command::Rename),
             ["trash", ref of @ ..] => scope(of).map(Command::Trash),
+            ["verify"] => Some(Command::Verify(false)),
+            ["verify", "all"] => Some(Command::Verify(true)),
             ["clear"] => Some(Command::Clear),
             ["move", to] => up_or_down(to).map(Command::Move),
             ["search"] => Some(Command::Search),
