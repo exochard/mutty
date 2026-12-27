@@ -444,6 +444,11 @@ strength = 100
 # Decibels of your own on top, up or down.
 bass = 0
 treble = 0
+# Headphone correction: empty for none, a built-in name (cmf-buds-pro-2), or
+# the path to an AutoEq ParametricEQ.txt or GraphicEQ.txt file.
+headphones = ""
+# Percent of the headphone curve to apply, up to 100.
+headphones_strength = 85
 
 # ── Keys ───────────────────────────────────────────────────────────────────
 # Any key can run any command, the same ones you type after a colon.

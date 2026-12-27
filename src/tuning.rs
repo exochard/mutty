@@ -24,10 +24,12 @@ use crate::engine;
 use crate::library::{Song, pack, read_kept, write_whole};
 use crate::mpv::{EndReason, Event, Load};
 
+mod headphones;
 mod measure;
 
-pub use measure::Taste;
+pub use headphones::Headphones;
 use measure::{Measure, RATE};
+pub use measure::{Taste, TasteKey};
 pub use mutty_filter::chain::Recipe;
 
 /// What the filter is called in mpv's list of them.
@@ -38,7 +40,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -65,8 +67,8 @@ impl Tuning {
     }
 
     /// `None` while a song has not been heard yet.
-    pub fn recipe(&self, song: &Song, taste: Taste) -> Option<Recipe> {
-        let recipe = self.known.find(song, taste)??;
+    pub fn recipe(&self, song: &Song, taste: &Taste) -> Option<Recipe> {
+        let recipe = self.known.find(song, taste.key())??;
         let mix = if self.is_raw { 0.0 } else { 1.0 };
         Some(Recipe { mix, ..recipe })
     }
@@ -83,7 +85,7 @@ impl Tuning {
 
     /// The filter for a song, as mpv's option `af` has it, and for a song that
     /// runs into it. One that has not been heard yet begins as it is.
-    pub fn filter(&self, song: &Song, taste: Taste, before: Option<&Song>) -> Option<String> {
+    pub fn filter(&self, song: &Song, taste: &Taste, before: Option<&Song>) -> Option<String> {
         if !self.is_on {
             return None;
         }
@@ -99,7 +101,7 @@ impl Tuning {
 
     /// What the filter of a song that plays is sent, so that it goes over to the
     /// recipe that holds by now.
-    pub fn sent(&self, song: &Song, taste: Taste) -> Option<impl Iterator<Item = (usize, f32)>> {
+    pub fn sent(&self, song: &Song, taste: &Taste) -> Option<impl Iterator<Item = (usize, f32)> + use<>> {
         let recipe = self.recipe(song, taste).filter(|_| self.is_on)?;
         let recipe = Recipe { glide: EASE, ..recipe };
         let controls = controls(recipe, 0.0, self.next_number(), false).into_iter().enumerate();
@@ -113,17 +115,18 @@ impl Tuning {
         &mut self,
         now: impl IntoIterator<Item = &'a Song>,
         later: impl IntoIterator<Item = &'a Song>,
-        taste: Taste,
+        taste: &Taste,
         tell: impl Fn() + Send + 'static,
     ) {
-        let is_unknown = |song: &&Song| self.is_on && self.known.find(song, taste).is_none();
+        let key = taste.key();
+        let is_unknown = |song: &&Song| self.is_on && self.known.find(song, key).is_none();
         let now: Vec<&Song> = now.into_iter().filter(is_unknown).collect();
         if let Some(old) = &self.at_work {
             // Any of them goes on: short songs would else throw each other out, one
             // at every change, and none would ever be heard.
-            let is_old = |song: &&Song| old.file == song.path && old.entry == Entry::new(song, taste);
+            let is_old = |song: &&Song| old.file == song.path && old.entry == Entry::new(song, key);
             let goes_on = match now.is_empty() {
-                true => self.is_on && old.entry.taste == taste,
+                true => self.is_on && old.entry.taste == key,
                 false => now.iter().any(is_old),
             };
             if goes_on {
@@ -135,11 +138,11 @@ impl Tuning {
         // both in turn would never end.
         let is_new = |song: &&Song| {
             let known = self.known.songs.get(&song.path);
-            self.is_on && known.is_none_or(|(entry, _)| entry.taste != taste)
+            self.is_on && known.is_none_or(|(entry, _)| entry.taste != key)
         };
         let song = now.first().copied().or_else(|| later.into_iter().find(is_new));
         // Without a thread for it the song plays as it is.
-        self.at_work = song.and_then(|song| Listener::start(song, taste, tell).ok());
+        self.at_work = song.and_then(|song| Listener::start(song, taste.clone(), tell).ok());
     }
 
     /// Take in the song that has been heard, once one is, and tell which.
@@ -173,11 +176,11 @@ struct Known {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Entry {
     size: u64,
-    taste: Taste,
+    taste: TasteKey,
 }
 
 impl Entry {
-    fn new(song: &Song, taste: Taste) -> Self {
+    fn new(song: &Song, taste: TasteKey) -> Self {
         Entry { size: song.size, taste }
     }
 }
@@ -197,7 +200,7 @@ impl Known {
         }
     }
 
-    fn find(&self, song: &Song, taste: Taste) -> Option<Option<Recipe>> {
+    fn find(&self, song: &Song, taste: TasteKey) -> Option<Option<Recipe>> {
         let (entry, numbers) = self.songs.get(&song.path)?;
         (*entry == Entry::new(song, taste)).then(|| numbers.map(Recipe::from_numbers))
     }
@@ -228,13 +231,13 @@ impl Listener {
     fn start(song: &Song, taste: Taste, tell: impl Fn() + Send + 'static) -> io::Result<Arc<Self>> {
         let listener = Arc::new(Listener {
             file: song.path.clone(),
-            entry: Entry::new(song, taste),
+            entry: Entry::new(song, taste.key()),
             found: OnceLock::new(),
             cancelled: AtomicBool::new(false),
         });
         let ours = listener.clone();
         std::thread::Builder::new().name("tuning".into()).spawn(move || {
-            let recipe = find(&ours.file, taste, &ours.cancelled).ok();
+            let recipe = find(&ours.file, &taste, &ours.cancelled).ok();
             if !ours.cancelled.load(Ordering::Relaxed) {
                 let _ = ours.found.set(recipe);
                 tell();
@@ -245,7 +248,7 @@ impl Listener {
 }
 
 /// Hear a song and work out what it needs.
-fn find(file: &Path, taste: Taste, cancelled: &AtomicBool) -> Result<Recipe> {
+fn find(file: &Path, taste: &Taste, cancelled: &AtomicBool) -> Result<Recipe> {
     let mut measure = Measure::new();
     listen(file, RATE, cancelled, |samples| {
         samples.iter().for_each(|pair| measure.hear(heard(*pair)));
@@ -320,11 +323,15 @@ mod tests {
 
     use super::*;
 
-    const EVEN: Taste = Taste {
-        strength: 1.0,
-        bass: 0.0,
-        treble: 0.0,
-    };
+    fn even() -> Taste {
+        Taste {
+            strength: 1.0,
+            bass: 0.0,
+            treble: 0.0,
+            headphones: None,
+            headphones_strength: 0.85,
+        }
+    }
 
     #[test]
     fn mpv_plays_what_the_chain_makes() {
@@ -337,8 +344,8 @@ mod tests {
             .arg(&song)
             .status();
         assert!(made.unwrap().success());
-        let taste = Taste { bass: 2.0, ..EVEN };
-        let recipe = find(&song, taste, &AtomicBool::new(false)).unwrap();
+        let taste = Taste { bass: 2.0, ..even() };
+        let recipe = find(&song, &taste, &AtomicBool::new(false)).unwrap();
         assert!(recipe.level != 0.0 && recipe.strike > 0.0, "{recipe:?}");
 
         let core = engine::core(&[
@@ -387,19 +394,30 @@ mod tests {
             level: -3.5,
             ..Recipe::PLAIN
         };
+        let even = even();
         let mut known = Known::read(kept.clone());
-        assert_eq!(known.find(&song, EVEN), None);
+        assert_eq!(known.find(&song, even.key()), None);
         known.keep(&Listener {
             file: song.path.clone(),
-            entry: Entry::new(&song, EVEN),
+            entry: Entry::new(&song, even.key()),
             found: OnceLock::from(Some(recipe)),
             cancelled: AtomicBool::new(false),
         });
         let known = Known::read(kept);
-        assert_eq!(known.find(&song, EVEN), Some(Some(recipe)));
-        assert_eq!(known.find(&song, Taste { bass: 3.0, ..EVEN }), None);
+        assert_eq!(known.find(&song, even.key()), Some(Some(recipe)));
+        assert_eq!(
+            known.find(
+                &song,
+                Taste {
+                    bass: 3.0,
+                    ..even.clone()
+                }
+                .key()
+            ),
+            None
+        );
         song.size += 1;
-        assert_eq!(known.find(&song, EVEN), None);
+        assert_eq!(known.find(&song, even.key()), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -409,16 +427,17 @@ mod tests {
         let mut tuning = Tuning::new(kept.clone());
         tuning.is_on = true;
         let song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
+        let even = even();
         let (tx, rx) = std::sync::mpsc::channel();
         let listen = |tuning: &mut Tuning| {
             let tx = tx.clone();
-            tuning.listen([&song], [], EVEN, move || tx.send(()).unwrap());
+            tuning.listen([&song], [], &even, move || tx.send(()).unwrap());
         };
         listen(&mut tuning);
         rx.recv().unwrap();
         assert_eq!(tuning.heard(), Some(song.path.clone()));
         listen(&mut tuning);
-        assert!(!tuning.is_listening(&song) && tuning.recipe(&song, EVEN).is_none());
+        assert!(!tuning.is_listening(&song) && tuning.recipe(&song, &even).is_none());
         tuning.try_again(&song);
         listen(&mut tuning);
         rx.recv().unwrap();
@@ -434,36 +453,37 @@ mod tests {
         let mut tuning = Tuning::new(PathBuf::from("/nowhere/tuning"));
         let songs = ["now", "first", "second"].map(|name| by_place(&Path::new("/nowhere").join(name), Path::new("/")));
         let [now, first, second] = &songs;
+        let even = even();
         let known = |tuning: &mut Tuning, song: &Song| {
             tuning
                 .known
                 .songs
-                .insert(song.path.clone(), (Entry::new(song, EVEN), None));
+                .insert(song.path.clone(), (Entry::new(song, even.key()), None));
         };
-        tuning.listen([], [first], EVEN, || {});
+        tuning.listen([], [first], &even, || {});
         assert!(tuning.at_work.is_none(), "while it is off");
         tuning.is_on = true;
-        tuning.listen([], [first, second], EVEN, || {});
+        tuning.listen([], [first, second], &even, || {});
         assert!(tuning.is_listening(first));
         // The cursor has moved on.
-        tuning.listen([], [second, first], EVEN, || {});
+        tuning.listen([], [second, first], &even, || {});
         assert!(tuning.is_listening(first));
         let old = tuning.at_work.clone().unwrap();
-        tuning.listen([now], [second], EVEN, || {});
+        tuning.listen([now], [second], &even, || {});
         assert!(tuning.is_listening(now) && old.cancelled.load(Ordering::Relaxed));
-        tuning.listen([first, now], [], EVEN, || {});
+        tuning.listen([first, now], [], &even, || {});
         assert!(tuning.is_listening(now), "it is the next one by now");
         known(&mut tuning, now);
         tuning.at_work = None;
-        tuning.listen([now], [second], EVEN, || {});
+        tuning.listen([now], [second], &even, || {});
         assert!(tuning.is_listening(second));
         // The same file as it was before it changed.
         let mut old = now.clone();
         old.size = 5;
         tuning.at_work = None;
-        tuning.listen([now], [&old], EVEN, || {});
+        tuning.listen([now], [&old], &even, || {});
         assert!(tuning.at_work.is_none(), "in turn for ever");
-        tuning.listen([now], [second], Taste { bass: 1.0, ..EVEN }, || {});
+        tuning.listen([now], [second], &Taste { bass: 1.0, ..even }, || {});
         assert!(tuning.is_listening(now), "for another taste");
     }
 }

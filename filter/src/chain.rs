@@ -19,8 +19,10 @@ pub fn heard(samples: [f32; 2]) -> Pair {
 }
 
 /// Where the filters of the tone sit. The outer two are shelves.
-pub const CENTRES: [f64; 10] = [45.0, 90.0, 180.0, 355.0, 710.0, 1400.0, 2800.0, 5000.0, 8000.0, 11500.0];
-const PEAK_Q: f64 = 1.1;
+pub const CENTRES: [f64; 14] = [
+    35.0, 65.0, 115.0, 200.0, 350.0, 600.0, 1000.0, 1600.0, 2500.0, 3700.0, 5200.0, 7200.0, 10_000.0, 13_500.0,
+];
+const PEAK_Q: f64 = 1.4;
 
 /// Between these the strike works on bass, middle and treble by itself.
 const SPLITS: [f64; 2] = [140.0, 2800.0];
@@ -166,7 +168,7 @@ impl Filter {
         [Self::new([width, width, 0.0], back), Self::new([1.0, -1.0, 0.0], back)]
     }
 
-    fn peak(rate: f64, at: f64, q: f64, gain: f64) -> Self {
+    pub fn peak(rate: f64, at: f64, q: f64, gain: f64) -> Self {
         let (cos, width) = Self::angle(rate, at, q);
         let a = factor(gain / 2.0);
         Self::new(
@@ -381,8 +383,9 @@ impl Rise {
 /// both share, mostly the voice, the bass and the drum, keeps its colour.
 struct Room {
     low: Filter,
+    sub: Filter,
     high: Filter,
-    memories: [Memory; 2],
+    memories: [Memory; 3],
 }
 
 impl Room {
@@ -391,7 +394,9 @@ impl Room {
             // As gentle as a head in the way, and late by a quarter of a
             // millisecond, which is what sound takes from ear to ear.
             low: Filter::low_pass(rate, 1000.0, 0.5),
-            high: Filter::high_pass(rate, 250.0, 0.5),
+            // Keeps sub-bass focused in the middle when widening the upper image.
+            sub: Filter::low_pass(rate, 95.0, 0.7),
+            high: Filter::high_pass(rate, 450.0, 0.5),
             memories: Default::default(),
         }
     }
@@ -400,8 +405,13 @@ impl Room {
     fn pass(&mut self, [left, right]: Pair, room: f64) -> Pair {
         let apart = (left - right) / 2.0;
         let low = self.memories[0].pass(&self.low, [apart, 0.0])[0];
-        let high = self.memories[1].pass(&self.high, [apart, 0.0])[0];
-        let change = if room < 0.0 { low } else { high } * room;
+        let sub = self.memories[1].pass(&self.sub, [apart, 0.0])[0];
+        let high = self.memories[2].pass(&self.high, [apart, 0.0])[0];
+        let change = if room < 0.0 {
+            low * room
+        } else {
+            high * room - sub * (room * 0.5).min(0.6)
+        };
         [left + change, right - change]
     }
 }
@@ -461,8 +471,12 @@ struct Limiter {
     /// Gains and when they were needed, each smaller than the one before.
     needed: VecDeque<(u64, f64)>,
     time: u64,
-    gain: f64,
-    recover: f64,
+    /// Fast release for isolated transients; slow floor for sustained loudness.
+    fast: f64,
+    slow: f64,
+    recover_fast: f64,
+    recover_slow: f64,
+    hold_slow: f64,
     smooth: VecDeque<f64>,
     sum: f64,
     delay: Delay,
@@ -477,8 +491,11 @@ impl Limiter {
             between: Between::new(),
             needed: VecDeque::with_capacity(ahead + Between::REACH + 1),
             time: 0,
-            gain: 1.0,
-            recover: 1.0 - (-1.0 / (0.08 * rate)).exp(),
+            fast: 1.0,
+            slow: 1.0,
+            recover_fast: 1.0 - (-1.0 / (0.035 * rate)).exp(),
+            recover_slow: 1.0 - (-1.0 / (0.140 * rate)).exp(),
+            hold_slow: 1.0 - (-1.0 / (0.120 * rate)).exp(),
             smooth: VecDeque::from(vec![1.0; ahead]),
             sum: ahead as f64,
             // A peak between samples is only known once those after it are in.
@@ -499,9 +516,15 @@ impl Limiter {
         }
         self.time += 1;
         let least = self.needed.front().map_or(1.0, |(_, gain)| *gain);
-        self.gain = least.min(self.gain + (1.0 - self.gain) * self.recover);
-        self.smooth.push_back(self.gain);
-        self.sum += self.gain - self.smooth.pop_front().unwrap_or(1.0);
+        self.fast = least.min(self.fast + (1.0 - self.fast) * self.recover_fast);
+        if least < self.slow {
+            self.slow += (least - self.slow) * self.hold_slow;
+        } else {
+            self.slow += (1.0 - self.slow) * self.recover_slow;
+        }
+        let target = self.fast.min(self.slow);
+        self.smooth.push_back(target);
+        self.sum += target - self.smooth.pop_front().unwrap_or(1.0);
         let gain = (self.sum / self.smooth.len() as f64).min(1.0);
         self.delay.pass(input).map(|v| (v * gain).clamp(-1.0, 1.0))
     }
@@ -698,7 +721,7 @@ mod tests {
 
     fn all() -> Recipe {
         Recipe {
-            tone: [3.0, -2.0, 1.0, 0.0, 2.0, -1.0, 0.0, 2.0, -3.0, 4.0],
+            tone: [3.0, -2.0, 1.0, 0.0, 2.0, -1.0, 0.0, 2.0, -1.5, 3.0, -3.0, 2.0, 1.0, 4.0],
             strike: 1.0,
             detail: 0.3,
             ..Recipe::PLAIN
@@ -823,7 +846,7 @@ mod tests {
                 assert_eq!(chain.pass([v, v]), plain.pass([v, v]));
             }
             // A sound on one side reaches the other one only when it may cross.
-            let quiet: f64 = tone(300.0, 0.5, 0.5)
+            let quiet: f64 = tone(600.0, 0.5, 0.5)
                 .map(|v| chain.pass([v, 0.0])[1].abs())
                 .fold(0.0, f64::max);
             assert!(quiet > 0.05, "{room}: {quiet}");

@@ -41,10 +41,16 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         true => blend(c.colors.line, c.colors.text, 0.35),
         false => c.colors.accent(c.colors.now),
     };
-    for x in 0..place.width {
-        let at = LOWEST * 2f64.powf(octaves * f64::from(x) / f64::from(place.width));
-        let gain = recipe.map_or(0.0, |recipe| tone_at(&recipe, at));
-        let long = (gain.abs().min(REACH) / REACH * f64::from(middle)).round() as u32;
+    let gains: Vec<f64> = (0..place.width)
+        .map(|x| {
+            let at = LOWEST * 2f64.powf(octaves * f64::from(x) / f64::from(place.width));
+            recipe.map_or(0.0, |recipe| tone_at(&recipe, at))
+        })
+        .collect();
+    let peak = gains.iter().map(|g| g.abs()).fold(0.0f64, f64::max);
+    let reach = if peak > REACH { 12.0 } else { REACH };
+    for (x, gain) in (0..place.width).zip(gains) {
+        let long = (gain.abs().min(reach) / reach * f64::from(middle)).round() as u32;
         let bar = match gain > 0.0 {
             true => middle.saturating_sub(long)..middle + 1,
             false => middle..(middle + 1 + long),

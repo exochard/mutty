@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -15,7 +16,7 @@ use crate::command::Command;
 use crate::dots::Way;
 use crate::layout::{self, Drawing, Hidden, Pane, Views, form_of};
 use crate::template::Template;
-use crate::tuning::Taste;
+use crate::tuning::{Headphones, Taste};
 
 pub const DEFAULT: &str = include_str!("default.toml");
 const THEMES: &str = include_str!("themes.toml");
@@ -174,7 +175,7 @@ pub struct Audio {
 }
 
 /// mutty's own sound.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tune {
     pub on: bool,
@@ -183,6 +184,12 @@ pub struct Tune {
     /// Decibels on top.
     bass: f64,
     treble: f64,
+    /// Built-in headphone name (e.g. `cmf-buds-pro-2`) or path to an AutoEq file.
+    headphones: String,
+    /// Percent of the headphone correction curve to apply, 0 to 100.
+    headphones_strength: f64,
+    #[serde(skip)]
+    profile: Option<Arc<Headphones>>,
 }
 
 impl Tune {
@@ -191,6 +198,8 @@ impl Tune {
             strength: self.strength / 100.0,
             bass: self.bass,
             treble: self.treble,
+            headphones: self.profile.clone(),
+            headphones_strength: self.headphones_strength / 100.0,
         }
     }
 }
@@ -707,8 +716,16 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         (0.0..=200.0).contains(&file.tuning.strength),
         "tuning.strength goes from 0 to 200"
     );
+    ensure!(
+        (0.0..=100.0).contains(&file.tuning.headphones_strength),
+        "tuning.headphones_strength goes from 0 to 100"
+    );
     for (name, level) in [("bass", file.tuning.bass), ("treble", file.tuning.treble)] {
         ensure!((-9.0..=9.0).contains(&level), "tuning.{name} goes from -9 to 9");
+    }
+    let mut tuning = file.tuning;
+    if !tuning.headphones.trim().is_empty() {
+        tuning.profile = Some(Arc::new(Headphones::load(&tuning.headphones)?));
     }
     let folders = if file.folders.is_empty() {
         vec![music_folder()]
@@ -729,7 +746,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         theme_name: file.theme,
         symbols: file.symbols,
         audio: file.audio,
-        tuning: file.tuning,
+        tuning,
         keys,
         panes,
     })

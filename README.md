@@ -137,6 +137,7 @@ The code of the tuning is mutty's own. The ideas in it are other people's:
 - Lifting a hit by the difference of a fast and a slow envelope is the principle of the Transient Designer by SPL.
 - Letting the low end cross from ear to ear goes back to Benjamin Bauer, and to [bs2b](https://bs2b.sourceforge.net/) by Boris Mikhaylov.
 - The limiter follows [Geraint Luff's design](https://signalsmith-audio.co.uk/writing/2022/limiter/), the filters Robert Bristow-Johnson's cookbook, and the crossovers Siegfried Linkwitz and Russ Riley.
+- Headphone correction supports [AutoEq](https://github.com/jaakkopasanen/AutoEq) (MIT, Jaakko Pasanen) profiles and files, including the RTINGS Brüel & Kjær 5128 measurement for CMF by Nothing Buds Pro 2.
 
 ## Licence
 

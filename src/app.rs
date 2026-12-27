@@ -1299,7 +1299,7 @@ impl App {
             .and_then(|next| self.join_cut(next, after_next.map(|s| s.as_ref())).0);
         let filter = next.as_ref().and_then(|next| {
             let before = current.as_deref();
-            self.tuning.filter(next, self.settings.tuning.taste(), before)
+            self.tuning.filter(next, &self.settings.tuning.taste(), before)
         });
         let next = next.as_ref().map(|next| Play {
             file: &next.path,
@@ -1315,7 +1315,7 @@ impl App {
 
     /// What the song that plays is given, once that is known.
     pub fn recipe(&self) -> Option<Recipe> {
-        self.tuning.recipe(self.queue.current()?, self.settings.tuning.taste())
+        self.tuning.recipe(self.queue.current()?, &self.settings.tuning.taste())
     }
 
     /// Whether that is being found out.
@@ -1345,7 +1345,7 @@ impl App {
         let tx = self.tx.clone();
         // Without a main loop there is nobody to tell.
         let tell = move || drop(tx.send(Msg::Heard));
-        self.tuning.listen(now, later, self.settings.tuning.taste(), tell);
+        self.tuning.listen(now, later, &self.settings.tuning.taste(), tell);
         left
     }
 
@@ -1371,7 +1371,7 @@ impl App {
     fn adjust(&mut self) {
         let is_there = self.playback.is_playing() && self.engine.entry() == self.playback.entry;
         let song = self.queue.current().filter(|_| is_there);
-        let numbers = song.and_then(|song| self.tuning.sent(song, self.settings.tuning.taste()));
+        let numbers = song.and_then(|song| self.tuning.sent(song, &self.settings.tuning.taste()));
         let sent = numbers.map_or(Ok(()), |numbers| self.engine.adjust(tuning::LABEL, numbers));
         self.check(sent);
     }
@@ -1381,7 +1381,7 @@ impl App {
         let Some(song) = self.queue.current().filter(|_| self.playback.is_playing()) else {
             return;
         };
-        let filter = self.tuning.filter(song, self.settings.tuning.taste(), None);
+        let filter = self.tuning.filter(song, &self.settings.tuning.taste(), None);
         let set = self.engine.filter(filter.as_deref());
         self.check(set);
     }
@@ -1511,7 +1511,7 @@ impl App {
             .join_cut(&song, next.map(|s| s.as_ref()))
             .0
             .filter(|end| secs < end - 0.1);
-        let filter = self.tuning.filter(&song, self.settings.tuning.taste(), None);
+        let filter = self.tuning.filter(&song, &self.settings.tuning.taste(), None);
         let entry = self.engine.open(Play {
             file: &song.path,
             start: Some(secs),
