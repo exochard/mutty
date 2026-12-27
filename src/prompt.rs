@@ -35,18 +35,20 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
     let takes = app.takes(spec);
     // Names there are many of show once it is this command that is typed.
     let is_long = takes.len() > 6 && !typed.starts_with(spec.name);
-    if spec.takes_any() || is_long {
+    if (spec.takes_any() && !typed.starts_with(spec.name)) || is_long || matches!(spec.name, "seek" | "volume") {
         let example = match spec.name {
             "volume" => Some(format!("{:.0}", app.volume)),
             "theme" => Some(app.theme_name().to_string()),
+            "headphones" => Some(app.headphones_name().to_string()),
+            "playlist" => takes.first().cloned(),
             _ => spec.takes.first().map(|s| (*s).to_string()),
         };
+        let list = takes[..3.min(takes.len())].join(", ");
+        let summary = if takes.len() > 3 { format!("{list} …") } else { list };
         return vec![Choice {
             line: format!("{} ", spec.name),
             example,
-            told: spec
-                .told
-                .replace("{}", &format!("{} …", takes[..3.min(takes.len())].join(", "))),
+            told: spec.told.replace("{}", &summary),
             key: None,
         }];
     }

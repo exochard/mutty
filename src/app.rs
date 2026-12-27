@@ -491,6 +491,11 @@ impl App {
             .unwrap_or(&self.settings.theme_name)
     }
 
+    /// The active headphone calibration profile, or `"off"`.
+    pub fn headphones_name(&self) -> &str {
+        self.settings.tuning.headphone_name().unwrap_or("off")
+    }
+
     /// Go on where the last time ended: with its song, paused, the queue, the
     /// place that was open unless mutty was opened on another, and what was
     /// changed while it ran.
@@ -1346,6 +1351,57 @@ impl App {
             }
         } else {
             self.toggle(Pane::Lyrics.name());
+        }
+    }
+
+    fn set_headphones(&mut self, spec: &str) {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+            self.settings.tuning.set_headphones(String::new(), None);
+            if self.tuning.is_on {
+                self.tend_tuning();
+                self.put_filter();
+            }
+            self.say("Headphones: off");
+            return;
+        }
+        match tuning::Headphones::load(trimmed) {
+            Ok(profile) => {
+                self.settings
+                    .tuning
+                    .set_headphones(trimmed.to_string(), Some(Arc::new(profile)));
+                if self.tuning.is_on {
+                    self.tend_tuning();
+                    self.put_filter();
+                }
+                self.say(format!("Headphones: {trimmed}"));
+            }
+            Err(e) => self.complain(format!("{e:#}")),
+        }
+    }
+
+    fn open_playlist_by_name(&mut self, name: &str) {
+        let want = crate::text::fold(name);
+        let places = self.browser.places();
+        let exact = places
+            .iter()
+            .position(|row| row.place.is_playlist() && crate::text::fold(&row.label) == want);
+        let prefix = places
+            .iter()
+            .position(|row| row.place.is_playlist() && crate::text::fold(&row.label).starts_with(&want));
+        let contains = places
+            .iter()
+            .position(|row| row.place.is_playlist() && crate::text::fold(&row.label).contains(&want));
+        match exact.or(prefix).or(contains) {
+            Some(at) => {
+                let label = places[at].label.clone();
+                self.awaited_place = None;
+                self.at_places = false;
+                self.browser.go_to_place(at);
+                self.focus = Pane::Records;
+                self.say(format!("Playlist: {label}"));
+            }
+            None => self.complain(format!("No playlist matching {name:?}")),
         }
     }
 
@@ -2838,6 +2894,18 @@ impl App {
             "view" if self.settings.tabs.len() == 1 => Vec::new(),
             "view" => self.settings.tabs.clone(),
             "theme" => config::theme_names(),
+            "headphones" => tuning::HEADPHONES
+                .iter()
+                .map(|s| (*s).to_string())
+                .chain(["off".into()])
+                .collect(),
+            "playlist" => self
+                .browser
+                .places()
+                .iter()
+                .filter(|row| row.place.is_playlist())
+                .map(|row| row.label.clone())
+                .collect(),
             "toggle" => {
                 // The views they stand in go by names of their own, which mean
                 // little to anyone who has not read the settings.
@@ -3070,6 +3138,8 @@ impl App {
             | Command::Mute
             | Command::Tune
             | Command::Compare
+            | Command::Headphones(_)
+            | Command::Playlist(_)
             | Command::Shuffle
             | Command::Repeat
             | Command::View(_)
@@ -3134,6 +3204,8 @@ impl App {
             Command::Mute => self.mute(),
             Command::Tune => self.tune(),
             Command::Compare => self.compare(),
+            Command::Headphones(spec) => self.set_headphones(spec),
+            Command::Playlist(name) => self.open_playlist_by_name(name),
             Command::Shuffle => {
                 self.alter("shuffle".into(), None, Queue::toggle_shuffle);
                 self.say(if self.queue.shuffled { "Shuffled" } else { "In order" });

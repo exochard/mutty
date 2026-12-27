@@ -98,6 +98,8 @@ pub enum Command {
     Mute,
     Tune,
     Compare,
+    Headphones(String),
+    Playlist(String),
     Shuffle,
     Repeat,
     Search,
@@ -137,6 +139,8 @@ impl Command {
             Command::Mute => "mute".into(),
             Command::Tune => "tune the sound".into(),
             Command::Compare => "compare: raw, tuned".into(),
+            Command::Headphones(name) => format!("headphones {name}"),
+            Command::Playlist(name) => format!("playlist {name}"),
             Command::Shuffle => "shuffle".into(),
             Command::Repeat => "repeat all, one, off".into(),
             Command::Add(scope) => of("add to queue", scope),
@@ -238,6 +242,9 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("compare", &[], "the song raw or tuned, equally loud", |c| {
                 matches!(c, Command::Compare)
             }),
+            spec("headphones", &["cmf-buds-pro-2", "off"], "headphone profile: {}", |c| {
+                matches!(c, Command::Headphones(_))
+            }),
             spec("shuffle", &[], "in any order, or as they stand", |c| {
                 matches!(c, Command::Shuffle)
             }),
@@ -285,6 +292,9 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
                 matches!(c, Command::Locate)
             }),
             spec("show", ALIKE, "go to its {}", |c| matches!(c, Command::Show(_))),
+            spec("playlist", &["name"], "open playlist {}", |c| {
+                matches!(c, Command::Playlist(_))
+            }),
             spec("rescan", &[], "read the music folders again", |c| {
                 matches!(c, Command::Rescan)
             }),
@@ -361,9 +371,9 @@ pub fn specs() -> impl Iterator<Item = &'static Spec> {
 }
 
 impl Spec {
-    /// It takes any number, and the words that are listed are examples.
+    /// It takes any number or free-form value, and the words listed are examples.
     pub fn takes_any(&self) -> bool {
-        matches!(self.name, "seek" | "volume")
+        matches!(self.name, "seek" | "volume" | "headphones")
     }
 
     /// The command with each word it takes, as it would be typed.
@@ -442,10 +452,12 @@ impl FromStr for Command {
             ["next"] => Some(Command::Skip(Step::Next)),
             ["previous"] => Some(Command::Skip(Step::Previous)),
             ["seek", to] => seek(to).map(Command::Seek),
-            ["volume", to] => volume(to).map(Command::Volume),
+            ["volume" | "vol", to] => volume(to).map(Command::Volume),
             ["mute"] => Some(Command::Mute),
-            ["tune"] => Some(Command::Tune),
-            ["compare"] => Some(Command::Compare),
+            ["tune" | "eq"] => Some(Command::Tune),
+            ["compare" | "ab"] => Some(Command::Compare),
+            ["headphones" | "hp", ref rest @ ..] if !rest.is_empty() => Some(Command::Headphones(rest.join(" "))),
+            ["playlist" | "pl", ref rest @ ..] if !rest.is_empty() => Some(Command::Playlist(rest.join(" "))),
             ["shuffle"] => Some(Command::Shuffle),
             ["repeat"] => Some(Command::Repeat),
             ["add", "next", ref of @ ..] => scope(of).map(Command::AddNext),
@@ -458,8 +470,8 @@ impl FromStr for Command {
             ["remove"] => Some(Command::Remove),
             ["rename", ref of @ ..] => scope(of).map(Command::Rename),
             ["trash", ref of @ ..] => scope(of).map(Command::Trash),
-            ["verify"] => Some(Command::Verify(false)),
-            ["verify", "all"] => Some(Command::Verify(true)),
+            ["verify" | "ver"] => Some(Command::Verify(false)),
+            ["verify" | "ver", "all"] => Some(Command::Verify(true)),
             ["clear"] => Some(Command::Clear),
             ["move", to] => up_or_down(to).map(Command::Move),
             ["search"] => Some(Command::Search),
@@ -531,5 +543,19 @@ mod tests {
         assert_eq!("seek fast".parse::<Command>(), Err("seek fast: try seek 1:30".into()));
         assert_eq!("dance".parse::<Command>(), Err("dance: no such command".into()));
         assert_eq!("seek 120%".parse::<Command>(), Err("seek 120%: try seek 1:30".into()));
+    }
+
+    #[test]
+    fn aliases_and_multi_word_commands_parse() {
+        assert_eq!("vol +5".parse(), Ok(Command::Volume(Volume::By(5.0))));
+        assert_eq!("eq".parse(), Ok(Command::Tune));
+        assert_eq!("ab".parse(), Ok(Command::Compare));
+        assert_eq!("ver all".parse(), Ok(Command::Verify(true)));
+        assert_eq!("ly reload".parse(), Ok(Command::Lyrics(true)));
+        assert_eq!(
+            "pl 90'S UNDERGROUND HIP-HOP".parse(),
+            Ok(Command::Playlist("90'S UNDERGROUND HIP-HOP".into()))
+        );
+        assert_eq!("hp off".parse(), Ok(Command::Headphones("off".into())));
     }
 }

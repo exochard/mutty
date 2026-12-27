@@ -202,6 +202,12 @@ impl Tune {
             .filter(|s| !s.is_empty())
     }
 
+    /// Replace the active headphone calibration profile at runtime.
+    pub fn set_headphones(&mut self, name: String, profile: Option<Arc<Headphones>>) {
+        self.headphones = name;
+        self.profile = profile;
+    }
+
     pub fn taste(&self) -> Taste {
         Taste {
             strength: self.strength / 100.0,

@@ -27,7 +27,7 @@ use crate::mpv::{EndReason, Event, Load};
 mod headphones;
 mod measure;
 
-pub use headphones::Headphones;
+pub use headphones::{BUILTIN as HEADPHONES, Headphones};
 use measure::{Measure, RATE};
 pub use measure::{Taste, TasteKey};
 pub use mutty_filter::chain::Recipe;
