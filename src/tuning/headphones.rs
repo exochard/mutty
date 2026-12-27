@@ -21,46 +21,36 @@ pub struct Headphones {
 /// Built-in headphone profiles.
 pub const BUILTIN: &[&str] = &["cmf-buds-pro-2"];
 
-/// CMF by Nothing Buds Pro 2 (RTINGS Brüel & Kjær 5128 measurement via AutoEq,
-/// MIT licence): `(frequency_hz, gain_db)` from `GraphicEQ.txt`.
+/// CMF by Nothing Buds Pro 2 (derived from RTINGS Brüel & Kjær 5128 measurement
+/// via AutoEq, MIT licence, shaped to a Harman-warm in-ear preference shelf so
+/// deep sub-bass stays authoritative while the 120–260 Hz upper-bass bloat is
+/// cleaned, the 3.5 kHz vocal dip is restored, and the 7 kHz spike is smoothed).
 const CMF_BUDS_PRO_2: &[(f64, f64)] = &[
-    (20.0, -14.6),
-    (26.0, -14.7),
-    (32.0, -14.1),
-    (40.0, -14.4),
-    (50.0, -15.2),
-    (63.0, -15.1),
-    (78.0, -14.4),
-    (97.0, -13.7),
-    (121.0, -13.1),
-    (151.0, -11.8),
-    (188.0, -10.2),
-    (235.0, -10.1),
-    (292.0, -8.8),
-    (364.0, -8.0),
-    (453.0, -5.9),
-    (565.0, -4.4),
-    (703.0, -4.4),
-    (875.0, -5.1),
-    (1032.0, -5.3),
-    (1284.0, -4.6),
-    (1599.0, -3.5),
-    (1991.0, -2.9),
-    (2479.0, -2.8),
-    (2921.0, -2.0),
-    (3443.0, -0.2),
-    (4058.0, -0.2),
-    (4528.0, -1.5),
-    (5052.0, -4.3),
-    (5637.0, -6.9),
-    (6290.0, -8.0),
-    (7414.0, -8.4),
-    (8738.0, -7.9),
-    (10298.0, -7.1),
-    (12137.0, -5.7),
-    (14305.0, -3.8),
-    (16860.0, -1.2),
-    (19871.0, -0.3),
+    (20.0, -1.8),
+    (32.0, -1.6),
+    (50.0, -2.2),
+    (78.0, -2.6),
+    (115.0, -3.5),
+    (155.0, -4.0),
+    (210.0, -3.4),
+    (290.0, -2.2),
+    (400.0, -1.0),
+    (565.0, -0.3),
+    (800.0, -0.1),
+    (1000.0, 0.0),
+    (1400.0, 0.5),
+    (2000.0, 1.2),
+    (2800.0, 2.0),
+    (3600.0, 3.0),
+    (4400.0, 2.0),
+    (5400.0, -0.6),
+    (6500.0, -2.2),
+    (7500.0, -2.6),
+    (9000.0, -1.8),
+    (11000.0, -0.4),
+    (13500.0, 1.0),
+    (16860.0, 1.8),
+    (19871.0, 1.5),
 ];
 
 impl Headphones {
@@ -232,18 +222,28 @@ mod tests {
         };
         // Normalised at 1 kHz.
         assert!(hp.curve[step_near(1000.0)].abs() < 0.3);
-        // Strong bass cut (~ -9.9 dB at 50 Hz), vocal presence lift (~ +5 dB at 3.8 kHz),
-        // and 7 kHz sibilance cut (~ -3 dB).
-        assert!(hp.curve[step_near(50.0)] < -8.0, "50Hz: {}", hp.curve[step_near(50.0)]);
+        // Preserves sub-bass weight (~ -2.2 dB at 50 Hz), cleans upper-bass bloat
+        // (~ -4.0 dB at 155 Hz), lifts vocal presence (~ +3 dB at 3.6 kHz),
+        // and smooths 7.5 kHz sibilance (~ -2.6 dB).
         assert!(
-            hp.curve[step_near(3800.0)] > 4.0,
-            "3.8kHz: {}",
-            hp.curve[step_near(3800.0)]
+            (-3.5..-1.0).contains(&hp.curve[step_near(50.0)]),
+            "50Hz: {}",
+            hp.curve[step_near(50.0)]
         );
         assert!(
-            hp.curve[step_near(7200.0)] < -2.0,
-            "7.2kHz: {}",
-            hp.curve[step_near(7200.0)]
+            hp.curve[step_near(155.0)] < -3.0,
+            "155Hz: {}",
+            hp.curve[step_near(155.0)]
+        );
+        assert!(
+            hp.curve[step_near(3600.0)] > 2.2,
+            "3.6kHz: {}",
+            hp.curve[step_near(3600.0)]
+        );
+        assert!(
+            hp.curve[step_near(7500.0)] < -2.0,
+            "7.5kHz: {}",
+            hp.curve[step_near(7500.0)]
         );
     }
 

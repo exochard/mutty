@@ -35,7 +35,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.
 - `desktop.rs`: MPRIS, for media keys and panels. The main loop hands it a copy of what plays when something in it is new; what others ask for comes back as a `Wish`.
 - `analysis.rs`: how loud a song is, 30 times a second. `notes.rs`: which notes it is made of, found only while they show.
-- `tuning.rs`: whether songs are tuned, the recipes found so far, and the filter as mpv takes it. `tuning/measure.rs`: what a song measures, what it is short of, and the levels at which both versions are equally loud.
+- `tuning.rs`: whether songs are tuned, the recipes found so far, and the filter as mpv takes it. `tuning/measure.rs`: what a song measures, its Stage 1 musical refinement and Stage 2 headphone calibration curves, and closed-loop equal-loudness levels. `tuning/headphones.rs`: built-in and AutoEq headphone profiles.
 - `filter/`: a crate of its own. `chain.rs` is what happens to the samples, `lib.rs` makes a LADSPA filter of it. `build.rs` compiles it once more as a library, which the program carries inside and gives to mpv as a file in memory.
 - `term.rs`: terminal modes, the window background, Ctrl-Z, and giving the terminal back.
 - `text.rs`: cleaning, measuring and cutting text; clock times.

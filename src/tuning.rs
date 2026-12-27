@@ -40,7 +40,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -267,13 +267,23 @@ fn controls(recipe: Recipe, song: f32, sent: f32, joined: bool) -> [f32; CONTROL
     controls
 }
 
-/// Decibels a recipe gives to a pitch.
+/// Decibels a recipe gives to a pitch (Stage 1 musical tone + Stage 2 hardware EQ).
 pub fn tone_at(recipe: &Recipe, at: f64) -> f64 {
     let rate = RATE as f64;
-    let gains = recipe.tone.iter().enumerate();
-    gains
+    let stage1: f64 = recipe
+        .tone
+        .iter()
+        .enumerate()
         .map(|(band, gain)| Filter::tone(rate, band, (*gain).into()).gain(rate, at))
-        .sum()
+        .sum();
+    let stage2: f64 = recipe
+        .hp_tone
+        .iter()
+        .enumerate()
+        .filter(|(_, gain)| gain.abs() > 1e-4)
+        .map(|(band, gain)| Filter::tone(rate, band, (*gain).into()).gain(rate, at))
+        .sum();
+    stage1 + stage2
 }
 
 /// The library with the filter has no file: mpv finds it where the system shows

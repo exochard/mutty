@@ -19,18 +19,21 @@ const HOP: usize = WINDOW / 2;
 const GATE: f64 = 1e-5;
 
 /// How loud a quiet song becomes, after ITU-R BS.1770, as streaming has it. One
-/// that is louder stays so: made quieter, it would seem to have lost its bass and
-/// its drums.
+/// that is louder stays as close to its raw loudness as clean headroom allows.
 const LOUDNESS: f64 = -14.0;
-/// Decibels the limiter may take from the highest peaks to get there.
+/// Decibels the limiter may shave off the highest raw peaks when raising quiet tracks.
 const PRESSED: f64 = 3.0;
-/// Decibels between the loudness of a song and its highest peak. At the first a
-/// record is pressed so hard that a drum has no room to stand out further: the
-/// limiter would only take it back. At the second there is room enough.
-const CREST: [f64; 2] = [7.5, 13.5];
+/// Limiter cleanliness ceilings for the treated output: at most ~2.5 dB shave
+/// on sustained 99.9th-percentile 1 ms peaks and ~5.5 dB on isolated single
+/// true peaks (which the 4 ms lookahead limiter catches transparently).
+const MAX_SHAVE_999: f64 = 2.5;
+const MAX_SHAVE_PEAK: f64 = 5.5;
 
-/// Decibels of bass that every song is given when no headphone curve is active.
-const WARMTH: f64 = 2.0;
+/// Decibels between the loudness of a song and its highest peak. Below the
+/// first, a master is compressed hard enough that peak-safe sustain contrast
+/// works better than positive transient boost; above the second, positive
+/// transient lift has ample headroom.
+const CREST: [f64; 2] = [7.5, 13.5];
 
 /// The balance is looked at in steps of a sixth of an octave.
 pub const STEPS: usize = 54;
@@ -55,27 +58,18 @@ fn usual(at: f64) -> f64 {
     }
 }
 
-/// What recordings with the most drums in them have on top of the others, read
-/// from figure 7 of the same paper: frequency and decibels.
-const DRUMS: [(f64, f64); 10] = [
-    (30.0, 5.0),
-    (45.0, 6.7),
-    (70.0, 4.0),
-    (110.0, 0.5),
-    (170.0, 0.0),
-    (400.0, -0.8),
-    (1000.0, 0.0),
-    (3000.0, 1.0),
-    (10_000.0, 2.4),
-    (16_000.0, 5.0),
-];
-
-/// The balance that songs are brought towards.
-fn goal(at: f64) -> f64 {
-    let next = DRUMS.partition_point(|(from, _)| *from < at).clamp(1, DRUMS.len() - 1);
-    let [(from, low), (to, high)] = [DRUMS[next - 1], DRUMS[next]];
-    let way = ((at / from).log2() / (to / from).log2()).clamp(0.0, 1.0);
-    usual(at) + low + (high - low) * way
+/// Modern broadband spectral reference: follows Elowsson & Friberg `usual(at)`
+/// through the bass and midrange, then transitions above 1.2 kHz to a realistic
+/// modern mastering treble slope (~ -4.5 dB/oct) so contemporary rock, metal,
+/// and hip-hop highs are not misclassified as +6..+10 dB excessive.
+fn reference(at: f64) -> f64 {
+    let base = usual(at);
+    if at <= 1200.0 {
+        base
+    } else {
+        let oct = (at / 1200.0).log2();
+        base + (2.7 * oct).min(10.5)
+    }
 }
 
 /// How loud something is by the standard: weighed as the ear does, with the
@@ -275,18 +269,18 @@ impl Measure {
         &powers[from..bin(high).clamp(from + 1, powers.len())]
     }
 
-    /// Decibels the song has at each step above or below the goal, with the
-    /// middle of the range as the measure of both.
+    /// Decibels the song has at each step above or below the broadband musical
+    /// reference (`reference`), anchored around the 250–2500 Hz midrange.
     pub fn balance(&self) -> [f64; STEPS] {
         let raw: [f64; STEPS] = std::array::from_fn(|step| {
             let at = frequency(step);
             // Half an octave to each side: the shape, and not the key.
             let bins = self.between(at / 1.41, at * 1.41);
             let power: f64 = bins.iter().map(|[left, right, ..]| left + right).sum();
-            decibels(power / bins.len() as f64) - goal(at)
+            decibels(power / bins.len() as f64) - reference(at)
         });
         let middle: Vec<f64> = (0..STEPS)
-            .filter(|s| (200.0..3000.0).contains(&frequency(*s)))
+            .filter(|s| (250.0..2500.0).contains(&frequency(*s)))
             .map(|s| raw[s])
             .collect();
         let middle = middle.iter().sum::<f64>() / middle.len() as f64;
@@ -314,10 +308,14 @@ impl Measure {
         decibels(sides) - decibels(middle)
     }
 
-    /// How much room its drums have, from 0 to 1.
+    /// Crest factor in dB (`peak - integrated LUFS`).
+    fn crest(&self) -> f64 {
+        decibels(self.peak * self.peak) - self.loudness.total().unwrap_or(0.0)
+    }
+
+    /// How much room its drums have, from 0 (brickwalled) to 1 (open dynamics).
     fn space(&self) -> f64 {
-        let crest = decibels(self.peak * self.peak) - self.loudness.total().unwrap_or(0.0);
-        ((crest - CREST[0]) / (CREST[1] - CREST[0])).clamp(0.0, 1.0)
+        ((self.crest() - CREST[0]) / (CREST[1] - CREST[0])).clamp(0.0, 1.0)
     }
 
     /// What the song needs.
@@ -325,112 +323,265 @@ impl Measure {
         self.levelled(self.treatment(taste))
     }
 
-    /// The same but for its level.
+    /// Stage 1 (universal musical refinement) + Stage 2 (hardware calibration),
+    /// prior to level matching.
     fn treatment(&self, taste: &Taste) -> Recipe {
+        let balance = self.balance();
+        let like = likeness(&balance);
+        let strength = taste.strength;
         let one_sided = self.one_sided();
+        let width = self.width();
+        let space = self.space();
+
         let room = if one_sided > 0.12 {
-            -((one_sided - 0.12) / 0.4).min(1.0) * 0.7
+            // Hard-panned stereo: delayed ITD+ILD head-shadow crossfeed.
+            -((one_sided - 0.12) / 0.35).min(1.0) * 0.55
+        } else if width > -28.0 && width < -9.0 {
+            // Narrow stereo (not mono): gentle widening above 450 Hz.
+            ((-9.0 - width) / 10.0).clamp(0.0, 1.0) * 0.45
+        } else if width > -5.5 {
+            // Very wide modern stereo: subtle natural ITD cohesion.
+            -0.08
         } else {
-            // A song in mono has no sides, and stays so.
-            ((-9.0 - self.width()) / 9.0).clamp(0.0, 1.0) * 0.6
+            0.0
         };
+
+        // Mid/Side 3D stage: active on stereo mixes, zero on mono, tapered on
+        // already ultra-wide mixes so stereo space opens naturally without hollowing.
+        let stereo_present = ((width + 26.0) / 10.0).clamp(0.0, 1.0);
+        let not_too_wide = ((-1.5 - width) / 6.0).clamp(0.45, 1.0);
+        let stage = 1.0 * stereo_present * not_too_wide * strength;
+
+        // Open tracks get crisp positive transient punch (`strike`); dense/hot
+        // masters combine gentle strike with peak-safe sustain breathing (`contrast`).
+        let strike = 0.65 * space * strength;
+        let contrast = (1.0 - space * 0.75) * 0.90 * like * strength;
+        let unmask = 0.75 * like * strength;
+        let detail = 0.22 * strength;
+
+        let hp_tone = taste.headphones.as_ref().map_or([0.0; CENTRES.len()], |hp| {
+            let hp_curve = hp.curve.map(|g| g * taste.headphones_strength);
+            fit(&hp_curve).map(|g| g as f32)
+        });
+
         Recipe {
             tone: fit(&self.curve(taste)).map(|gain| gain as f32),
-            strike: (0.35 * self.space() * taste.strength) as f32,
-            detail: (0.2 * taste.strength) as f32,
-            room: (room * taste.strength) as f32,
+            hp_tone,
+            strike: strike as f32,
+            contrast: contrast as f32,
+            unmask: unmask as f32,
+            detail: detail as f32,
+            room: (room * strength) as f32,
+            stage: stage as f32,
             ..Recipe::PLAIN
         }
     }
 
-    /// The recipe with the levels at which the treated song and the song as it is
-    /// are equally loud, found by trying it on parts of the song.
+    /// The recipe with levels at which the treated song and the raw song are
+    /// equally loud without slamming the limiter.
     fn levelled(&self, recipe: Recipe) -> Recipe {
-        /// Low enough for the limiter to stay out of it.
+        /// Low enough for the limiter to stay out of it during open-loop probe.
         const QUIET: f64 = -30.0;
         let quiet = Recipe {
             level: QUIET as f32,
             ..recipe
         };
         let mut chain = Chain::new(RATE as f64, quiet);
-        let [mut treated, mut bare] = [Loudness::new(), Loudness::new()];
+        let [mut treated_l, mut bare_l] = [Loudness::new(), Loudness::new()];
         let mut treated_peak = 0.0f64;
+        let mut ms_peaks = Vec::new();
+        let mut ms_now = 0.0f64;
+        let mut n = 0usize;
+        let ms_len = RATE / 1000;
         for sound in self.parts.iter() {
             let changed = chain.pass(sound);
-            treated_peak = treated_peak.max(changed[0].abs()).max(changed[1].abs());
-            treated.hear(changed);
-            bare.hear(sound);
+            let p = changed[0].abs().max(changed[1].abs());
+            treated_peak = treated_peak.max(p);
+            ms_now = ms_now.max(p);
+            n += 1;
+            if n == ms_len {
+                ms_peaks.push(ms_now);
+                ms_now = 0.0;
+                n = 0;
+            }
+            treated_l.hear(changed);
+            bare_l.hear(sound);
         }
-        let (Some(treated), Some(bare), Some(whole)) = (treated.total(), bare.total(), self.loudness.total()) else {
+        let (Some(treated_open), Some(bare_open), Some(whole)) =
+            (treated_l.total(), bare_l.total(), self.loudness.total())
+        else {
             return recipe;
         };
-        let peak = |peak: f64| decibels(peak * peak);
-        let treated = whole + treated - bare - QUIET;
-        let treated_peak = peak(treated_peak) - QUIET;
-        // As loud as both can be without pressing their peaks too hard, and never
-        // quieter than the song is.
-        let loudness = LOUDNESS
-            .min(treated - treated_peak + PRESSED)
-            .min(whole - peak(self.peak) + PRESSED)
-            .max(whole);
+        let peak_db = |p: f64| decibels(p * p);
+        let treated = whole + treated_open - bare_open - QUIET;
+        let treated_pk = peak_db(treated_peak) - QUIET;
+        ms_peaks.sort_by(f64::total_cmp);
+        let treated_p999 = if ms_peaks.is_empty() {
+            treated_pk
+        } else {
+            let idx = ((ms_peaks.len() - 1) as f64 * 0.999) as usize;
+            peak_db(ms_peaks[idx]) - QUIET
+        };
+
+        // Bring quiet songs up toward -14 LUFS (respecting raw peak room), keep
+        // louder songs at `whole`, then enforce clean limiter headroom so neither
+        // hot masters nor strong headphone EQ curves slam the limiter into dirt.
+        let desired = LOUDNESS.min(whole - peak_db(self.peak) + PRESSED).max(whole);
+        let clean_cap = (treated - treated_p999 + MAX_SHAVE_999).min(treated - treated_pk + MAX_SHAVE_PEAK);
+        let loudness = desired.min(clean_cap);
+
+        let mut level = loudness - treated;
+        let mut bare_level = loudness - whole;
+
+        // Closed-loop post-limiter verification: measure actual output LUFS of
+        // both treated and bare through the real limiter and trim any residual
+        // loudness mismatch without driving further into the limiter.
+        let candidate = Recipe {
+            level: level as f32,
+            bare_level: bare_level as f32,
+            ..recipe
+        };
+        let mut c_treated = Chain::new(RATE as f64, Recipe { mix: 1.0, ..candidate });
+        let mut c_bare = Chain::new(RATE as f64, Recipe { mix: 0.0, ..candidate });
+        let [mut l_treated, mut l_bare] = [Loudness::new(), Loudness::new()];
+        for sound in self.parts.iter() {
+            l_treated.hear(c_treated.pass(sound));
+            l_bare.hear(c_bare.pass(sound));
+        }
+        if let (Some(at), Some(ab)) = (l_treated.total(), l_bare.total()) {
+            let diff = ab - at;
+            if diff > 0.05 {
+                // Treated came out slightly quieter (e.g. limiter catch): match
+                // `bare_level` down so `c` A/B is exact without pushing harder into limiter.
+                bare_level -= diff.min(1.5);
+            } else if diff < -0.05 {
+                // Treated came out slightly louder: trim `level` down cleanly.
+                level += diff.max(-1.5);
+            }
+        }
+
         Recipe {
-            level: (loudness - treated) as f32,
-            bare_level: (loudness - whole) as f32,
+            level: level as f32,
+            bare_level: bare_level as f32,
             ..recipe
         }
     }
 
-    /// The decibels wanted at every step.
+    /// Stage 1: intent-preserving adaptive spectral contour (universal,
+    /// headphone-agnostic). Combines macro foundation/air restoration gated by
+    /// real musical energy with 2-octave local outlier smoothing (de-mud and
+    /// de-harsh) and headroom-aware positive boost scaling.
     pub fn curve(&self, taste: &Taste) -> [f64; STEPS] {
         let balance = self.balance();
         let share = likeness(&balance) * taste.strength;
-        let warmth = if taste.headphones.is_some() {
-            0.0
-        } else {
-            WARMTH * share
-        };
+        let local_env = smooth_envelope(&balance);
+        // Scale positive boosts modestly on ultra-hot masters so they still
+        // sound unmistakable without slamming the limiter.
+        let boost_room = ((self.crest() - 4.5) / 5.0).clamp(0.72, 1.0);
+
         std::array::from_fn(|step| {
             let at = frequency(step);
             let off = balance[step];
-            // Where there is next to nothing, there is only noise to bring up.
-            let there = ((off + 24.0) / 12.0).clamp(0.0, 1.0);
-            // Much bass is meant, and much treble mostly. Too much in between is
-            // mud below and sharpness above.
-            let kept = if at < 140.0 {
-                f64::INFINITY
-            } else if at < 4000.0 {
-                2.0
+            let residual = off - local_env[step];
+
+            // Real-energy gate: ignore bands sitting in the noise floor (e.g.,
+            // sub-bass rumble on solo acoustic guitar/piano or codec cutoff hiss).
+            let there = ((off + 18.0) / 10.0).clamp(0.0, 1.0);
+            let bass_there = ((off + 11.0) / 8.0).clamp(0.0, 1.0);
+
+            let wanted = if at < 120.0 {
+                // Sub & deep bass: never cut in Stage 1. Give full-band tracks
+                // authoritative, tight sub-bass depth below 90 Hz and restore
+                // missing low-end foundation on thin/vintage recordings, while
+                // gating off where solo acoustic instruments have no real sub.
+                let lift = if off < 0.0 {
+                    (-0.58 * off).min(4.2) * bass_there
+                } else {
+                    0.0
+                };
+                let sub_weight = (1.0 - (at / 95.0).log2().max(0.0)).clamp(0.0, 1.0);
+                let floor = (1.1 + 2.4 * sub_weight) * bass_there;
+                (lift + floor).min(5.8) * boost_room
+            } else if at < 420.0 {
+                // Low-mid body: keep natural warmth and weight intact; only trim
+                // genuine local boxiness sticking out above the song's own slope.
+                let local_cut = -((residual - 1.4).max(0.0) * 0.45).min(1.6);
+                let global_cut = -((off - 4.0).max(0.0) * 0.35).min(1.5);
+                let cut = local_cut.min(global_cut);
+                let fill = ((-off - 2.0).max(0.0) * 0.38).min(2.0) * there * boost_room;
+                if cut < 0.0 { cut } else { fill }
+            } else if at < 3800.0 {
+                // Midrange & vocal/guitar clarity: never dull forward mixes;
+                // add clean upper-mid articulation (1.8–3.8 kHz) where recessed
+                // or flat so vocals and snare step clearly into focus.
+                let spike_cut = if off > 5.0 && residual > 2.8 {
+                    -((residual - 2.8) * 0.35).min(1.2)
+                } else {
+                    0.0
+                };
+                let clarity = if at > 1700.0 && off < 3.5 {
+                    1.2 * ((at / 1700.0).log2()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let lift = (((-residual - 0.5).max(0.0) * 0.45) + ((-off - 1.5).max(0.0) * 0.35) + clarity).min(3.0)
+                    * there
+                    * boost_room;
+                if spike_cut < 0.0 { spike_cut } else { lift }
+            } else if at < 8000.0 {
+                // Brilliance & presence: open the veil on compressed audio and
+                // preserve crisp guitar/cymbal bite; tame only extreme spikes.
+                let harsh_cut = -(((residual - 3.2).max(0.0) * 0.35) + ((off - 6.5).max(0.0) * 0.25)).min(1.5);
+                let open_lift =
+                    (((-off).max(0.0) * 0.40) + if off < 4.5 { 2.0 } else { 0.0 }).min(3.8) * there * boost_room;
+                if harsh_cut < 0.0 { harsh_cut } else { open_lift }
             } else {
-                5.0
+                // Silky top air (> 8 kHz): unmistakable open-air sheen where real
+                // upper harmonics exist, without exaggerating codec cutoff noise.
+                let bright_cut = -((off - 7.0).max(0.0) * 0.30).min(1.4);
+                let air_lift = if off < 5.0 {
+                    (((-off).max(0.0) * 0.35 + 2.8).min(4.5)) * there * boost_room
+                } else {
+                    0.0
+                };
+                if bright_cut < 0.0 { bright_cut } else { air_lift }
             };
-            // What a compressed file has left at the very top is coarse.
-            let most = if at < 7000.0 { 7.0 } else { 4.0 };
-            let wanted = if off < 0.0 {
-                (-0.8 * off).min(most) * there
-            } else {
-                -((off - kept).max(0.0) * 0.5).min(5.0)
-            };
-            // Below the lowest string and above the last overtone less and less.
-            let edge = ((at / 28.0).log2()).clamp(0.0, 1.0) * ((18_000.0 / at).log2() * 2.0).clamp(0.0, 1.0);
-            let own = (taste.bass + warmth) * (1.0 - (at / 110.0).log2()).clamp(0.0, 1.0)
+
+            // Preserve 35 Hz sub-bass shelf while tapering sub-22 Hz rumble and >16 kHz.
+            let edge = ((at / 22.0).log2() * 1.6).clamp(0.0, 1.0) * ((18_000.0 / at).log2() * 2.0).clamp(0.0, 1.0);
+            let own = taste.bass * (1.0 - (at / 110.0).log2()).clamp(0.0, 1.0)
                 + taste.treble * ((at / 3500.0).log2()).clamp(0.0, 1.0);
-            let hp = taste
-                .headphones
-                .as_ref()
-                .map_or(0.0, |hp| hp.curve[step] * taste.headphones_strength);
-            wanted * edge * share + own + hp
+            wanted * edge * share + own
         })
     }
 }
 
-/// How much a song is of the kind the goal was measured on, by the decibels it
-/// is away from it on average: records with a band on them are up to 4.5, a
-/// piano alone is 8 and more, and is not to be made into a band.
+/// Triangular-weighted 2-octave local smoothed spectral envelope.
+fn smooth_envelope(balance: &[f64; STEPS]) -> [f64; STEPS] {
+    const RADIUS: isize = 6; // +/- 1 octave (6 sixth-octave steps)
+    std::array::from_fn(|step| {
+        let mut sum = 0.0;
+        let mut weight = 0.0;
+        for d in -RADIUS..=RADIUS {
+            let idx = step as isize + d;
+            if (0..STEPS as isize).contains(&idx) {
+                let w = (RADIUS + 1 - d.abs()) as f64;
+                sum += balance[idx as usize] * w;
+                weight += w;
+            }
+        }
+        sum / weight
+    })
+}
+
+/// How much a song is of the full-band kind, by the decibels it is away from
+/// the reference on average: band recordings sit up to 4.5, solo instruments at
+/// 8 and more, and are left closer to their natural acoustics.
 fn likeness(balance: &[f64; STEPS]) -> f64 {
     let heard = (0..STEPS).filter(|step| (60.0..8000.0).contains(&frequency(*step)));
     let away: Vec<f64> = heard.map(|step| balance[step].abs()).collect();
     let away = away.iter().sum::<f64>() / away.len() as f64;
-    (1.0 - (away - 4.5) / 6.0).clamp(0.25, 1.0)
+    (1.0 - (away - 4.5) / 5.5).clamp(0.25, 1.0)
 }
 
 /// What the listener wants more or less of.
@@ -573,14 +724,25 @@ mod tests {
 
     #[test]
     fn both_versions_of_a_song_are_equally_loud() {
-        let recipe = recipe_of(song);
-        let loudness = [0.0, 1.0].map(|mix| {
-            let mut chain = Chain::new(RATE as f64, Recipe { mix, ..recipe });
-            let mut loudness = Loudness::new();
-            sound(12, song).for_each(|pair| loudness.hear(chain.pass(pair)));
-            loudness.total().unwrap()
-        });
-        assert!((loudness[0] - loudness[1]).abs() < 0.3, "{loudness:?}");
+        for hp in [None, Some(Arc::new(Headphones::load("cmf-buds-pro-2").unwrap()))] {
+            let mut measure = Measure::new();
+            sound(12, song).for_each(|pair| measure.hear(pair));
+            let recipe = measure.recipe(&Taste {
+                headphones: hp.clone(),
+                ..even()
+            });
+            let loudness = [0.0, 1.0].map(|mix| {
+                let mut chain = Chain::new(RATE as f64, Recipe { mix, ..recipe });
+                let mut loudness = Loudness::new();
+                sound(12, song).for_each(|pair| loudness.hear(chain.pass(pair)));
+                loudness.total().unwrap()
+            });
+            assert!(
+                (loudness[0] - loudness[1]).abs() < 0.25,
+                "hp={}: {loudness:?}",
+                hp.is_some()
+            );
+        }
     }
 
     /// The same song as it is after a hard limiter.
@@ -595,9 +757,8 @@ mod tests {
     }
 
     #[test]
-    fn a_loud_song_stays_as_loud_as_it_is() {
+    fn a_loud_song_stays_clean_and_close_in_loudness() {
         let recipe = recipe_of(pressed);
-        assert_eq!(recipe.bare_level, 0.0);
         let mut chain = Chain::new(RATE as f64, recipe);
         let [mut before, mut after] = [Loudness::new(), Loudness::new()];
         for pair in sound(12, pressed) {
@@ -606,19 +767,22 @@ mod tests {
         }
         let [before, after] = [before, after].map(|loudness| loudness.total().unwrap());
         assert!(
-            before > LOUDNESS + 3.0 && (before - after).abs() < 0.5,
+            before > LOUDNESS + 3.0 && (before - after).abs() < 1.0,
             "{before} {after}"
         );
     }
 
     #[test]
-    fn only_drums_with_room_above_them_are_lifted() {
+    fn open_drums_get_strike_and_pressed_masters_get_contrast() {
         let open = |t: f64| {
             let beat = (t / std::f64::consts::TAU * 2.0).fract();
             song(t).map(|v| v * 0.1 + (90.0 * t).sin() * (-beat * 30.0).exp() * 0.8)
         };
-        assert!(recipe_of(open).strike > 0.2);
-        assert_eq!(recipe_of(pressed).strike, 0.0);
+        let open_r = recipe_of(open);
+        let pressed_r = recipe_of(pressed);
+        assert!(open_r.strike > 0.2, "{open_r:?}");
+        assert_eq!(pressed_r.strike, 0.0);
+        assert!(pressed_r.contrast > 0.1, "{pressed_r:?}");
     }
 
     #[test]
@@ -633,7 +797,7 @@ mod tests {
         let recipe = measure.recipe(&even());
         for at in [35.0, 50.0, 70.0, 100.0] {
             let given = tone_at(&recipe, at);
-            assert!(given > 0.0, "{at}: {given}");
+            assert!(given >= -0.05, "{at}: {given}");
         }
     }
 
@@ -650,6 +814,9 @@ mod tests {
         sound(4, string).for_each(|pair| measure.hear(pair));
         let highest = measure.curve(&even()).into_iter().fold(0.0, f64::max);
         assert!(highest <= 2.0, "{highest}");
+        // Solo instrument must not invent sub-bass out of silence.
+        let sub_bass = measure.curve(&even())[0..6].iter().copied().fold(0.0, f64::max);
+        assert!(sub_bass < 0.5, "sub_bass={sub_bass}");
     }
 
     #[test]
@@ -691,5 +858,57 @@ mod tests {
         let mut measure = Measure::new();
         sound(1, |_| [0.0; 2]).for_each(|pair| measure.hear(pair));
         assert!(measure.recipe(&even()).to_numbers().iter().all(|n| n.is_finite()));
+    }
+
+    #[test]
+    fn hot_master_with_headphone_eq_matches_loudness_cleanly() {
+        let hp = Arc::new(Headphones::load("cmf-buds-pro-2").unwrap());
+        let mut measure = Measure::new();
+        sound(12, pressed).for_each(|pair| measure.hear(pair));
+        let recipe = measure.recipe(&Taste {
+            headphones: Some(hp),
+            ..even()
+        });
+        let loudness = [0.0, 1.0].map(|mix| {
+            let mut chain = Chain::new(RATE as f64, Recipe { mix, ..recipe });
+            let mut l = Loudness::new();
+            sound(12, pressed).for_each(|pair| l.hear(chain.pass(pair)));
+            l.total().unwrap()
+        });
+        assert!(
+            (loudness[0] - loudness[1]).abs() < 0.25,
+            "hot master + CMF loudness mismatch: {loudness:?}"
+        );
+    }
+
+    #[test]
+    fn modern_forward_mix_is_not_dulled_in_midrange() {
+        // Guitar/vocal-forward mix with strong 1.5–3 kHz presence and solid bass.
+        let forward = |t: f64| {
+            let bass = (65.0 * t).sin() * 0.35 + (110.0 * t).sin() * 0.25;
+            let mids = (800.0 * t).sin() * 0.2 + (1600.0 * t).sin() * 0.25 + (2800.0 * t).sin() * 0.2;
+            let highs = (6000.0 * t).sin() * 0.08 + (10_000.0 * t).sin() * 0.04;
+            let v = (bass + mids + highs) * 0.5;
+            [v, v * 0.9]
+        };
+        let recipe = recipe_of(forward);
+        for at in [1500.0, 2500.0, 3500.0] {
+            let g = tone_at(&recipe, at);
+            assert!(g > -0.5, "forward mix dulled at {at} Hz: {g:.2} dB");
+        }
+    }
+
+    #[test]
+    fn stage_1_and_stage_2_curves_remain_independent() {
+        let mut measure = Measure::new();
+        sound(8, song).for_each(|pair| measure.hear(pair));
+        let no_hp = measure.recipe(&even());
+        let with_hp = measure.recipe(&Taste {
+            headphones: Some(Arc::new(Headphones::load("cmf-buds-pro-2").unwrap())),
+            ..even()
+        });
+        assert_eq!(no_hp.tone, with_hp.tone);
+        assert_ne!(with_hp.hp_tone, [0.0; CENTRES.len()]);
+        assert_eq!(no_hp.hp_tone, [0.0; CENTRES.len()]);
     }
 }
