@@ -257,15 +257,17 @@ pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let mut y = area.y;
     if let Some(line) = style.text.first() {
         let (left, right) = line.text.fill(|s| slot(app, s));
-        if c.is_framed || area.height > 1 {
-            let (left, right) = (spans(c, app, left), spans(c, app, right));
-            y = c.heading(area, left, right).y.min(area.bottom() - 1);
-        } else {
-            let ends = [&left, &right].map(|side| side.iter().map(|(_, text)| width(text)).sum::<usize>() as u16);
-            let ends = ends.map(|long| if long > 0 { (long + 2).min(place.width / 3) } else { 0 });
-            words(c, app, Cells::of(place), y.into(), [1; 2], (left, right));
-            place.x += ends[0];
-            place.width -= ends[0] + ends[1];
+        if !left.is_empty() || !right.is_empty() {
+            if c.is_framed || area.height > 1 {
+                let (left, right) = (spans(c, app, left), spans(c, app, right));
+                y = c.heading(area, left, right).y.min(area.bottom() - 1);
+            } else {
+                let ends = [&left, &right].map(|side| side.iter().map(|(_, text)| width(text)).sum::<usize>() as u16);
+                let ends = ends.map(|long| if long > 0 { (long + 2).min(place.width / 3) } else { 0 });
+                words(c, app, Cells::of(place), y.into(), [1; 2], (left, right));
+                place.x += ends[0];
+                place.width -= ends[0] + ends[1];
+            }
         }
     }
     (place.y, place.height) = (y, area.bottom() - y);

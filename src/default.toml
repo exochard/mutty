@@ -83,23 +83,36 @@ draw = "page aside"
 [view.page]
 lines = true
 columns = "46 1fr"
-rows = "8 5 1fr"
+rows = "10 1fr"
 draw = """
-head  head
-wave  wave
-index records
+top-deck top-deck
+index    records
+"""
+
+[view.top-deck]
+lines = true
+columns = "1fr 56"
+draw = "deck-left tuning"
+
+[view.deck-left]
+rows = "1 4 1 3 1"
+draw = """
+.
+head
+deck-meta
+wave-bare
+.
 """
 
 [view.head]
-columns = "2 fit 6 1fr 6 32 2"
-rows = "1 4 1fr 1 1"
-draw = """
-. .        . .     . .           .
-. title    . notes . title-clock .
-. .        . notes . .           .
-. title-by . notes . title-state .
-. .        . .     . .           .
-"""
+columns = "2 fit 4 1fr 4 32 2"
+rows = "4"
+draw = ". title . notes . title-clock ."
+
+[view.deck-meta]
+columns = "2 1fr 2"
+rows = "1"
+draw = ". title-info ."
 
 [view.aside]
 lines = true
@@ -134,10 +147,9 @@ index
 
 [view.right]
 lines = true
-rows = "8 5 fit 1fr"
+rows = "10 fit 1fr"
 draw = """
-head
-wave
+deck-left
 records-half
 queue
 """
@@ -357,12 +369,18 @@ text = "*^{artist}^*  {year}  {album}"
 [pane.title-state]
 text = "| ~{shuffle}  {repeat}~  *{state}*"
 
+[pane.title-info]
+text = "*^{artist}^*  {year}  {album} | ~{format}  {volume}  {shuffle}  {repeat}~  *{state}*  ~{length}~"
+
 [pane.title-by-small]
 text = "*^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*  ~{length}~"
 
 # In the line above the wave, or in one row without lines at both of its ends.
 [pane.wave]
 text = "| ~{length}~"
+
+[pane.wave-bare]
+text = ""
 
 [pane.wave-small]
 text = ""
