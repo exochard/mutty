@@ -205,10 +205,12 @@ fn start(paths: &[PathBuf]) -> Result<Start> {
     match &paths[..] {
         [] => {
             // A folder that holds songs is opened by standing in it. The home
-            // folder holds everything, so there it means the library.
+            // folder and git repositories hold unrelated files (test fixtures,
+            // tmp), so there bare `mutty` opens the configured library instead.
             let here = std::env::current_dir()
                 .ok()
-                .filter(|d| std::env::home_dir().as_ref() != Some(d));
+                .filter(|d| std::env::home_dir().as_ref() != Some(d))
+                .filter(|d| !d.join(".git").exists());
             Ok(Start {
                 here: here.filter(|d| library::holds_songs(d)),
                 files: Vec::new(),

@@ -1439,6 +1439,17 @@ fn standing_in_a_folder_opens_it_however_deep_its_songs_are() {
 }
 
 #[test]
+fn standing_in_a_git_repo_opens_the_library_instead() {
+    let home = home("git-repo");
+    fs::create_dir_all(home.join(".git")).unwrap();
+    let fixture = home.join("tmp/fixture");
+    fs::create_dir_all(&fixture).unwrap();
+    fs::copy(music().join("1.mp3"), fixture.join("1.mp3")).unwrap();
+    let t = Term::run(home, Command::new(BIN));
+    t.see("No songs");
+}
+
+#[test]
 fn songs_show_even_when_they_cannot_be_remembered() {
     use std::os::unix::ffi::OsStrExt;
 
