@@ -570,6 +570,83 @@ fn songs_that_run_on_do_so_while_they_are_tuned() {
 }
 
 #[test]
+fn songs_with_encoder_silence_join_without_a_gap() {
+    let home = home("join-trim");
+    let first = home.join("1.opus");
+    let second = home.join("2.opus");
+    // Track 1: 10.0s sustained tone + 60ms trailing silence (like re-encoded Opus).
+    // Track 2: 200ms leading silence + 10.0s sustained tone (like Eclipse).
+    for (file, expr, track) in [
+        (
+            &first,
+            "aevalsrc=if(lt(t\\,10.0)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=10.06:c=stereo",
+            "1",
+        ),
+        (
+            &second,
+            "aevalsrc=if(gt(t\\,0.2)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=10.2:c=stereo",
+            "2",
+        ),
+    ] {
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", expr])
+            .args(["-metadata", "artist=Band", "-metadata", "album=Medley"])
+            .args(["-metadata", &format!("track={track}")])
+            .arg(file)
+            .status();
+        assert!(made.unwrap().success());
+    }
+    settings(&home, "");
+    let config = home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(config, text.replace("\"null\"", "\"pcm\"")).unwrap();
+    let sound = Sound::of(&home);
+    let mut command = Command::new(BIN);
+    command.args([&first, &second]);
+    let mut t = Term::run(home.clone(), command);
+    t.see("1/2");
+    // Pause while `edges` measures both tracks (~90ms), just as in real playback where
+    // songs are minutes long instead of 20x-speed `ao=pcm`.
+    t.keys(" ");
+    t.see("paused");
+    let edges_cache = home.join("cache/mutty/edges");
+    let start = Instant::now();
+    // Wait until both tracks are recorded in the edges cache (~90 bytes each).
+    while fs::metadata(&edges_cache).map_or(0, |m| m.len()) < 160 {
+        assert!(start.elapsed() < LIMIT, "waited for edges cache");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Restart from 0 so the full trimmed join plays out cleanly.
+    t.keys("0 ");
+    t.see("2/2");
+    let start = Instant::now();
+    while sound.0.lock().unwrap().len() < 15 * Sound::RATE {
+        assert!(start.elapsed() < LIMIT, "waited for sound past join");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(t);
+    let samples = sound.0.lock().unwrap();
+    // Skip first 50ms of startup, then check every 15ms window across the join (around 10.0s).
+    let rate = Sound::RATE;
+    let win = rate * 15 / 1000;
+    let end = samples.len().min(rate * 15);
+    let mut quietest = (f32::MAX, 0usize);
+    for (idx, chunk) in samples[rate / 20..end].chunks_exact(win).enumerate() {
+        let rms = (chunk.iter().map(|v| v * v).sum::<f32>() / chunk.len() as f32).sqrt();
+        if rms < quietest.0 {
+            quietest = (rms, idx * win + rate / 20);
+        }
+    }
+    assert!(
+        quietest.0 > 0.05,
+        "audible gap across consecutive tracks: quietest 15ms RMS = {:.4} at {:.3}s (total {:.3}s)",
+        quietest.0,
+        quietest.1 as f64 / rate as f64,
+        samples.len() as f64 / rate as f64
+    );
+}
+
+#[test]
 fn what_is_heard_follows_the_keys_without_a_tear() {
     let (mut t, sound) = tuned("sound", &["song.flac"], 60);
     let (tuned, raw) = (|d: f64| d > 5.0, |d: f64| d.abs() < 0.3);

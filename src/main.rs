@@ -10,6 +10,7 @@ mod cover;
 mod desktop;
 mod disk;
 mod dots;
+mod edges;
 mod engine;
 mod files;
 mod form;

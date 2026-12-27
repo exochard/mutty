@@ -20,7 +20,8 @@ use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoic
 use crate::config::{self, ReplayGain, Settings, Source};
 use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::disk::Disk;
-use crate::engine::{self, Engine, EngineEvent};
+use crate::edges::{self, Edges};
+use crate::engine::{self, Engine, EngineEvent, Play};
 use crate::files::{self, Change, Filed};
 use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
@@ -48,6 +49,8 @@ pub enum Msg {
     Cover(PathBuf, Art),
     /// A song has been heard, and has its recipe.
     Heard,
+    /// The head and tail of a song have been measured for gapless joining.
+    Edge,
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -292,6 +295,7 @@ pub struct App {
     /// A theme chosen with `:theme` (or remembered), apart from `--theme`.
     chosen_theme: Option<String>,
     pub tuning: Tuning,
+    edges: Edges,
     pub analysis: Option<Arc<Analysis>>,
     /// The notes of the song that plays and of the next, while they show.
     pub notes: Vec<Arc<Notes>>,
@@ -428,6 +432,7 @@ impl App {
             muted: false,
             chosen_theme: None,
             tuning: Tuning::new(cache_folder().join("tuning")),
+            edges: Edges::new(cache_folder().join("edges")),
             analysis: None,
             notes: Vec::new(),
             resting: None,
@@ -768,6 +773,7 @@ impl App {
             Msg::Ready => {}
             Msg::Cover(song, art) => drop(self.arts.found.insert(song, art)),
             Msg::Heard => self.heard_song(),
+            Msg::Edge => self.measured_edge(),
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -1083,6 +1089,7 @@ impl App {
         }
         self.away.retain(|folder| !is_back(folder));
         self.tuning.come_back();
+        self.edges.come_back();
         if let Some(analysis) = self.analysis.take() {
             analysis.cancel();
         }
@@ -1219,18 +1226,87 @@ impl App {
         }
     }
 
+    /// Inspect the head and tail of consecutive album tracks so encoder
+    /// padding is trimmed before the join.
+    pub fn tend_edges(&mut self) {
+        if !self.playback.is_playing() {
+            return;
+        }
+        let Some(current) = self.queue.current() else {
+            return;
+        };
+        let next = self.queue.upcoming().and_then(|p| self.queue.song(p));
+        let Some(next) = next.filter(|next| edges::are_consecutive(current, next)) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.edges.inspect([current.as_ref(), next.as_ref()], move || {
+            // Without a main loop there is nobody to tell.
+            let _ = tx.send(Msg::Edge);
+        });
+    }
+
+    fn measured_edge(&mut self) {
+        let Some(file) = self.edges.ready() else {
+            return;
+        };
+        self.catch_up();
+        let touches = |song: &Arc<Song>| song.path == file;
+        let is_cur = self.queue.current().is_some_and(touches);
+        let is_next = self
+            .queue
+            .upcoming()
+            .and_then(|p| self.queue.song(p))
+            .is_some_and(touches);
+        if is_cur || is_next {
+            self.follow();
+            self.tend_edges();
+        }
+    }
+
+    /// Exact end of `before` and start of `after` for a consecutive-album join.
+    fn join_cut(&self, before: &Song, after: Option<&Song>) -> (Option<f64>, Option<f64>) {
+        let Some(after) = after.filter(|after| edges::are_consecutive(before, after)) else {
+            return (None, None);
+        };
+        let Some(edge_before) = self.edges.edge(before).filter(|e| e.loud_end) else {
+            return (None, None);
+        };
+        let start_after = self.edges.edge(after).map(|e| e.lead).filter(|lead| *lead > 0.0);
+        (edge_before.cut_end, start_after)
+    }
+
     /// Tell mpv what comes after this song, so the change has no gap.
     fn follow(&mut self) {
         if !self.playback.is_playing() {
             return;
         }
+        let current = self.queue.current().cloned();
         let place = self.queue.upcoming();
         let next = place.and_then(|p| self.queue.song(p)).cloned();
+        let (end_cur, start_next) = match &current {
+            Some(cur) => self.join_cut(cur, next.as_deref()),
+            None => (None, None),
+        };
+        if self.engine.entry() == self.playback.entry {
+            let end_cur = end_cur.filter(|end| self.playback.position() < end - 0.1);
+            let set = self.engine.end(end_cur);
+            self.check(set);
+        }
+        let after_next = place.and_then(|p| self.queue.song(p + 1));
+        let end_next = next
+            .as_ref()
+            .and_then(|next| self.join_cut(next, after_next.map(|s| s.as_ref())).0);
         let filter = next.as_ref().and_then(|next| {
-            let before = self.queue.current().map(|song| &**song);
+            let before = current.as_deref();
             self.tuning.filter(next, self.settings.tuning.taste(), before)
         });
-        let next = next.as_ref().map(|next| (&*next.path, filter.as_deref()));
+        let next = next.as_ref().map(|next| Play {
+            file: &next.path,
+            start: start_next,
+            end: end_next,
+            filter: filter.as_deref(),
+        });
         let entry = self.engine.follow_with(next);
         self.playback.next = self.check(entry).flatten().zip(place);
     }
@@ -1430,8 +1506,18 @@ impl App {
             return;
         };
         self.playback.failed = None;
+        let next = self.queue.upcoming().and_then(|p| self.queue.song(p));
+        let end = self
+            .join_cut(&song, next.map(|s| s.as_ref()))
+            .0
+            .filter(|end| secs < end - 0.1);
         let filter = self.tuning.filter(&song, self.settings.tuning.taste(), None);
-        let entry = self.engine.open(&song.path, secs, filter.as_deref());
+        let entry = self.engine.open(Play {
+            file: &song.path,
+            start: Some(secs),
+            end,
+            filter: filter.as_deref(),
+        });
         if let Some(entry) = self.check(entry) {
             self.playback.entry = Some(entry);
             self.playback.next = None;

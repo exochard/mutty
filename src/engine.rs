@@ -103,6 +103,14 @@ pub fn check_version() -> Result<()> {
     Ok(())
 }
 
+/// What to load into mpv for a song.
+pub struct Play<'a> {
+    pub file: &'a Path,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub filter: Option<&'a str>,
+}
+
 pub struct Engine {
     mpv: Arc<Mpv>,
     stop: Arc<AtomicBool>,
@@ -116,6 +124,7 @@ impl Engine {
         let mut extra = vec![
             ("audio-client-name", "mutty"),
             ("prefetch-playlist", "yes"),
+            ("gapless-audio", "yes"),
             ("volume-max", "100"),
             ("volume", &volume),
             ("replaygain", audio.replaygain.name()),
@@ -143,10 +152,15 @@ impl Engine {
 
     /// Open a file at some second and through a filter, in place of the song that
     /// plays. A paused player stays so.
-    pub fn open(&self, file: &Path, from: f64, filter: Option<&str>) -> Result<EntryId, mpv::Error> {
-        let from = (from > 0.0).then(|| from.to_string());
-        let options = [("start", from.as_deref()), ("af", filter)];
-        self.mpv.load(file, Load::Now, &given(options))
+    pub fn open(&self, play: Play<'_>) -> Result<EntryId, mpv::Error> {
+        let start = play.start.filter(|s| *s > 0.0).map(|s| s.to_string());
+        let end = play.end.map(|e| e.to_string());
+        let options = [
+            ("start", start.as_deref()),
+            ("end", end.as_deref()),
+            ("af", play.filter),
+        ];
+        self.mpv.load(play.file, Load::Now, &given(options))
     }
 
     /// The entry mpv has reached, which its events may still be on their way
@@ -156,10 +170,25 @@ impl Engine {
     }
 
     /// Replace what follows the song that plays.
-    pub fn follow_with(&self, next: Option<(&Path, Option<&str>)>) -> Result<Option<EntryId>, mpv::Error> {
+    pub fn follow_with(&self, next: Option<Play<'_>>) -> Result<Option<EntryId>, mpv::Error> {
         self.mpv.command(&["playlist-clear"])?;
-        next.map(|(file, filter)| self.mpv.load(file, Load::After, &given([("af", filter)])))
-            .transpose()
+        next.map(|play| {
+            let start = play.start.filter(|s| *s > 0.0).map(|s| s.to_string());
+            let end = play.end.map(|e| e.to_string());
+            let options = [
+                ("start", start.as_deref()),
+                ("end", end.as_deref()),
+                ("af", play.filter),
+            ];
+            self.mpv.load(play.file, Load::After, &given(options))
+        })
+        .transpose()
+    }
+
+    /// Set or clear where the song that plays ends, for gapless trimming.
+    pub fn end(&self, secs: Option<f64>) -> Result<(), mpv::Error> {
+        let value = secs.map_or_else(|| "none".to_string(), |s| s.to_string());
+        self.mpv.command(&["set", "file-local-options/end", &value])
     }
 
     /// Put a filter in the way of the song that plays, or take it out. The song

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Result, bail};
 
 use crate::engine;
-use crate::mpv::{EndReason, Event, Load};
+use crate::mpv::{EndReason, Event, Load, PropKind, PropValue};
 
 pub const RATE: usize = 22_050;
 /// Moments per second.
@@ -78,15 +78,35 @@ impl Analysis {
 /// Hear a whole file, left and right, as fast as it can be decoded, with so many
 /// samples a second.
 pub fn listen(file: &Path, rate: usize, cancelled: &AtomicBool, heard: impl FnMut(&[[f32; 2]]) + Send) -> Result<()> {
+    listen_range(file, rate, None, None, cancelled, heard).map(|_| ())
+}
+
+/// Hear a range of a file (`start` and `end` in mpv syntax) and return mpv's
+/// duration of the file if known.
+pub fn listen_range(
+    file: &Path,
+    rate: usize,
+    start: Option<&str>,
+    end: Option<&str>,
+    cancelled: &AtomicBool,
+    heard: impl FnMut(&[[f32; 2]]) + Send,
+) -> Result<Option<f64>> {
     let (samples, sink) = pipe()?;
     std::thread::scope(|scope| {
         // Ends when the decoder below closes its side of the pipe.
         scope.spawn(|| receive(samples, cancelled, heard));
-        decode(file, rate, cancelled, sink)
+        decode(file, rate, start, end, cancelled, sink)
     })
 }
 
-fn decode(file: &Path, rate: usize, cancelled: &AtomicBool, sink: OwnedFd) -> Result<()> {
+fn decode(
+    file: &Path,
+    rate: usize,
+    start: Option<&str>,
+    end: Option<&str>,
+    cancelled: &AtomicBool,
+    sink: OwnedFd,
+) -> Result<Option<f64>> {
     // `sink` outlives the core below, so the number keeps its meaning.
     let path = format!("/proc/self/fd/{}", sink.as_raw_fd());
     let rate = rate.to_string();
@@ -101,15 +121,28 @@ fn decode(file: &Path, rate: usize, cancelled: &AtomicBool, sink: OwnedFd) -> Re
         ("demuxer-max-bytes", "4MiB"),
         ("demuxer-max-back-bytes", "0"),
     ])?;
-    core.load(file, Load::Now, &[])?;
+    let mut opts = Vec::new();
+    if let Some(start) = start {
+        opts.push(("start", start));
+    }
+    if let Some(end) = end {
+        opts.push(("end", end));
+    }
+    core.observe(0, "duration", PropKind::Double)?;
+    core.load(file, Load::Now, &opts)?;
+    let mut duration = None;
     while !cancelled.load(Ordering::Relaxed) {
         match core.wait_event(0.1) {
+            Event::Property {
+                id: 0,
+                value: PropValue::Double(secs),
+            } => duration = Some(secs),
             Event::EndFile(_, EndReason::Eof | EndReason::NoSound) | Event::Shutdown => break,
             Event::EndFile(_, EndReason::Error(why)) => bail!(why),
             _ => {}
         }
     }
-    Ok(())
+    Ok(duration)
 }
 
 fn receive(mut samples: File, cancelled: &AtomicBool, mut heard: impl FnMut(&[[f32; 2]])) {

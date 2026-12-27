@@ -353,6 +353,7 @@ impl Screen {
         let waits = [app.tend_wave(), app.tend_disk(), app.tend_tuning()];
         self.rest = waits.into_iter().flatten().min();
         app.tend_notes();
+        app.tend_edges();
 
         let subject = app.subject().cloned();
         let shown = subject.as_ref().and_then(|song| app.arts.shown(song));
