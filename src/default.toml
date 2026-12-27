@@ -170,8 +170,8 @@ draw = """
 .          .              .
 .          title-small    .
 .          title-by-small .
-.          .              .
 wave-small wave-small     wave-small
+.          .              .
 """
 
 [view.lists-small]

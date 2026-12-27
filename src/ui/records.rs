@@ -312,6 +312,7 @@ impl Record<'_> {
         let plays = self.app.plays(song);
         let note = self.marks.beside(song);
         let is_added = self.marks.is_added(song);
+        let is_suspect = self.app.verdict(song).is_some_and(|v| v.is_suspect());
         let cursor = c.colors.cursor();
         let name = columns.iter().find(|(field, _)| *field == Field::Title);
         match is_here {
@@ -324,9 +325,11 @@ impl Record<'_> {
             false => blend(c.colors.text, c.colors.ground(), 0.12),
         };
         for (field, column) in columns {
+            let show_suspect = *field == Field::Mark && !plays && note.is_none() && is_suspect;
             let style = match field {
                 _ if is_chosen => cursor,
                 Field::Mark | Field::Title if plays => accent.into(),
+                Field::Mark if show_suspect => c.colors.error.into(),
                 Field::Mark => c.colors.bright.into(),
                 Field::Title if is_here || note.is_some() => c.colors.bright.into(),
                 Field::Title => plain.into(),
@@ -338,6 +341,7 @@ impl Record<'_> {
             let told = match field {
                 // Marks are for what is done next, so they go before the rest.
                 Field::Mark if plays && !self.marks.is_marked(song) => self.app.sign().to_string(),
+                Field::Mark if show_suspect => "!".to_string(),
                 Field::Mark => note.clone().unwrap_or_default(),
                 field => fact(*field, song),
             };

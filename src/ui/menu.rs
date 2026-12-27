@@ -25,22 +25,29 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     }
 
     // Side by side in the list that the row is in.
-    let high = menu
+    let tallest = menu
         .sections
         .iter()
         .map(|section| section.items.len())
         .max()
-        .unwrap_or(0) as u16
-        + 2;
+        .unwrap_or(0) as u16;
     let anchor = Anchor::of(c, app, window);
-    if let Some(parts) = anchor.band(c, high, sections.len() as u16) {
+    let band = anchor
+        .band(c, tallest + 4, sections.len() as u16)
+        .map(|parts| (parts, 1i32))
+        .or_else(|| {
+            anchor
+                .band(c, tallest + 2, sections.len() as u16)
+                .map(|parts| (parts, 0i32))
+        });
+    if let Some((parts, top_pad)) = band {
         for (part, (first, section)) in parts.into_iter().zip(sections) {
             title(c, part, &section.name, section.kind);
             let labels = section.items.iter().map(|item| width(item.label));
             let keys = labels.max().unwrap_or(0) as u16 + 3;
             for (i, item) in section.items.iter().enumerate() {
                 let text = Cells::of(part).within(PAD, PAD);
-                let y = i32::from(part.y) + i as i32;
+                let y = i32::from(part.y) + top_pad + i as i32;
                 self::item(c, menu, (first + i, item), Cells::of(part), y);
                 let look = if first + i == menu.at {
                     c.colors.cursor()

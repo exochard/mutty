@@ -782,7 +782,7 @@ fn the_mouse_chooses_plays_and_seeks() {
     // The middle of the wave, which is below the title and as wide as that.
     let (end, _) = t.find("/ 1:00");
     let (start, y) = t.find("Otto  Fields");
-    t.click(((start + end + 6) / 2, y + 2));
+    t.click(((start + end + 6) / 2, y + 1));
     t.until("half a minute", |text| {
         text.contains("0:30 /") || text.contains("0:31 /")
     });

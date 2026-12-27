@@ -193,6 +193,15 @@ pub struct Tune {
 }
 
 impl Tune {
+    /// Active headphone profile name, when one is loaded.
+    pub fn headphone_name(&self) -> Option<&str> {
+        self.profile.as_ref()?;
+        Path::new(self.headphones.trim())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn taste(&self) -> Taste {
         Taste {
             strength: self.strength / 100.0,

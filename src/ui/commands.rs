@@ -1,6 +1,6 @@
 //! The commands that go with what is typed behind a colon, in place of a list.
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::text::Span;
 
 use super::canvas::{Canvas, Cells, PAD};
@@ -38,6 +38,11 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
     let first = usize::from(matches!(rows.first(), Some(Row::Free)));
     let rows = &rows[first..];
     let area = asked(c, area, ":", typed, super::counted(count, "command"));
+    let area = if area.height >= 4 {
+        area.inner(Margin::new(0, 1))
+    } else {
+        area
+    };
 
     let at = rows
         .iter()
@@ -50,11 +55,15 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
     let mut text = whole.within(PAD - 1, PAD - 1);
     text.width = text.width.min(MOST);
     let words: Vec<String> = fold(typed.text()).split_whitespace().map(String::from).collect();
-    for (y, row) in (i32::from(area.y)..area.bottom().into()).zip(&rows[top..]) {
+    let bottom = i32::from(area.bottom());
+    for (y, row) in (i32::from(area.y)..bottom).zip(&rows[top..]) {
         let (i, choice) = match row {
             Row::Free => continue,
             Row::Name(name) => {
-                c.text(text, y, name, bold(c.colors.bright));
+                // Never leave an orphan group heading on the last visible row.
+                if y + 1 < bottom {
+                    c.text(text, y, name, bold(c.colors.bright));
+                }
                 continue;
             }
             Row::Choice(i, choice) => (*i, choice),
