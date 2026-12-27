@@ -1,0 +1,114 @@
+//! Synced or plain lyrics for the playing song, hidden until asked for.
+
+use ratatui::layout::Rect;
+use ratatui::text::Span;
+
+use super::canvas::{Canvas, Cells, PAD};
+use super::{bold, called};
+use crate::app::{App, Hit};
+use crate::config::PaneStyle;
+use crate::layout::Pane;
+use crate::lyrics::{Lyrics, State};
+use crate::text::fit;
+
+pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
+    let song = app.subject();
+    let state = song.and_then(|s| app.lyrics_for(s));
+    let badge = match state {
+        Some(State::Loading) => "fetching…",
+        Some(State::Ready { data, local: true }) => match data {
+            Lyrics::Synced(_) => "local · synced",
+            Lyrics::Plain(_) => "local",
+            _ => data.kind(),
+        },
+        Some(State::Ready { data, local: false }) => data.kind(),
+        Some(State::Error(_)) => "offline",
+        None => "",
+    };
+    let area = c.heading(
+        area,
+        vec![called(c, app, Pane::Lyrics, style.title.clone())],
+        vec![Span::styled(badge, c.colors.quiet)],
+    );
+    let top_pad = u16::from(area.height >= 3);
+    let area = Rect {
+        y: area.y + top_pad,
+        height: area.height.saturating_sub(top_pad),
+        ..area
+    };
+    let at = Cells::of(area).within(PAD, PAD);
+    let height = usize::from(area.height);
+    if height == 0 || at.width == 0 {
+        return;
+    }
+    let Some(song) = song else {
+        c.text(at, i32::from(area.y), "No song playing", c.colors.quiet);
+        return;
+    };
+    match state {
+        None | Some(State::Loading) => {
+            c.text(at, i32::from(area.y), "Fetching lyrics…", c.colors.quiet);
+        }
+        Some(State::Error(why)) => {
+            c.text(
+                at,
+                i32::from(area.y),
+                &format!("Lyrics unavailable: {why}"),
+                c.colors.quiet,
+            );
+        }
+        Some(State::Ready {
+            data: Lyrics::Instrumental,
+            ..
+        }) => {
+            c.text(at, i32::from(area.y), "Instrumental", c.colors.quiet);
+        }
+        Some(State::Ready {
+            data: Lyrics::NotFound, ..
+        }) => {
+            c.text(at, i32::from(area.y), "No lyrics found", c.colors.quiet);
+        }
+        Some(State::Ready {
+            data: Lyrics::Synced(lines),
+            ..
+        }) => {
+            let pos = if app.plays(song) { app.playback.position() } else { 0.0 };
+            let active = Lyrics::Synced(lines.clone()).active(pos);
+            let center = active.unwrap_or(0);
+            let top = center
+                .saturating_sub(height / 2)
+                .min(lines.len().saturating_sub(height));
+            let accent = c.accent(song);
+            for (row, (idx, line)) in lines.iter().enumerate().skip(top).take(height).enumerate() {
+                let y = i32::from(area.y) + row as i32;
+                let style = match active {
+                    Some(now) if idx == now => bold(accent),
+                    Some(now) if idx < now => c.colors.quiet,
+                    _ => c.colors.text.into(),
+                };
+                let text = if line.text.is_empty() { "·" } else { line.text.as_str() };
+                c.text(at, y, &fit(text, at.width.into()), style);
+                if app.plays(song) {
+                    let ms = (line.at * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32;
+                    c.hit(at, y, 1, Hit::Lyric(ms));
+                }
+            }
+        }
+        Some(State::Ready {
+            data: Lyrics::Plain(lines),
+            ..
+        }) => {
+            let len = lines.len();
+            let top = if len <= height || !app.plays(song) {
+                0
+            } else {
+                let share = (app.playback.position() / app.length().max(1.0)).clamp(0.0, 1.0);
+                ((share * (len - height) as f64).round() as usize).min(len - height)
+            };
+            for (row, line) in lines.iter().skip(top).take(height).enumerate() {
+                let y = i32::from(area.y) + row as i32;
+                c.text(at, y, &fit(line, at.width.into()), c.colors.text);
+            }
+        }
+    }
+}

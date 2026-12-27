@@ -69,6 +69,8 @@ pub enum Command {
     View(ViewChoice),
     /// Switch a view or pane on the screen off or on.
     Toggle(String),
+    /// Toggle opt-in lyrics (`false`) or force a fresh fetch (`true`).
+    Lyrics(bool),
     Play(Scope),
     Add(Scope),
     AddNext(Scope),
@@ -161,6 +163,8 @@ impl Command {
             Command::View(ViewChoice::Cycle(_)) => "previous, next tab".into(),
             Command::View(_) => "tab".into(),
             Command::Toggle(name) => name.clone(),
+            Command::Lyrics(false) => "lyrics".into(),
+            Command::Lyrics(true) => "reload lyrics".into(),
             Command::Theme(name) => format!("theme {name}"),
             Command::Prompt => "commands".into(),
             Command::Help => "keys".into(),
@@ -207,6 +211,12 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("pause", &[], "pause, or go on", |c| matches!(c, Command::Pause)),
             spec("song", &[], "a screen for the song that plays", |c| {
                 matches!(c, Command::Song)
+            }),
+            spec("lyrics", &[], "synced lyrics, on or off", |c| {
+                matches!(c, Command::Lyrics(false))
+            }),
+            spec("lyrics", &["reload"], "fetch lyrics again, skipping cache", |c| {
+                matches!(c, Command::Lyrics(true))
             }),
             spec("next", &[], "the next song", |c| matches!(c, Command::Skip(Step::Next))),
             spec("previous", &[], "start the song again, then the one before", |c| {
@@ -469,6 +479,8 @@ impl FromStr for Command {
                 (None, Err(_)) => ViewChoice::Named(to.to_string()),
             })),
             ["toggle", name] => Some(Command::Toggle(name.to_string())),
+            ["lyrics" | "lyric" | "ly"] => Some(Command::Lyrics(false)),
+            ["lyrics" | "lyric" | "ly", "reload"] => Some(Command::Lyrics(true)),
             ["theme", name] => Some(Command::Theme(name.to_string())),
             ["rescan"] => Some(Command::Rescan),
             ["commands"] => Some(Command::Prompt),

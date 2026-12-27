@@ -427,17 +427,17 @@ const TALLEST: u16 = 500;
 pub const SONG: &str = "song";
 
 /// Panes that stay away until they are asked for.
-const EXTRAS: [Pane; 1] = [Pane::Notes];
+const EXTRAS: [Pane; 2] = [Pane::Notes, Pane::Lyrics];
 
 /// What can be set for a pane.
 fn takes(pane: Pane) -> &'static [&'static str] {
     match pane {
         Pane::Title | Pane::Wave => &["text"],
         Pane::Notes => &["speed"],
+        Pane::Lyrics | Pane::Tuning => &["title"],
         Pane::Index => &["title", "places"],
         Pane::Records => &["columns", "found", "sleeve", "name"],
         Pane::Queue => &["title", "columns"],
-        Pane::Tuning => &["title"],
         Pane::About => &["title", "facts"],
         Pane::Tabs | Pane::Cover | Pane::Line => &[],
     }
@@ -839,9 +839,12 @@ mod tests {
     #[test]
     fn extras_stay_away_until_they_are_asked_for() {
         let hidden = |text: &str| Vec::from_iter(parse("config.toml", text, None).unwrap().hide);
-        assert_eq!(hidden(""), ["notes"]);
-        assert_eq!(hidden("hide = [\"index\"]"), ["index", "notes"]);
-        assert_eq!(hidden("hide = [\"index\", \"notes\"]\nshow = [\"notes\"]"), ["index"]);
+        assert_eq!(hidden(""), ["lyrics", "notes"]);
+        assert_eq!(hidden("hide = [\"index\"]"), ["index", "lyrics", "notes"]);
+        assert_eq!(
+            hidden("hide = [\"index\", \"notes\"]\nshow = [\"notes\", \"lyrics\"]"),
+            ["index"]
+        );
     }
 
     #[test]
@@ -904,7 +907,9 @@ mod tests {
         assert!(error("[colors]\nbackground = \"blue\"").contains("colors.background: \"blue\" is not #rrggbb"));
         assert!(error("[pane.title]\ntext = \"{mood}\"").contains("{mood}"));
         assert!(error("hide = [\"indxe\"]").contains("hide lists \"indxe\""));
-        assert!(error("show = [\"index\"]").contains("show lists \"index\", which is no extra; there is notes"));
+        assert!(
+            error("show = [\"index\"]").contains("show lists \"index\", which is no extra; there is notes, lyrics")
+        );
         assert!(error("[keys]\nz = \"toggle indxe\"").contains("keys.z: \"indxe\" is neither"));
         parse("config.toml", "[keys]\nz = \"toggle records-small\"", None).unwrap();
         assert!(error("colour = 1").contains("colour"));

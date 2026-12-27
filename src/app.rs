@@ -26,6 +26,7 @@ use crate::files::{self, Change, Filed};
 use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
+use crate::lyrics::{self, Lyrics};
 use crate::mpv::EntryId;
 use crate::notes::Notes;
 use crate::playlist::Playlist;
@@ -55,6 +56,8 @@ pub enum Msg {
     Edge,
     /// Official track lengths for an album have been checked.
     Verified(VerifyNews),
+    /// Opt-in lyrics for a song arrived.
+    Lyrics(PathBuf, Result<(Lyrics, bool), String>),
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -116,6 +119,8 @@ pub enum Hit {
     About,
     /// Anywhere along it is a moment of the song.
     Timeline,
+    /// A synced lyric line, in milliseconds from the start of the song.
+    Lyric(u32),
 }
 
 impl Hit {
@@ -123,7 +128,7 @@ impl Hit {
     fn is_row(self) -> bool {
         !matches!(
             self,
-            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline
+            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_)
         )
     }
 }
@@ -312,6 +317,8 @@ pub struct App {
     pub analysis: Option<Arc<Analysis>>,
     /// The notes of the song that plays and of the next, while they show.
     pub notes: Vec<Arc<Notes>>,
+    /// Opt-in lyrics per song, populated only while the lyrics pane is shown.
+    lyrics: HashMap<PathBuf, lyrics::State>,
     /// The songs the cursor is on, in the records and in the list that has the
     /// keys, and since when.
     resting: Option<([Option<PathBuf>; 2], Instant)>,
@@ -452,6 +459,7 @@ impl App {
             verifying: None,
             analysis: None,
             notes: Vec::new(),
+            lyrics: HashMap::new(),
             resting: None,
             tab: 0,
             song: None,
@@ -797,6 +805,13 @@ impl App {
             Msg::Heard => self.heard_song(),
             Msg::Edge => self.measured_edge(),
             Msg::Verified(news) => self.verified(news),
+            Msg::Lyrics(path, result) => {
+                let state = match result {
+                    Ok((data, local)) => lyrics::State::Ready { data, local },
+                    Err(why) => lyrics::State::Error(why),
+                };
+                self.lyrics.insert(path, state);
+            }
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -1288,6 +1303,49 @@ impl App {
             // Without a main loop there is nobody to draw them for.
             let notes = Notes::start(song, move || drop(tx.send(Msg::Ready)));
             self.notes.extend(notes.ok());
+        }
+    }
+
+    /// Lyrics known for `song`, if any.
+    pub fn lyrics_for(&self, song: &Song) -> Option<&lyrics::State> {
+        self.lyrics.get(&song.path)
+    }
+
+    /// Fetch lyrics for the current song only when the lyrics pane is visible.
+    pub fn tend_lyrics(&mut self) {
+        if self.placed.area(Pane::Lyrics).is_none() {
+            return;
+        }
+        let Some(song) = self.subject().cloned() else {
+            return;
+        };
+        if self.lyrics.contains_key(&song.path) {
+            return;
+        }
+        self.fetch_lyrics(song, false);
+    }
+
+    fn fetch_lyrics(&mut self, song: Arc<Song>, force: bool) {
+        let path = song.path.clone();
+        self.lyrics.insert(path.clone(), lyrics::State::Loading);
+        let cache = cache_folder().join("lyrics");
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {
+            let mut fetcher = lyrics::Fetcher::new(cache);
+            let result = fetcher.fetch(&song, force).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Lyrics(path, result));
+        });
+    }
+
+    fn toggle_lyrics(&mut self, reload: bool) {
+        if reload {
+            self.hidden.remove(Pane::Lyrics.name());
+            if let Some(song) = self.subject().cloned() {
+                self.fetch_lyrics(song, true);
+                self.say("Reloading lyrics…");
+            }
+        } else {
+            self.toggle(Pane::Lyrics.name());
         }
     }
 
@@ -2876,6 +2934,9 @@ impl App {
                     let share = f64::from(at.x - area.x) / f64::from(area.width.max(1));
                     self.seek(Seek::Share(share));
                 }
+                Some((_, Hit::Lyric(ms))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.seek(Seek::To(f64::from(ms) / 1000.0));
+                }
                 Some((_, Hit::Tab(tab))) => self.open_view(&ViewChoice::Number(tab + 1)),
                 Some((_, Hit::Cover)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => self.turn_song(),
                 Some((_, hit)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
@@ -2965,7 +3026,7 @@ impl App {
                 Pane::Queue
             }
             Hit::About => Pane::About,
-            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline => return,
+            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_) => return,
         };
     }
 
@@ -3013,6 +3074,7 @@ impl App {
             | Command::Repeat
             | Command::View(_)
             | Command::Toggle(_)
+            | Command::Lyrics(_)
             | Command::Theme(_)
             | Command::Rescan
             | Command::Suspend
@@ -3049,6 +3111,7 @@ impl App {
             Command::Pane(to) => self.move_focus(*to),
             Command::View(choice) => self.open_view(choice),
             Command::Toggle(name) => self.toggle(name),
+            Command::Lyrics(reload) => self.toggle_lyrics(*reload),
             Command::Play(scope) => self.play(*scope),
             Command::Add(scope) => self.add(*scope, false),
             Command::AddNext(scope) => self.add(*scope, true),

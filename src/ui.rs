@@ -9,6 +9,7 @@ mod help;
 mod index;
 mod letters;
 mod lines;
+mod lyrics;
 mod menu;
 mod next;
 mod notes;
@@ -353,6 +354,7 @@ impl Screen {
         let waits = [app.tend_wave(), app.tend_disk(), app.tend_tuning()];
         self.rest = waits.into_iter().flatten().min();
         app.tend_notes();
+        app.tend_lyrics();
         app.tend_edges();
 
         let subject = app.subject().cloned();
@@ -426,6 +428,7 @@ impl Screen {
                 }
                 Pane::Title => stage::title(&mut canvas, app, &style, spot.area),
                 Pane::Notes => notes::draw(&mut canvas, app, &style, spot.area),
+                Pane::Lyrics => lyrics::draw(&mut canvas, app, &style, spot.area),
                 Pane::Wave => stage::wave(&mut canvas, app, &style, spot.area),
                 Pane::About => about::draw(&mut canvas, app, &style, spot.area),
                 Pane::Tuning => tuning::draw(&mut canvas, app, &style, spot.area),

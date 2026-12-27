@@ -17,6 +17,7 @@ mod form;
 mod gallery;
 mod layout;
 mod library;
+mod lyrics;
 mod mpv;
 mod notes;
 mod playlist;

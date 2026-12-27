@@ -116,9 +116,10 @@ draw = ". title-info ."
 
 [view.aside]
 lines = true
-rows = "square 1fr"
+rows = "square 1fr 1fr"
 draw = """
 cover
+lyrics
 queue
 """
 
@@ -147,10 +148,11 @@ index
 
 [view.right]
 lines = true
-rows = "10 fit 1fr"
+rows = "10 fit 1fr 1fr"
 draw = """
 deck-left
 records-half
+lyrics
 queue
 """
 
@@ -224,12 +226,13 @@ draw = "cover song-side"
 
 [view.song-side]
 lines = true
-rows = "8 13 12 1fr 2fr"
+rows = "8 13 12 1fr 2fr 2fr"
 draw = """
 song-name
 about
 tuning
 notes
+lyrics
 queue
 """
 
@@ -258,12 +261,13 @@ draw = "cover song-text"
 
 [view.song-text]
 lines = true
-rows = "13 13 12 1fr 1fr"
+rows = "13 13 12 1fr 1fr 1fr"
 draw = """
 song-head
 about
 tuning
 notes
+lyrics
 wave
 """
 
@@ -290,10 +294,11 @@ song-low song-low song-low
 
 [view.song-low]
 lines = true
-rows = "square 7 1fr"
+rows = "square 7 1fr 1fr"
 draw = """
 song-beside
 wave
+lyrics
 queue
 """
 
@@ -387,6 +392,9 @@ text = ""
 
 [pane.notes]
 speed = 17
+
+[pane.lyrics]
+title = "Lyrics"
 
 [pane.index]
 places = "Places"
@@ -533,6 +541,7 @@ r = "repeat"
 "]" = "view next"
 b = "toggle index"
 N = "toggle notes"
+L = "lyrics"
 "/" = "search"
 ":" = "commands"
 "?" = "keys"

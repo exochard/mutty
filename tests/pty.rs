@@ -2487,3 +2487,44 @@ fn m3u8_playlists_keep_order_and_resume() {
     t.ended();
     let _ = fs::remove_dir_all(lib);
 }
+
+#[test]
+fn opt_in_lyrics_stay_hidden_until_toggled_and_read_sidecar_lrc() {
+    let dir = home("lyrics");
+    let lib = copies(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &format!("lyrics-lib-{}", std::process::id()),
+    );
+    fs::write(
+        lib.join("1.lrc"),
+        "[00:00.00]Harbour lights at dusk\n[00:00.50]Waves against the pier\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    // Open full-screen song view on a 120x45 terminal (where lyrics lives in song-text / song-side).
+    t.see("Harbour");
+    t.keys("\r");
+    t.see("1/4");
+    t.keys("f");
+    t.see("Song");
+    // Lyrics stay hidden until explicitly toggled on.
+    assert!(
+        !t.screen
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("Harbour lights at dusk")
+    );
+    t.keys("L");
+    t.see("Harbour lights at dusk");
+    t.keys("L");
+    t.until("lyrics hidden again", |screen| {
+        !screen.contains("Harbour lights at dusk")
+    });
+    t.keys("q");
+    t.ended();
+    let _ = fs::remove_dir_all(lib);
+}

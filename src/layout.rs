@@ -12,6 +12,7 @@ pub enum Pane {
     Tabs,
     Title,
     Notes,
+    Lyrics,
     Wave,
     Cover,
     About,
@@ -23,10 +24,11 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 11] = [
+    pub const ALL: [Pane; 12] = [
         Pane::Tabs,
         Pane::Title,
         Pane::Notes,
+        Pane::Lyrics,
         Pane::Wave,
         Pane::Cover,
         Pane::About,
@@ -42,6 +44,7 @@ impl Pane {
             Pane::Tabs => "tabs",
             Pane::Title => "title",
             Pane::Notes => "notes",
+            Pane::Lyrics => "lyrics",
             Pane::Wave => "wave",
             Pane::Cover => "cover",
             Pane::About => "about",
@@ -486,11 +489,18 @@ impl Views {
                 let queue = queue.map_or(0, |a| {
                     (room.rows)(Pane::Queue, &a.name, left / 2, grid.has_lines).min(left / 2)
                 });
+                let other_fill = shown.iter().any(|a| {
+                    a.pane != Some(Pane::Queue)
+                        && a.pane != Some(Pane::Records)
+                        && a.rows.0 > *y
+                        && matches!(grid.rows[a.rows.0], Extent::Of(Constraint::Fill(_)))
+                });
+                let reserved = if other_fill { queue.max(left / 3) } else { queue };
                 let needs = |a: &&Area| match a.pane? {
                     // Nobody else wants what the records would leave.
-                    Pane::Records if queue == 0 => Some(left),
+                    Pane::Records if reserved == 0 => Some(left),
                     Pane::Records => {
-                        Some((room.rows)(Pane::Records, &a.name, left - queue, grid.has_lines).min(left - queue))
+                        Some((room.rows)(Pane::Records, &a.name, left - reserved, grid.has_lines).min(left - reserved))
                     }
                     _ => Some(queue),
                 };
