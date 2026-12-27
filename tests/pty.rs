@@ -2434,3 +2434,56 @@ fn mistakes_on_the_command_line_never_touch_the_terminal() {
         t.restored();
     }
 }
+
+#[test]
+fn m3u8_playlists_keep_order_and_resume() {
+    let dir = home("m3u8");
+    let lib = copies(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &format!("m3u8-lib-{}", std::process::id()),
+    );
+    let playlists = lib.join("Playlists");
+    fs::create_dir_all(&playlists).unwrap();
+    fs::write(
+        playlists.join("Late.m3u8"),
+        "#EXTM3U\n#PLAYLIST:Late Mix\n#EXTINF:1,Otto - Orchard\n../3.m4a\n../missing.opus\n#EXTINF:1,Mina - Harbour\n../1.mp3\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("config/mutty/config.toml"),
+        format!("folders = [{lib:?}]\ntheme = \"terminal\"\n{TITLE}[audio]\noutput = \"null\"\n"),
+    )
+    .unwrap();
+
+    let mut t = Term::run(dir.clone(), Command::new(BIN));
+    t.see("Orchard");
+    // Open Index drawer, step into Playlists, and check exact track order.
+    t.keys("h");
+    t.see("Playlists");
+    t.see("Late Mix");
+    t.keys("k");
+    t.until("playlist opens in track order", |screen| {
+        let Some(orchard) = screen.rfind("Orchard") else {
+            return false;
+        };
+        let Some(harbour) = screen.rfind("Harbour") else {
+            return false;
+        };
+        screen.contains("2 songs") && screen.contains("2 artists") && orchard < harbour
+    });
+    // Playing from the playlist plays in playlist order (Orchard 1/2 -> Harbour 2/2).
+    t.keys("\r");
+    t.see("1/2");
+    t.see("Orchard");
+    t.keys("q");
+    t.ended();
+
+    // Restarting remembers the open playlist once scanned.
+    let mut t = Term::run(dir, Command::new(BIN));
+    t.until("reopened on playlist", |screen| {
+        screen.contains("Late Mix") && screen.contains("2 songs")
+    });
+    t.keys("q");
+    t.ended();
+    let _ = fs::remove_dir_all(lib);
+}

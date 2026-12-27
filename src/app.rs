@@ -28,6 +28,7 @@ use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
 use crate::mpv::EntryId;
 use crate::notes::Notes;
+use crate::playlist::Playlist;
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
 use crate::resume::{Chosen, Keeper, Stand};
@@ -266,6 +267,10 @@ pub struct App {
     here: Option<PathBuf>,
     /// Songs of each folder that is read.
     folders: BTreeMap<PathBuf, Vec<Arc<Song>>>,
+    /// Playlists discovered under each folder.
+    playlists: BTreeMap<PathBuf, Vec<Playlist>>,
+    /// A remembered place (e.g. a playlist) waiting to be discovered on scan.
+    awaited_place: Option<PathBuf>,
     /// Files read so far and files in all, while a folder is being read.
     pub reading: BTreeMap<PathBuf, (usize, usize)>,
     /// Folders that could not be read, as when their disk is not there.
@@ -417,6 +422,8 @@ impl App {
             cell: Size::new(1, 2),
             here,
             folders: BTreeMap::new(),
+            playlists: BTreeMap::new(),
+            awaited_place: None,
             reading: BTreeMap::new(),
             at_work: None,
             is_leaving: false,
@@ -489,11 +496,16 @@ impl App {
         if let Some(secs) = stand.secs.filter(|_| self.queue.at().is_some()) {
             self.wait_at(secs);
         }
-        let is_open = |row: &PlaceRow| matches!(&row.place, Place::Folder(folder) if *folder == stand.place);
-        if self.here.is_none()
-            && let Some(place) = self.browser.places().iter().position(is_open)
-        {
-            self.browser.go_to_place(place);
+        let is_open = |row: &PlaceRow| match &row.place {
+            Place::Folder(p) | Place::Playlist(p) => *p == stand.place,
+            Place::Everywhere => false,
+        };
+        if self.here.is_none() && stand.place != Path::new("") {
+            if let Some(place) = self.browser.places().iter().position(is_open) {
+                self.browser.go_to_place(place);
+            } else {
+                self.awaited_place = Some(stand.place.clone());
+            }
         }
         if stand.song != Path::new("") {
             self.browser.wait_for(stand.song.clone());
@@ -561,7 +573,7 @@ impl App {
         Stand {
             secs: Self::standing(&self.queue, &self.playback).1,
             place: match place.map(|row| &row.place) {
-                Some(Place::Folder(folder)) => folder.clone(),
+                Some(Place::Folder(path) | Place::Playlist(path)) => path.clone(),
                 _ => PathBuf::new(),
             },
             song: self.browser.cursor().map(Path::to_path_buf).unwrap_or_default(),
@@ -688,7 +700,7 @@ impl App {
     fn folders(&self) -> Vec<PathBuf> {
         let folder = |row: &PlaceRow| match &row.place {
             Place::Folder(folder) => Some(folder.clone()),
-            Place::Everywhere => None,
+            Place::Everywhere | Place::Playlist(_) => None,
         };
         self.browser.places().iter().rev().filter_map(folder).collect()
     }
@@ -829,12 +841,41 @@ impl App {
             self.set_volume(new.volume);
         }
         if self.settings.folders != before.folders {
-            let places = places(&self.settings.folders, self.here.as_ref());
+            let folder_places = places(&self.settings.folders, self.here.as_ref());
             self.reading.clear();
-            self.folders.retain(|f, _| places.contains(&Place::Folder(f.clone())));
-            self.browser.set_places(places);
+            self.folders
+                .retain(|f, _| folder_places.contains(&Place::Folder(f.clone())));
+            self.playlists
+                .retain(|f, _| folder_places.contains(&Place::Folder(f.clone())));
+            self.sync_places();
             self.show_folders();
             self.scan();
+        }
+    }
+
+    fn sync_places(&mut self) {
+        let mut all_places = places(&self.settings.folders, self.here.as_ref());
+        let mut all_playlists: Vec<Playlist> = self.playlists.values().flatten().cloned().collect();
+        all_playlists.sort_by(|a, b| {
+            crate::text::fold(&a.name)
+                .cmp(&crate::text::fold(&b.name))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        all_playlists.dedup_by(|a, b| a.path == b.path);
+        for pl in &all_playlists {
+            all_places.push(Place::Playlist(pl.path.clone()));
+        }
+        self.browser.set_playlists(all_playlists);
+        self.browser.set_places(all_places);
+        if let Some(wanted) = &self.awaited_place {
+            let is_wanted = |row: &PlaceRow| match &row.place {
+                Place::Folder(p) | Place::Playlist(p) => p == wanted,
+                Place::Everywhere => false,
+            };
+            if let Some(at) = self.browser.places().iter().position(is_wanted) {
+                self.browser.go_to_place(at);
+                self.awaited_place = None;
+            }
         }
     }
 
@@ -863,6 +904,10 @@ impl App {
                 self.reading.insert(scanned.folder.clone(), (count, songs.len()));
                 self.folders.insert(scanned.folder, songs);
                 self.show_folders();
+            }
+            ScanNews::Playlists(playlists) => {
+                self.playlists.insert(scanned.folder, playlists);
+                self.sync_places();
             }
             ScanNews::Songs(songs) => {
                 self.reading.remove(&scanned.folder);
@@ -2403,11 +2448,13 @@ impl App {
     }
 
     fn open_place(&mut self, place: usize) {
+        self.awaited_place = None;
         self.at_places = true;
         self.browser.go_to_place(place);
     }
 
     fn open_record(&mut self, record: usize) {
+        self.awaited_place = None;
         self.at_places = false;
         if let Some(songs) = self.browser.records().get(record) {
             self.browser.go_to(songs.start);

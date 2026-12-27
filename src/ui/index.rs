@@ -33,28 +33,52 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     );
     let at = Cells::of(area);
     let focused = app.focus == Pane::Index;
+    let open_place = app.browser.open_place();
+    let places = app.browser.places();
     let mut y = i32::from(area.y);
-    for (i, place) in app.browser.places().iter().enumerate() {
-        let is_open = i == app.browser.open_place();
-        let is_here = focused && app.at_places && is_open;
-        // With one place there is nothing to tell apart.
-        let is_one_of_many = is_open && app.browser.places().len() > 1;
-        let look = match is_open {
-            true if is_here => bold(c.colors.cursor()),
-            true if is_one_of_many => bold(c.colors.bright),
-            _ => c.colors.text.into(),
-        };
-        let count = if is_here { look } else { c.colors.quiet };
-        match is_one_of_many {
-            _ if is_here => c.cursor(at, y, 1, at.x + PAD),
-            true => c.fill(at, y, 1, c.colors.resting()),
-            false => {}
-        }
-        c.text(at.within(PAD, COUNT), y, &place.label, look);
-        c.at_right(at.within(0, PAD), y, &place.songs.to_string(), count);
-        c.hit(at, y, 1, Hit::Place(i));
+
+    let folders: Vec<(usize, _)> = places
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.place.is_playlist())
+        .collect();
+    let playlists: Vec<(usize, _)> = places
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.place.is_playlist())
+        .collect();
+
+    for &(i, place) in &folders {
+        draw_place_row(c, app, at, y, i, place, open_place, focused, places.len() > 1);
         y += 1;
     }
+
+    if !playlists.is_empty() {
+        let open_pl_idx = playlists.iter().position(|(i, _)| *i == open_place);
+        let pl_count = match open_pl_idx {
+            Some(at) => format!("{} / {}", at + 1, playlists.len()),
+            None => playlists.len().to_string(),
+        };
+        let pl_title = called(c, app, Pane::Index, "Playlists".into());
+        y += 1;
+        c.rule(area, y, vec![pl_title], vec![Span::styled(pl_count, c.colors.quiet)]);
+        y += 1;
+        let avail = usize::try_from(i32::from(area.bottom()) - y).unwrap_or(0);
+        let budget = if open_pl_idx.is_some() {
+            playlists.len().min(avail.saturating_sub(5).max(1))
+        } else {
+            playlists.len().min((avail / 3).clamp(4, 8))
+        };
+        let center = open_pl_idx.unwrap_or(0);
+        let start = center
+            .saturating_sub(budget / 2)
+            .min(playlists.len().saturating_sub(budget));
+        for &(i, place) in playlists.iter().skip(start).take(budget) {
+            draw_place_row(c, app, at, y, i, place, open_place, focused, true);
+            y += 1;
+        }
+    }
+
     let records = app.browser.records();
     // During a search the one that what is under the cursor belongs to.
     let found = app.browser.search.as_ref().and_then(|search| search.hit());
@@ -68,6 +92,17 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     y += 1;
     c.rule(area, y, vec![title], vec![Span::styled(count, c.colors.quiet)]);
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
+    if let Some(playlist) = app.browser.open_playlist() {
+        if !records.is_empty() && height > 0 {
+            y += 1;
+            c.text(at.within(PAD, PAD), y, "Playlist", c.colors.quiet);
+            if height > 1 {
+                y += 1;
+                record_named(c, app, 0, true, at, y, &playlist.name);
+            }
+        }
+        return;
+    }
     let rows = rows(app, height);
     let shown = window(&rows, open, height);
     for row in &rows[shown] {
@@ -86,12 +121,56 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_place_row(
+    c: &mut Canvas,
+    app: &App,
+    at: Cells,
+    y: i32,
+    i: usize,
+    place: &crate::browser::PlaceRow,
+    open_place: usize,
+    focused: bool,
+    is_many: bool,
+) {
+    let is_open = i == open_place;
+    let is_here = focused && app.at_places && is_open;
+    let is_one_of_many = is_open && is_many;
+    let look = match is_open {
+        true if is_here => bold(c.colors.cursor()),
+        true if is_one_of_many => bold(c.colors.bright),
+        _ => c.colors.text.into(),
+    };
+    let count = if is_here { look } else { c.colors.quiet };
+    match is_one_of_many {
+        _ if is_here => c.cursor(at, y, 1, at.x + PAD),
+        true => c.fill(at, y, 1, c.colors.resting()),
+        false => {}
+    }
+    c.text(at.within(PAD, COUNT), y, &place.label, look);
+    c.at_right(at.within(0, PAD), y, &place.songs.to_string(), count);
+    c.hit(at, y, 1, Hit::Place(i));
+}
+
 fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32) {
+    let Some(song) = app.browser.song(app.browser.records()[i].start) else {
+        return;
+    };
+    record_named(c, app, i, is_open, at, y, song.album_name());
+}
+
+fn record_named(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32, label: &str) {
     let focused = app.focus == Pane::Index && !app.at_places;
     let Some(song) = app.browser.song(app.browser.records()[i].start) else {
         return;
     };
-    let plays = app.queue.current().is_some_and(|now| now.shares_record(song));
+    let plays = if app.browser.open_playlist().is_some() {
+        app.queue
+            .current()
+            .is_some_and(|now| app.browser.songs().any(|s| s.path == now.path))
+    } else {
+        app.queue.current().is_some_and(|now| now.shares_record(song))
+    };
     let accent = c.accent(song);
     let cursor = c.colors.cursor();
     let (mark, name) = match is_open {
@@ -115,7 +194,7 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32)
         next => format!("{next} next"),
     };
     let taken = width(&sign) as u16 + 1;
-    c.text(at.within(MARKED, taken + PAD), y, song.album_name(), name);
+    c.text(at.within(MARKED, taken + PAD), y, label, name);
     let look = match plays || is_open && focused {
         true => mark,
         false => bold(c.colors.bright),

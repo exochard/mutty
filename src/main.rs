@@ -19,6 +19,7 @@ mod layout;
 mod library;
 mod mpv;
 mod notes;
+mod playlist;
 mod prompt;
 mod queue;
 mod resume;
@@ -224,9 +225,19 @@ fn start(paths: &[PathBuf]) -> Result<Start> {
             if let Some(folder) = files.iter().find(|f| f.is_dir()) {
                 bail!("{} is a folder; open one folder, or files", folder.display());
             }
+            let mut expanded = Vec::new();
+            for file in files {
+                if playlist::is_playlist(file) {
+                    if let Some(pl) = playlist::parse(file) {
+                        expanded.extend(pl.tracks.into_iter().filter(|p| p.is_file()));
+                    }
+                } else {
+                    expanded.push(file.clone());
+                }
+            }
             Ok(Start {
                 here: None,
-                files: files.to_vec(),
+                files: expanded,
             })
         }
     }

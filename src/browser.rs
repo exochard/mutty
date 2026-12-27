@@ -1,13 +1,14 @@
 //! Finding a way through the songs: a place they come from, its records one
 //! after the other, and a search through all of them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::command::Scope;
 use crate::library::{Library, Listed, Song};
+use crate::playlist::Playlist;
 use crate::text::{clean, fold};
 
 /// A row of a list by how many there are; negative steps go up.
@@ -20,6 +21,7 @@ pub fn step(at: usize, by: i32, len: usize) -> usize {
 pub enum Place {
     Everywhere,
     Folder(PathBuf),
+    Playlist(PathBuf),
 }
 
 impl Place {
@@ -27,17 +29,44 @@ impl Place {
         match self {
             Place::Everywhere => true,
             Place::Folder(folder) => song.path.starts_with(folder),
+            Place::Playlist(_) => false,
         }
     }
 
+    pub fn is_playlist(&self) -> bool {
+        matches!(self, Place::Playlist(_))
+    }
+
     /// Its name, with this many of the folders above it.
-    fn label(&self, above: usize) -> String {
-        let Place::Folder(folder) = self else {
-            return "All songs".into();
-        };
-        let parts: Vec<_> = folder.iter().collect();
-        let from = parts.len().saturating_sub(above + 1);
-        clean(&parts[from..].iter().collect::<PathBuf>().to_string_lossy())
+    fn label(&self, above: usize, playlists: &HashMap<PathBuf, Playlist>) -> String {
+        match self {
+            Place::Everywhere => "All songs".into(),
+            Place::Folder(folder) => {
+                let parts: Vec<_> = folder.iter().collect();
+                let from = parts.len().saturating_sub(above + 1);
+                clean(&parts[from..].iter().collect::<PathBuf>().to_string_lossy())
+            }
+            Place::Playlist(path) => {
+                let name = playlists
+                    .get(path)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| clean(&path.file_stem().unwrap_or_default().to_string_lossy()));
+                if above == 0 {
+                    name
+                } else {
+                    let parent = path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .map(|n| clean(&n.to_string_lossy()))
+                        .unwrap_or_default();
+                    if parent.is_empty() {
+                        name
+                    } else {
+                        format!("{parent}/{name}")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -49,16 +78,20 @@ pub struct PlaceRow {
     pub songs: usize,
 }
 
-fn place_rows(places: Vec<Place>) -> Vec<PlaceRow> {
+fn place_rows(places: Vec<Place>, playlists: &HashMap<PathBuf, Playlist>) -> Vec<PlaceRow> {
     let alike = |place: &Place| {
         places
             .iter()
-            .filter(|p| fold(&p.label(0)) == fold(&place.label(0)))
+            .filter(|p| p.is_playlist() == place.is_playlist())
+            .filter(|p| fold(&p.label(0, playlists)) == fold(&place.label(0, playlists)))
             .count()
             > 1
     };
-    // Two folders of one name are told apart by the folder they are in.
-    let labels: Vec<String> = places.iter().map(|p| p.label(usize::from(alike(p)))).collect();
+    // Two folders or playlists of one name are told apart by the folder they are in.
+    let labels: Vec<String> = places
+        .iter()
+        .map(|p| p.label(usize::from(alike(p)), playlists))
+        .collect();
     let row = |(place, label)| PlaceRow { place, label, songs: 0 };
     places.into_iter().zip(labels).map(row).collect()
 }
@@ -91,6 +124,7 @@ impl Search {
 #[derive(Default)]
 pub struct Browser {
     library: Library,
+    playlists: HashMap<PathBuf, Playlist>,
     places: Vec<PlaceRow>,
     open: usize,
     /// Library places of the songs in the open place, in order.
@@ -107,22 +141,46 @@ pub struct Browser {
 impl Browser {
     /// The places to choose from, opened on one of them.
     pub fn new(places: Vec<Place>, open: &Place) -> Self {
+        let playlists = HashMap::new();
         Browser {
             open: places.iter().position(|p| p == open).unwrap_or(0),
-            places: place_rows(places),
+            places: place_rows(places, &playlists),
+            playlists,
             ..Browser::default()
         }
     }
 
+    /// Replace known playlist definitions.
+    pub fn set_playlists(&mut self, playlists: impl IntoIterator<Item = Playlist>) {
+        self.playlists = playlists.into_iter().map(|p| (p.path.clone(), p)).collect();
+    }
+
+    /// The open playlist, when the open place is a playlist.
+    pub fn open_playlist(&self) -> Option<&Playlist> {
+        match &self.places.get(self.open)?.place {
+            Place::Playlist(path) => self.playlists.get(path),
+            _ => None,
+        }
+    }
+
     /// Choose from other places, and stay in the open one if it is still there.
-    /// A single place was all there is, and all there is stays open.
+    /// A single folder was all there is, and all there is stays open when a
+    /// second folder joins it.
     pub fn set_places(&mut self, places: Vec<Place>) {
-        let all = (self.places.len() == 1).then_some(Place::Everywhere);
+        let kept = self.kept();
+        let folder_count = self
+            .places
+            .iter()
+            .filter(|r| matches!(r.place, Place::Folder(_)))
+            .count();
         let open = self.places.get(self.open).map(|row| row.place.clone());
+        let all = (folder_count == 1 && matches!(open, Some(Place::Folder(_)))).then_some(Place::Everywhere);
         let mut wanted = all.into_iter().chain(open);
         let at = wanted.find_map(|place| places.iter().position(|p| *p == place));
         self.open = at.unwrap_or(0);
-        self.places = place_rows(places);
+        self.places = place_rows(places, &self.playlists);
+        self.count_places();
+        self.list(&kept);
     }
 
     pub fn places(&self) -> &[PlaceRow] {
@@ -138,7 +196,11 @@ impl Browser {
     pub fn open_folders(&self) -> impl Iterator<Item = &Path> {
         let open = self.places.get(self.open).map(|row| &row.place);
         self.places.iter().filter_map(move |row| match &row.place {
-            Place::Folder(folder) if open == Some(&Place::Everywhere) || open == Some(&row.place) => {
+            Place::Folder(folder)
+                if open == Some(&Place::Everywhere)
+                    || open == Some(&row.place)
+                    || open.is_some_and(Place::is_playlist) =>
+            {
                 Some(folder.as_path())
             }
             _ => None,
@@ -154,10 +216,26 @@ impl Browser {
         let near = near.filter_map(|at| self.song(at)).find(is_there);
         let kept = [near.map(|song| song.path.clone()), self.kept()[1].take()];
         self.library = library;
-        for row in &mut self.places {
-            row.songs = self.library.0.iter().filter(|l| row.place.holds(&l.song)).count();
-        }
+        self.count_places();
         self.list(&kept);
+    }
+
+    fn count_places(&mut self) {
+        let has_playlists = self.places.iter().any(|row| row.place.is_playlist());
+        let known: HashSet<&Path> = if has_playlists {
+            self.library.0.iter().map(|l| l.song.path.as_path()).collect()
+        } else {
+            HashSet::new()
+        };
+        for row in &mut self.places {
+            row.songs = match &row.place {
+                Place::Playlist(path) => self
+                    .playlists
+                    .get(path)
+                    .map_or(0, |pl| pl.tracks.iter().filter(|t| known.contains(t.as_path())).count()),
+                other => self.library.0.iter().filter(|l| other.holds(&l.song)).count(),
+            };
+        }
     }
 
     /// Open a place. The cursor stays on its song if that is there too.
@@ -189,15 +267,40 @@ impl Browser {
     fn list(&mut self, [kept, found]: &[Option<PathBuf>; 2]) {
         let everywhere = &Place::Everywhere;
         let place = self.places.get(self.open).map_or(everywhere, |row| &row.place);
-        let all = 0..self.library.0.len();
-        self.shown = all.filter(|&i| place.holds(&self.library.0[i].song)).collect();
-        let mut start = 0;
-        let alike = |a: &usize, b: &usize| self.library.0[*a].same_record(&self.library.0[*b]);
-        let stretch = |songs: &[usize]| {
-            start += songs.len();
-            start - songs.len()..start
-        };
-        self.records = self.shown.chunk_by(alike).map(stretch).collect();
+        if let Place::Playlist(path) = place {
+            let by_path: HashMap<&Path, usize> = self
+                .library
+                .0
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (l.song.path.as_path(), i))
+                .collect();
+            self.shown = self
+                .playlists
+                .get(path)
+                .map(|pl| {
+                    pl.tracks
+                        .iter()
+                        .filter_map(|track| by_path.get(track.as_path()).copied())
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.records = if self.shown.is_empty() {
+                Vec::new()
+            } else {
+                std::iter::once(0..self.shown.len()).collect()
+            };
+        } else {
+            let all = 0..self.library.0.len();
+            self.shown = all.filter(|&i| place.holds(&self.library.0[i].song)).collect();
+            let mut start = 0;
+            let alike = |a: &usize, b: &usize| self.library.0[*a].same_record(&self.library.0[*b]);
+            let stretch = |songs: &[usize]| {
+                start += songs.len();
+                start - songs.len()..start
+            };
+            self.records = self.shown.chunk_by(alike).map(stretch).collect();
+        }
         let place_of = |song: &PathBuf| self.place_of(song);
         let awaited = self.awaited.as_ref().and_then(place_of);
         self.at = awaited.or(kept.as_ref().and_then(place_of)).unwrap_or(0);
@@ -378,14 +481,45 @@ mod tests {
     #[test]
     fn folders_of_one_name_show_where_they_are() {
         let folder = |p: &str| Place::Folder(p.into());
-        let rows = place_rows(vec![
-            Place::Everywhere,
-            folder("/home/me/Music"),
-            folder("/usb/music"),
-            folder("/usb/live"),
-        ]);
+        let rows = place_rows(
+            vec![
+                Place::Everywhere,
+                folder("/home/me/Music"),
+                folder("/usb/music"),
+                folder("/usb/live"),
+            ],
+            &HashMap::new(),
+        );
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["All songs", "me/Music", "usb/music", "live"]);
+    }
+
+    #[test]
+    fn playlists_keep_track_order_and_skip_missing_files() {
+        let mut b = browser(&[("a", "x", "one"), ("a", "y", "two"), ("a", "z", "three")]);
+        let pl = Playlist {
+            path: "/a/Playlists/Mix.m3u8".into(),
+            name: "Late Mix".into(),
+            tracks: vec![
+                "/a/2.mp3".into(),
+                "/a/missing.mp3".into(),
+                "/a/0.mp3".into(),
+                "/a/2.mp3".into(),
+            ],
+        };
+        b.set_playlists([pl.clone()]);
+        b.set_places(vec![
+            Place::Everywhere,
+            Place::Folder("/a".into()),
+            Place::Playlist(pl.path.clone()),
+        ]);
+        assert_eq!(b.places()[2].label, "Late Mix");
+        assert_eq!(b.places()[2].songs, 3);
+        b.go_to_place(2);
+        let titles: Vec<&str> = b.songs().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["t2", "t0", "t2"]);
+        assert_eq!(b.records(), std::slice::from_ref(&(0..3)));
+        assert_eq!(b.open_playlist().map(|p| p.name.as_str()), Some("Late Mix"));
     }
 
     #[test]

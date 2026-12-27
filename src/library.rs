@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::art::{self, Art, Store};
 use crate::disk::Disk;
+use crate::playlist::{self, Playlist};
 use crate::term::contain;
 use crate::text::{clean, fold};
 
@@ -239,6 +240,7 @@ pub enum ScanNews {
     /// The songs as far as they are known, and how many files have been read
     /// for them. The others go by their names, or by what they were last time.
     Reading(Vec<Arc<Song>>, usize),
+    Playlists(Vec<Playlist>),
     Songs(Vec<Arc<Song>>),
     Failed(String),
 }
@@ -399,8 +401,8 @@ impl Scanner {
         let disk = fs::metadata(&self.folder)?.dev();
         fs::read_dir(&self.folder)?;
         let is_disk = is_disk(&self.folder, disk);
-        let (mut files, start, mut next) = (Vec::new(), Instant::now(), PATIENCE);
-        self.walk(&self.folder, disk, &mut files, &mut |files| {
+        let (mut files, mut playlist_files, start, mut next) = (Vec::new(), Vec::new(), Instant::now(), PATIENCE);
+        self.walk(&self.folder, disk, &mut files, &mut playlist_files, &mut |files| {
             // With nothing to show from before, names are better than nothing.
             if known.is_empty() && start.elapsed() >= next {
                 let songs = files.iter().map(|found| found.by_place(&self.folder).into());
@@ -418,6 +420,9 @@ impl Scanner {
         // A disk that is not there today leaves an empty folder behind. Any other
         // has been emptied by hand.
         ensure!(is_disk || !was_disk || !songs.is_empty(), "the disk is not there");
+        let mut playlists: Vec<Playlist> = playlist_files.iter().filter_map(|p| playlist::parse(p)).collect();
+        playlists.sort_by(|a, b| fold(&a.name).cmp(&fold(&b.name)).then_with(|| a.path.cmp(&b.path)));
+        tell(ScanNews::Playlists(playlists));
         // The songs go first: they are worth more than saving them.
         tell(ScanNews::Songs(songs.iter().map(|c| c.song.clone()).collect()));
         if fresh > 0 || songs.len() != before || is_disk != was_disk {
@@ -501,7 +506,14 @@ impl Scanner {
 
     /// Audio files below a folder, in the order of their names, and those `so_far`
     /// after each folder. Hidden folders, links and other disks stay out.
-    fn walk(&self, folder: &Path, disk: u64, out: &mut Vec<Found>, so_far: &mut impl FnMut(&[Found])) {
+    fn walk(
+        &self,
+        folder: &Path,
+        disk: u64,
+        out: &mut Vec<Found>,
+        playlists: &mut Vec<PathBuf>,
+        so_far: &mut impl FnMut(&[Found]),
+    ) {
         let (mut songs, mut folders, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for entry in entries(folder) {
             if self.stopped() {
@@ -515,6 +527,8 @@ impl Scanner {
                 folders.push(path);
             } else if meta.is_file() && is_audio(&path) {
                 songs.push((path, stamp(&meta)));
+            } else if meta.is_file() && playlist::is_playlist(&path) {
+                playlists.push(path);
             } else {
                 others.push(path);
             }
@@ -529,7 +543,7 @@ impl Scanner {
         }));
         so_far(out);
         for folder in folders {
-            self.walk(&folder, disk, out, so_far);
+            self.walk(&folder, disk, out, playlists, so_far);
         }
     }
 
@@ -1121,8 +1135,10 @@ mod tests {
         ];
         let (folder, scanner) = music("turn", &files.map(|file| (file, &b"no sound"[..])));
         let disk = fs::metadata(&folder).unwrap().dev();
-        let (mut found, mut so_far) = (Vec::new(), Vec::new());
-        scanner.walk(&scanner.folder, disk, &mut found, &mut |found| so_far.push(found.len()));
+        let (mut found, mut playlists, mut so_far) = (Vec::new(), Vec::new(), Vec::new());
+        scanner.walk(&scanner.folder, disk, &mut found, &mut playlists, &mut |found| {
+            so_far.push(found.len())
+        });
         assert_eq!(so_far, [1, 3, 5, 6]);
         let unread: Vec<_> = found.into_iter().enumerate().collect();
         let name = |(_, found): &&(usize, Found)| found.path.strip_prefix(&scanner.folder).unwrap().to_path_buf();
@@ -1206,7 +1222,7 @@ mod tests {
             match rx.try_iter().last().unwrap().news {
                 ScanNews::Songs(songs) => Ok(songs.len()),
                 ScanNews::Failed(why) => Err(why),
-                ScanNews::Reading(..) => panic!("it is still reading"),
+                ScanNews::Reading(..) | ScanNews::Playlists(..) => panic!("it is still reading"),
             }
         };
         assert!(told(true).unwrap_err().starts_with("the disk is not there"));
