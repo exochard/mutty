@@ -27,6 +27,55 @@ const LEAST: f64 = 0.04;
 const SMALL: u16 = 7;
 
 fn slot(app: &App, slot: Slot) -> String {
+    if app.phone.is_live() {
+        let track = &app.phone.track;
+        let label = app.phone.state.as_ref().map(|s| s.label()).unwrap_or("Android phone");
+        return match slot {
+            Slot::Title => {
+                if track.title.is_empty() {
+                    label.to_string()
+                } else {
+                    track.title.clone()
+                }
+            }
+            Slot::Artist => {
+                if track.artist.is_empty() {
+                    label.to_string()
+                } else {
+                    track.artist.clone()
+                }
+            }
+            Slot::Album => track.album.clone(),
+            Slot::Format => "LIVE 48 kHz".into(),
+            Slot::State => {
+                let mut states = Vec::new();
+                if !track.playing && !track.title.is_empty() {
+                    states.push("paused");
+                }
+                if app.muted {
+                    states.push("muted");
+                }
+                states.push("live");
+                states.join("  ")
+            }
+            Slot::Elapsed => {
+                if track.position_secs > 0.0 {
+                    clock(track.position_secs)
+                } else {
+                    String::new()
+                }
+            }
+            Slot::Length => {
+                if track.duration_secs > 0.0 {
+                    clock(track.duration_secs)
+                } else {
+                    "live".into()
+                }
+            }
+            Slot::Volume => format!("{:.0}%", app.volume),
+            _ => String::new(),
+        };
+    }
     let song = app.subject();
     let p = &app.playback;
     match slot {
@@ -250,7 +299,7 @@ pub fn cover(c: &Canvas, area: Rect) -> (Cells, i32, u16) {
 /// goes with it stands in the line above, or at both of its ends where there is
 /// one row for all of it.
 pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
-    if app.subject().is_none() {
+    if !app.phone.is_live() && app.subject().is_none() {
         return;
     }
     let mut place = area.inner(Margin::new(PAD, 0));
@@ -271,6 +320,24 @@ pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         }
     }
     (place.y, place.height) = (y, area.bottom() - y);
+    if app.phone.is_live() {
+        let levels = app.phone.waveform_levels(place.width.into());
+        let color = c.colors.accent(c.colors.now);
+        let high = u32::from(place.height) * c.dots[1];
+        for (x, level) in (0..place.width).zip(levels) {
+            let bar = bar(level, high);
+            let tint = if level > 0.02 { color } else { c.colors.line };
+            for y in 0..place.height {
+                let is_on = |right: u32, down: u32| right == 0 && bar.contains(&(u32::from(y) * c.dots[1] + down));
+                let on = dots::which(c.dots, is_on);
+                let cell = c.f.buffer_mut().cell_mut((place.x + x, place.y + y));
+                if let Some(cell) = cell.filter(|_| on != 0) {
+                    cell.set_char(dots::character(on)).set_fg(tint);
+                }
+            }
+        }
+        return;
+    }
     let length = Some(app.length()).filter(|length| *length > 0.0 && app.playback.is_on());
     let share = length.map(|length| (app.playback.position() / length).clamp(0.0, 1.0));
     let levels = match &app.analysis {
@@ -321,6 +388,9 @@ fn bar(level: f32, high: u32) -> Range<u32> {
 
 /// How long the wave stays true by itself.
 pub fn next_change(app: &App) -> Option<Duration> {
+    if app.phone.is_live() {
+        return Some(Duration::from_millis(50));
+    }
     let bars = app.placed.area(Pane::Wave)?.width;
     let growing = app.analysis.as_ref().is_some_and(|a| !a.is_done());
     let step = app.length() / f64::from(bars.max(1));

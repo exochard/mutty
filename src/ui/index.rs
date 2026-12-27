@@ -53,6 +53,22 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         y += 1;
     }
 
+    if let Some(phone) = &app.phone.state {
+        let live = app.phone.is_live();
+        let badge = phone.badge(live);
+        let accent = c.colors.accent(c.colors.now);
+        let look = if live { bold(accent) } else { c.colors.text.into() };
+        let badge_style = if live { bold(accent) } else { c.colors.quiet };
+        if live {
+            c.fill(at, y, 1, c.colors.resting());
+        }
+        let taken = width(badge) as u16 + PAD + 1;
+        c.text(at.within(PAD, taken), y, phone.label(), look);
+        c.at_right(at.within(0, PAD), y, badge, badge_style);
+        c.hit(at, y, 1, Hit::Phone);
+        y += 1;
+    }
+
     if !playlists.is_empty() {
         let open_pl_idx = playlists.iter().position(|(i, _)| *i == open_place);
         let pl_count = match open_pl_idx {

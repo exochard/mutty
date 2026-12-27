@@ -1,0 +1,300 @@
+//! Wired Android phone support: passive USB/ADB detection, live audio capture,
+//! current track metadata, and remote media controls.
+
+pub mod adb;
+pub mod live;
+
+use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use adb::{AdbDevice, DeviceState};
+pub use live::{AudioSource, LiveLevels, LiveSession, MediaKey, PhoneTrack};
+
+/// Status of the wired Android phone, if one is attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhoneState {
+    Ready { serial: String, model: String },
+    Unauthorized { serial: String },
+    Offline { serial: String },
+    DebuggingOff,
+}
+
+impl PhoneState {
+    pub fn label(&self) -> &str {
+        match self {
+            PhoneState::Ready { model, .. } => model,
+            PhoneState::Unauthorized { .. } | PhoneState::Offline { .. } | PhoneState::DebuggingOff => "Android phone",
+        }
+    }
+
+    pub fn badge(&self, is_live: bool) -> &'static str {
+        match self {
+            PhoneState::Ready { .. } if is_live => "live",
+            PhoneState::Ready { .. } => "ready",
+            PhoneState::Unauthorized { .. } => "allow on phone",
+            PhoneState::Offline { .. } => "offline",
+            PhoneState::DebuggingOff => "debugging off",
+        }
+    }
+
+    pub fn serial(&self) -> Option<&str> {
+        match self {
+            PhoneState::Ready { serial, .. } => Some(serial),
+            _ => None,
+        }
+    }
+}
+
+/// Messages sent from phone background workers back to `App`.
+pub enum PhoneEvent {
+    State(Option<PhoneState>),
+    Track(PhoneTrack),
+    LiveReady {
+        session: Box<LiveSession>,
+        fd: OwnedFd,
+        levels: LiveLevels,
+    },
+    LiveFailed(String),
+}
+
+/// Manages passive USB/ADB watching and live audio sessions.
+pub struct Phone {
+    addr: Option<SocketAddr>,
+    stop: Arc<AtomicBool>,
+    watcher: Option<JoinHandle<()>>,
+    pub state: Option<PhoneState>,
+    pub track: PhoneTrack,
+    pub levels: Option<LiveLevels>,
+    session: Option<LiveSession>,
+    poll_stop: Option<Arc<AtomicBool>>,
+    poll_thread: Option<JoinHandle<()>>,
+}
+
+impl Phone {
+    /// Start watching for a wired Android phone without spawning `adb` unless
+    /// an ADB server is already listening or `ANDROID_ADB_SERVER_PORT` is set.
+    pub fn start<T: From<PhoneEvent> + Send + 'static>(tx: Sender<T>) -> Self {
+        let addr = adb::server_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = addr.and_then(|addr| {
+            let stop_watch = stop.clone();
+            thread::Builder::new()
+                .name("phone-watch".into())
+                .spawn(move || watch_loop(addr, &stop_watch, tx))
+                .ok()
+        });
+        Phone {
+            addr,
+            stop,
+            watcher,
+            state: None,
+            track: PhoneTrack::default(),
+            levels: None,
+            session: None,
+            poll_stop: None,
+            poll_thread: None,
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Begin live audio capture on a background thread (so the UI never blocks).
+    pub fn begin_live<T: From<PhoneEvent> + Send + 'static>(
+        &self,
+        scrcpy_server: PathBuf,
+        source: AudioSource,
+        tx: Sender<T>,
+    ) -> Result<()> {
+        let Some(serial) = self.state.as_ref().and_then(PhoneState::serial) else {
+            match &self.state {
+                Some(PhoneState::Unauthorized { .. }) => bail!("allow USB debugging on the phone first"),
+                Some(PhoneState::DebuggingOff) => bail!("turn on USB debugging in the phone's developer options"),
+                Some(PhoneState::Offline { .. }) => bail!("phone is offline; reconnect the cable"),
+                _ => bail!("no Android phone connected"),
+            }
+        };
+        let Some(addr) = self.addr else {
+            bail!("ADB is disabled (ANDROID_ADB_SERVER_PORT=0)");
+        };
+        let serial = serial.to_string();
+        thread::Builder::new().name("phone-start".into()).spawn(move || {
+            let start = || -> Result<(LiveSession, OwnedFd, LiveLevels)> {
+                let version = live::detect_scrcpy_version()?;
+                LiveSession::start(addr, &serial, &scrcpy_server, &version, source)
+            };
+            let ev = match start() {
+                Ok((session, fd, levels)) => PhoneEvent::LiveReady {
+                    session: Box::new(session),
+                    fd,
+                    levels,
+                },
+                Err(e) => PhoneEvent::LiveFailed(format!("{e:#}")),
+            };
+            let _ = tx.send(ev.into());
+        })?;
+        Ok(())
+    }
+
+    /// Attach a started live session and launch background track metadata polling.
+    pub fn attach_live<T: From<PhoneEvent> + Send + 'static>(
+        &mut self,
+        session: LiveSession,
+        levels: LiveLevels,
+        tx: Sender<T>,
+    ) {
+        self.stop_live(false);
+        self.session = Some(session);
+        self.levels = Some(levels);
+        if let Some(addr) = self.addr
+            && let Some(serial) = self.state.as_ref().and_then(PhoneState::serial).map(str::to_string)
+        {
+            let poll_stop = Arc::new(AtomicBool::new(false));
+            let stop_ref = poll_stop.clone();
+            self.poll_stop = Some(poll_stop);
+            self.poll_thread = thread::Builder::new()
+                .name("phone-meta".into())
+                .spawn(move || {
+                    while !stop_ref.load(Ordering::Relaxed) {
+                        if let Some(track) = live::query_track(addr, &serial)
+                            && tx.send(PhoneEvent::Track(track).into()).is_err()
+                        {
+                            return;
+                        }
+                        for _ in 0..10 {
+                            if stop_ref.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                })
+                .ok();
+        }
+    }
+
+    /// Stop live playback, optionally pausing the phone first.
+    pub fn stop_live(&mut self, pause_phone: bool) {
+        if let Some(stop) = self.poll_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(t) = self.poll_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(mut session) = self.session.take() {
+            if pause_phone {
+                session.stop_and_pause();
+            } else {
+                drop(session);
+            }
+        }
+        self.levels = None;
+    }
+
+    /// Send a media key to the phone without blocking the UI thread.
+    pub fn dispatch(&self, key: MediaKey) {
+        let Some(addr) = self.addr else {
+            return;
+        };
+        let Some(serial) = self.state.as_ref().and_then(PhoneState::serial).map(str::to_string) else {
+            return;
+        };
+        let _ = thread::Builder::new().name("phone-key".into()).spawn(move || {
+            let _ = live::dispatch(addr, &serial, key);
+        });
+    }
+
+    /// Snapshot recent RMS loudness bars for the live waveform.
+    pub fn waveform_levels(&self, count: usize) -> Vec<f32> {
+        let Some(levels) = &self.levels else {
+            return vec![0.0; count];
+        };
+        let Ok(guard) = levels.lock() else {
+            return vec![0.0; count];
+        };
+        let mut out = vec![0.0; count];
+        let take = guard.len().min(count);
+        let offset = count - take;
+        for (dst, &val) in out[offset..].iter_mut().zip(guard.iter().rev().take(take).rev()) {
+            *dst = val;
+        }
+        out
+    }
+}
+
+impl Drop for Phone {
+    fn drop(&mut self) {
+        self.stop_live(true);
+        self.stop.store(true, Ordering::SeqCst);
+        // Passive watcher thread checks `stop` and exits cleanly without delaying quit.
+        let _ = self.watcher.take();
+    }
+}
+
+fn watch_loop<T: From<PhoneEvent>>(addr: SocketAddr, stop: &AtomicBool, tx: Sender<T>) {
+    let mut last: Option<PhoneState> = None;
+    let mut send = |next: Option<PhoneState>| -> bool {
+        if next != last {
+            last = next.clone();
+            tx.send(PhoneEvent::State(next).into()).is_ok()
+        } else {
+            true
+        }
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut reported = false;
+        let tracked = adb::track_devices(addr, stop, |devices| {
+            reported = true;
+            let next = classify(addr, &devices);
+            let _ = send(next);
+        });
+        if tracked.is_err() && !stop.load(Ordering::Relaxed) {
+            // ADB server not running: check if an Android USB ADB device is present.
+            let next = if adb::usb_adb_present() {
+                Some(PhoneState::DebuggingOff)
+            } else {
+                None
+            };
+            if !send(next) {
+                return;
+            }
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        } else if !reported && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+fn classify(addr: SocketAddr, devices: &[AdbDevice]) -> Option<PhoneState> {
+    let dev = devices
+        .iter()
+        .find(|d| d.state == DeviceState::Device)
+        .or_else(|| devices.first())?;
+    Some(match dev.state {
+        DeviceState::Device => PhoneState::Ready {
+            serial: dev.serial.clone(),
+            model: live::model_name(addr, &dev.serial),
+        },
+        DeviceState::Unauthorized => PhoneState::Unauthorized {
+            serial: dev.serial.clone(),
+        },
+        DeviceState::Offline | DeviceState::Other(_) => PhoneState::Offline {
+            serial: dev.serial.clone(),
+        },
+    })
+}

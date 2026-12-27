@@ -1,6 +1,7 @@
 //! Playback. mpv holds the song that plays and the one after it, so the change
 //! between them has no gap; the order of everything else belongs to the queue.
 
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,6 +162,20 @@ impl Engine {
             ("af", play.filter),
         ];
         self.mpv.load(play.file, Load::Now, &given(options))
+    }
+
+    /// Open a live audio stream from an OS pipe (`fdclose://`), transferring
+    /// descriptor ownership to mpv on success.
+    pub fn open_fd(&self, fd: OwnedFd, filter: Option<&str>) -> Result<EntryId, mpv::Error> {
+        let uri = format!("fdclose://{}", fd.as_raw_fd());
+        let options = [
+            ("af", filter),
+            ("cache", Some("no")),
+            ("demuxer-lavf-o", Some("probesize=32768")),
+        ];
+        let entry = self.mpv.load(Path::new(&uri), Load::Now, &given(options))?;
+        std::mem::forget(fd);
+        Ok(entry)
     }
 
     /// The entry mpv has reached, which its events may still be on their way

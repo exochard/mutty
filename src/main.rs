@@ -20,6 +20,7 @@ mod library;
 mod lyrics;
 mod mpv;
 mod notes;
+mod phone;
 mod playlist;
 mod prompt;
 mod queue;

@@ -15,6 +15,7 @@ use toml::{Table, Value};
 use crate::command::Command;
 use crate::dots::Way;
 use crate::layout::{self, Drawing, Hidden, Pane, Views, form_of};
+use crate::phone::AudioSource;
 use crate::template::Template;
 use crate::tuning::{Headphones, Taste};
 
@@ -219,6 +220,19 @@ impl Tune {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhoneFile {
+    audio_source: String,
+    scrcpy_server: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhoneConfig {
+    pub audio_source: AudioSource,
+    pub scrcpy_server: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub folders: Vec<PathBuf>,
@@ -239,6 +253,7 @@ pub struct Settings {
     pub symbols: Symbols,
     pub audio: Audio,
     pub tuning: Tune,
+    pub phone: PhoneConfig,
     pub keys: Keys,
     /// By the name in the drawing: a pane, or one of its forms.
     panes: BTreeMap<String, PaneStyle>,
@@ -269,6 +284,7 @@ struct File {
     symbols: Symbols,
     audio: Audio,
     tuning: Tune,
+    phone: PhoneFile,
     keys: BTreeMap<String, String>,
 }
 
@@ -748,6 +764,10 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         ensure!(!file.folders.iter().any(String::is_empty), "folders: a name is empty");
         file.folders.iter().map(|f| folder(f)).collect()
     };
+    let phone = PhoneConfig {
+        audio_source: AudioSource::parse(&file.phone.audio_source)?,
+        scrcpy_server: folder(&file.phone.scrcpy_server),
+    };
     Ok(Settings {
         folders,
         mouse: file.mouse,
@@ -762,6 +782,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         symbols: file.symbols,
         audio: file.audio,
         tuning,
+        phone,
         keys,
         panes,
     })

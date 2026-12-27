@@ -152,10 +152,14 @@ impl Term {
         let before = flags(&line);
         let stdio = || Stdio::from(line.try_clone().unwrap());
         command.stdin(stdio()).stdout(stdio()).stderr(stdio());
-        // Nobody listens there, unless a test starts a bus of its own.
+        // Nobody listens there, unless a test starts a bus or fake ADB of its own.
         let has_bus = command.get_envs().any(|(name, _)| name == "DBUS_SESSION_BUS_ADDRESS");
         if !has_bus {
             command.env("DBUS_SESSION_BUS_ADDRESS", bus(&home));
+        }
+        let has_adb = command.get_envs().any(|(name, _)| name == "ANDROID_ADB_SERVER_PORT");
+        if !has_adb {
+            command.env("ANDROID_ADB_SERVER_PORT", "0");
         }
         command
             .env("XDG_CONFIG_HOME", home.join("config"))
@@ -2527,4 +2531,71 @@ fn opt_in_lyrics_stay_hidden_until_toggled_and_read_sidecar_lrc() {
     t.keys("q");
     t.ended();
     let _ = fs::remove_dir_all(lib);
+}
+
+#[test]
+fn wired_phone_appears_in_places_over_fake_adb() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = stop.clone();
+
+    let server = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let read_req = |s: &mut std::net::TcpStream| -> Option<String> {
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).ok()?;
+            let n = usize::from_str_radix(std::str::from_utf8(&len).ok()?, 16).ok()?;
+            let mut buf = vec![0u8; n];
+            s.read_exact(&mut buf).ok()?;
+            String::from_utf8(buf).ok()
+        };
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let stop_conn = stop_srv.clone();
+                    std::thread::spawn(move || {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Some(req) = read_req(&mut s) else { return };
+                        if req == "host:track-devices" {
+                            let _ = s.write_all(b"OKAY");
+                            let body = "R5CRFAKE\tdevice\n";
+                            let _ = s.write_all(format!("{:04X}{body}", body.len()).as_bytes());
+                            let _ = s.flush();
+                            while !stop_conn.load(std::sync::atomic::Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        } else if req == "host:transport:R5CRFAKE" {
+                            let _ = s.write_all(b"OKAY");
+                            if let Some(cmd) = read_req(&mut s)
+                                && cmd.starts_with("exec:getprop ro.product.model")
+                            {
+                                let _ = s.write_all(b"OKAYGalaxy S21\n");
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = home("phone");
+    let mut cmd = Command::new(BIN);
+    cmd.arg(music()).env("ANDROID_ADB_SERVER_PORT", port.to_string());
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.keys("h");
+    t.see("Galaxy S21");
+    t.see("ready");
+    t.keys("q");
+    t.ended();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
 }

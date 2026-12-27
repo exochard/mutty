@@ -1,0 +1,581 @@
+//! Wired Android live audio via scrcpy's `raw_stream` PCM socket, metadata
+//! from `dumpsys`, and remote keys via `cmd media_session dispatch`.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use rustix::pipe::pipe;
+
+use super::adb;
+use crate::text::clean;
+
+const REMOTE_JAR: &str = "/data/local/tmp/mutty-scrcpy.jar";
+const SAMPLE_RATE: u32 = 48_000;
+const CHANNELS: u16 = 2;
+const BITS_PER_SAMPLE: u16 = 16;
+/// 20 ms of 48 kHz stereo s16le = 3840 bytes.
+const CHUNK_BYTES: usize = 3840;
+/// Recent RMS bars retained for the live waveform (~5 seconds at 50 Hz).
+const LEVEL_BARS: usize = 250;
+
+pub type LiveLevels = Arc<Mutex<VecDeque<f32>>>;
+
+/// Which Android audio source scrcpy captures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioSource {
+    /// Captures all device audio and mutes phone speakers (Android 11+).
+    #[default]
+    Output,
+    /// Duplicates app playback while keeping the phone playing aloud (Android 13+).
+    Playback,
+}
+
+impl AudioSource {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "output" => Ok(AudioSource::Output),
+            "playback" => Ok(AudioSource::Playback),
+            other => bail!("phone.audio_source: expected \"output\" or \"playback\", got {other:?}"),
+        }
+    }
+
+    fn scrcpy_args(self) -> (&'static str, &'static str) {
+        match self {
+            AudioSource::Output => ("output", "false"),
+            AudioSource::Playback => ("playback", "true"),
+        }
+    }
+}
+
+/// Safe, fixed set of remote media actions sent to `cmd media_session dispatch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKey {
+    PlayPause,
+    Pause,
+    Next,
+    Previous,
+}
+
+impl MediaKey {
+    fn word(self) -> &'static str {
+        match self {
+            MediaKey::PlayPause => "play-pause",
+            MediaKey::Pause => "pause",
+            MediaKey::Next => "next",
+            MediaKey::Previous => "previous",
+        }
+    }
+}
+
+/// What the phone reports as playing right now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PhoneTrack {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_secs: f64,
+    pub position_secs: f64,
+    pub playing: bool,
+}
+
+/// Streaming 44-byte RIFF/WAV header for 48 kHz stereo signed 16-bit PCM.
+pub fn wav_header_48k_stereo_s16le() -> [u8; 44] {
+    let byte_rate = SAMPLE_RATE * u32::from(CHANNELS) * u32::from(BITS_PER_SAMPLE / 8);
+    let block_align = CHANNELS * (BITS_PER_SAMPLE / 8);
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    h[22..24].copy_from_slice(&CHANNELS.to_le_bytes());
+    h[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    h[32..34].copy_from_slice(&block_align.to_le_bytes());
+    h[34..36].copy_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    h
+}
+
+/// Detect installed scrcpy version (`scrcpy X.Y`) because the server rejects mismatches.
+pub fn detect_scrcpy_version() -> Result<String> {
+    let out = Command::new("scrcpy")
+        .arg("--version")
+        .output()
+        .context("scrcpy is not installed (needed for wired phone live audio)")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_scrcpy_version(&text).context("could not parse scrcpy version")
+}
+
+fn parse_scrcpy_version(text: &str) -> Option<String> {
+    let line = text.lines().next()?.trim();
+    let rest = line.strip_prefix("scrcpy ")?;
+    let ver = rest.split_whitespace().next()?;
+    (!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then(|| ver.to_string())
+}
+
+/// Send a remote media key to the phone.
+pub fn dispatch(addr: SocketAddr, serial: &str, key: MediaKey) -> Result<()> {
+    let _ = adb::exec(addr, serial, &format!("cmd media_session dispatch {}", key.word()))?;
+    Ok(())
+}
+
+/// Read the phone's device model name cleanly.
+pub fn model_name(addr: SocketAddr, serial: &str) -> String {
+    adb::exec(addr, serial, "getprop ro.product.model")
+        .ok()
+        .map(|b| clean(&String::from_utf8_lossy(&b)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Android phone".into())
+}
+
+/// Query current track metadata from `dumpsys media_session` (fast, ~50 ms).
+pub fn query_track(addr: SocketAddr, serial: &str) -> Option<PhoneTrack> {
+    let raw = adb::exec(addr, serial, "dumpsys media_session").ok()?;
+    let mut track = parse_media_session(&String::from_utf8_lossy(&raw))?;
+    if (track.artist.is_empty() || track.album.is_empty() || track.duration_secs <= 0.0)
+        && let Ok(bt_raw) = adb::exec(addr, serial, "dumpsys bluetooth_manager")
+        && let Some(bt) = parse_bluetooth_manager(&String::from_utf8_lossy(&bt_raw))
+    {
+        if track.title.is_empty() {
+            track.title = bt.title;
+        }
+        if track.artist.is_empty() {
+            track.artist = bt.artist;
+        }
+        if track.album.is_empty() {
+            track.album = bt.album;
+        }
+        if track.duration_secs <= 0.0 {
+            track.duration_secs = bt.duration_secs;
+        }
+    }
+    Some(track)
+}
+
+/// Parse untrusted `dumpsys media_session` output for active session state & description.
+pub fn parse_media_session(raw: &str) -> Option<PhoneTrack> {
+    let mut best: Option<PhoneTrack> = None;
+    let mut in_active = false;
+    let mut current = PhoneTrack::default();
+    let mut has_data = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("active=true") {
+            if has_data && best.as_ref().is_none_or(|b| !b.playing && current.playing) {
+                best = Some(current);
+            }
+            in_active = true;
+            current = PhoneTrack::default();
+            has_data = false;
+            continue;
+        }
+        if trimmed.contains("active=false") {
+            if in_active && has_data && best.as_ref().is_none_or(|b| !b.playing && current.playing) {
+                best = Some(std::mem::take(&mut current));
+            }
+            in_active = false;
+            has_data = false;
+            continue;
+        }
+        if !in_active {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("state=PlaybackState {") {
+            if let Some(state_str) = field_between(rest, "state=", ",") {
+                current.playing = state_str.contains("PLAYING") || state_str == "3";
+                has_data = true;
+            }
+            if let Some(pos_str) = field_between(rest, "position=", ",")
+                && let Ok(ms) = pos_str.trim().parse::<i64>()
+                && ms >= 0
+            {
+                current.position_secs = ms as f64 / 1000.0;
+            }
+        } else if let Some(desc) = trimmed.strip_prefix("metadata:")
+            && let Some((_, rest)) = desc.split_once("description=")
+        {
+            let parts: Vec<&str> = rest.split(", ").collect();
+            if let Some(t) = parts.first() {
+                let t = clean(t);
+                if !t.is_empty() && t != "null" {
+                    current.title = t;
+                    has_data = true;
+                }
+            }
+            if let Some(a) = parts.get(1) {
+                let a = clean(a);
+                if !a.is_empty() && a != "null" {
+                    current.artist = a;
+                }
+            }
+            if let Some(al) = parts.get(2) {
+                let al = clean(al);
+                if !al.is_empty() && al != "null" {
+                    current.album = al;
+                }
+            }
+        }
+    }
+    if in_active && has_data && best.as_ref().is_none_or(|b| !b.playing && current.playing) {
+        best = Some(current);
+    }
+    best
+}
+
+/// Parse `dumpsys bluetooth_manager` metadata fields as fallback enrichment.
+pub fn parse_bluetooth_manager(raw: &str) -> Option<PhoneTrack> {
+    let mut track = PhoneTrack::default();
+    let mut found = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed
+            .strip_prefix("Title:")
+            .or_else(|| trimmed.strip_prefix("title="))
+        {
+            let v = clean(v);
+            if !v.is_empty() {
+                track.title = v;
+                found = true;
+            }
+        } else if let Some(v) = trimmed
+            .strip_prefix("Artist:")
+            .or_else(|| trimmed.strip_prefix("artist="))
+        {
+            let v = clean(v);
+            if !v.is_empty() {
+                track.artist = v;
+                found = true;
+            }
+        } else if let Some(v) = trimmed
+            .strip_prefix("Album:")
+            .or_else(|| trimmed.strip_prefix("album="))
+        {
+            let v = clean(v);
+            if !v.is_empty() {
+                track.album = v;
+                found = true;
+            }
+        } else if let Some(v) = trimmed
+            .strip_prefix("Duration:")
+            .or_else(|| trimmed.strip_prefix("duration="))
+            && let Ok(ms) = v.trim().trim_end_matches("ms").trim().parse::<u64>()
+        {
+            track.duration_secs = ms as f64 / 1000.0;
+        }
+    }
+    found.then_some(track)
+}
+
+fn field_between<'a>(text: &'a str, key: &str, end: &str) -> Option<&'a str> {
+    let (_, after) = text.split_once(key)?;
+    Some(after.split(end).next().unwrap_or(after).trim())
+}
+
+/// A running live PCM stream from a wired Android phone into an OS pipe (`OwnedFd`).
+pub struct LiveSession {
+    addr: SocketAddr,
+    serial: String,
+    stop: Arc<AtomicBool>,
+    server_thread: Option<JoinHandle<()>>,
+    pump_thread: Option<JoinHandle<()>>,
+}
+
+impl LiveSession {
+    /// Push scrcpy server, start raw audio capture, and return `(session, read_fd, levels)`.
+    pub fn start(
+        addr: SocketAddr,
+        serial: &str,
+        scrcpy_server_path: &Path,
+        version: &str,
+        source: AudioSource,
+    ) -> Result<(Self, OwnedFd, LiveLevels)> {
+        let jar = fs::read(scrcpy_server_path)
+            .with_context(|| format!("could not read scrcpy server at {}", scrcpy_server_path.display()))?;
+        adb::push_bytes(addr, serial, &jar, REMOTE_JAR, 0o644)?;
+
+        let scid = format!("{:08x}", (RandomState::new().hash_one(0) as u32) & 0x7FFF_FFFF);
+        let (audio_source, audio_dup) = source.scrcpy_args();
+        let cmd = format!(
+            "CLASSPATH={REMOTE_JAR} app_process / com.genymobile.scrcpy.Server {version} \
+             scid={scid} log_level=error raw_stream=true tunnel_forward=true \
+             video=false control=false audio_codec=raw audio_source={audio_source} \
+             audio_dup={audio_dup} cleanup=false"
+        );
+        let server_stream = adb::spawn_exec(addr, serial, &cmd)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server_thread = thread::Builder::new()
+            .name("phone-scrcpy".into())
+            .spawn(move || drain_until_stop(server_stream, &stop_server))?;
+
+        let socket_name = format!("scrcpy_{scid}");
+        let audio_sock = connect_audio_socket(addr, serial, &socket_name, &stop)?;
+        audio_sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+
+        let (read_fd, write_fd) = pipe().context("could not create PCM pipe")?;
+        let levels: LiveLevels = Arc::new(Mutex::new(VecDeque::with_capacity(LEVEL_BARS)));
+        let levels_pump = levels.clone();
+        let stop_pump = stop.clone();
+        let pump_thread = thread::Builder::new()
+            .name("phone-pcm".into())
+            .spawn(move || pump_pcm(audio_sock, write_fd, levels_pump, &stop_pump))?;
+
+        Ok((
+            LiveSession {
+                addr,
+                serial: serial.to_string(),
+                stop,
+                server_thread: Some(server_thread),
+                pump_thread: Some(pump_thread),
+            },
+            read_fd,
+            levels,
+        ))
+    }
+
+    /// Stop the stream, pause the phone first, and remove the temp helper jar.
+    pub fn stop_and_pause(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = dispatch(self.addr, &self.serial, MediaKey::Pause);
+        let _ = adb::exec(self.addr, &self.serial, &format!("rm -f {REMOTE_JAR}"));
+        if let Some(t) = self.pump_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.server_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = adb::exec(self.addr, &self.serial, &format!("rm -f {REMOTE_JAR}"));
+        if let Some(t) = self.pump_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.server_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn connect_audio_socket(addr: SocketAddr, serial: &str, name: &str, stop: &AtomicBool) -> Result<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        if let Ok(sock) = adb::open_abstract(addr, serial, name) {
+            return Ok(sock);
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    bail!("timed out waiting for phone audio socket {name}")
+}
+
+fn drain_until_stop(mut stream: TcpStream, stop: &AtomicBool) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = [0u8; 1024];
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn pump_pcm(mut sock: TcpStream, write_fd: OwnedFd, levels: LiveLevels, stop: &AtomicBool) {
+    let mut writer = fs::File::from(write_fd);
+    if writer.write_all(&wav_header_48k_stereo_s16le()).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    while !stop.load(Ordering::Relaxed) {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let rms = pcm_rms(&buf[..n]);
+                if let Ok(mut guard) = levels.lock() {
+                    if guard.len() >= LEVEL_BARS {
+                        guard.pop_front();
+                    }
+                    guard.push_back(rms);
+                }
+                if writer.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn pcm_rms(bytes: &[u8]) -> f32 {
+    let samples = bytes.len() / 2;
+    if samples == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for pair in bytes.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(*pair) as f64 / 32768.0;
+        sum_sq += s * s;
+    }
+    ((sum_sq / samples as f64).sqrt() as f32 * 2.2).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn read_req(stream: &mut TcpStream) -> String {
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+        let mut buf = vec![0u8; n];
+        stream.read_exact(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn parses_media_session_and_bluetooth_metadata_safely() {
+        let sample = "\
+Sessions Stack - have 2 sessions:
+  com.qobuz.music (userId=0)
+    active=true
+    state=PlaybackState {state=PLAYING(3), position=92500, buffered position=0, speed=1.0}
+    metadata: size=4, description=Culling Voices\u{1b}[31m, TOOL, Fear Inoculum
+  com.other.app (userId=0)
+    active=false
+    state=PlaybackState {state=PAUSED(2), position=0}
+";
+        let track = parse_media_session(sample).unwrap();
+        assert!(track.playing);
+        assert!((track.position_secs - 92.5).abs() < 1e-6);
+        assert_eq!(track.title, "Culling Voices[31m");
+        assert_eq!(track.artist, "TOOL");
+        assert_eq!(track.album, "Fear Inoculum");
+
+        let bt =
+            parse_bluetooth_manager("Title: Pneuma\nArtist: TOOL\nAlbum: Fear Inoculum\nDuration: 713000ms\n").unwrap();
+        assert_eq!(bt.title, "Pneuma");
+        assert!((bt.duration_secs - 713.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_scrcpy_version_and_wav_header() {
+        assert_eq!(
+            parse_scrcpy_version("scrcpy 5.2 <https://github.com/Genymobile/scrcpy>\n"),
+            Some("5.2".into())
+        );
+        let h = wav_header_48k_stereo_s16le();
+        assert_eq!(&h[0..4], b"RIFF");
+        assert_eq!(&h[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(h[24..28].try_into().unwrap()), 48_000);
+    }
+
+    #[test]
+    fn fake_adb_streams_live_pcm_into_wav_pipe_with_rms_levels() {
+        let dir = std::env::temp_dir().join(format!("mutty-phone-live-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_jar = dir.join("scrcpy-server");
+        fs::write(&fake_jar, b"fake-server-jar").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. sync push
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(read_req(&mut s), "host:transport:FAKE1");
+            s.write_all(b"OKAY").unwrap();
+            assert_eq!(read_req(&mut s), "sync:");
+            s.write_all(b"OKAY").unwrap();
+            let mut hdr = [0u8; 8];
+            s.read_exact(&mut hdr).unwrap();
+            let spec_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut spec = vec![0u8; spec_len];
+            s.read_exact(&mut spec).unwrap();
+            loop {
+                let mut cmd = [0u8; 8];
+                s.read_exact(&mut cmd).unwrap();
+                if &cmd[..4] == b"DATA" {
+                    let n = u32::from_le_bytes(cmd[4..8].try_into().unwrap()) as usize;
+                    let mut chunk = vec![0u8; n];
+                    s.read_exact(&mut chunk).unwrap();
+                } else {
+                    break;
+                }
+            }
+            s.write_all(b"OKAY\0\0\0\0").unwrap();
+            drop(s);
+
+            // 2. exec scrcpy server
+            let (mut s_srv, _) = listener.accept().unwrap();
+            assert_eq!(read_req(&mut s_srv), "host:transport:FAKE1");
+            s_srv.write_all(b"OKAY").unwrap();
+            let exec_cmd = read_req(&mut s_srv);
+            assert!(exec_cmd.contains("raw_stream=true"));
+            assert!(exec_cmd.contains("audio_source=output"));
+            s_srv.write_all(b"OKAY").unwrap();
+
+            // 3. localabstract audio stream (send 40 ms of 1 kHz tone)
+            let (mut s_pcm, _) = listener.accept().unwrap();
+            assert_eq!(read_req(&mut s_pcm), "host:transport:FAKE1");
+            s_pcm.write_all(b"OKAY").unwrap();
+            let abs = read_req(&mut s_pcm);
+            assert!(abs.starts_with("localabstract:scrcpy_"));
+            s_pcm.write_all(b"OKAY").unwrap();
+            let mut pcm = Vec::with_capacity(CHUNK_BYTES * 2);
+            for i in 0..(CHUNK_BYTES / 2) {
+                let sample = ((i as f64 * 0.1).sin() * 16000.0) as i16;
+                pcm.extend_from_slice(&sample.to_le_bytes());
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            s_pcm.write_all(&pcm).unwrap();
+            drop(s_pcm);
+
+            // 4. pause + cleanup exec calls on stop_and_pause
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = read_req(&mut s);
+                    let _ = s.write_all(b"OKAY");
+                    let _ = read_req(&mut s);
+                    let _ = s.write_all(b"OKAY");
+                }
+            }
+            drop(s_srv);
+        });
+
+        let (mut session, read_fd, levels) =
+            LiveSession::start(addr, "FAKE1", &fake_jar, "5.2", AudioSource::Output).unwrap();
+        let mut reader = fs::File::from(read_fd);
+        let mut wav = [0u8; 44];
+        reader.read_exact(&mut wav).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+        let mut pcm = vec![0u8; CHUNK_BYTES];
+        reader.read_exact(&mut pcm).unwrap();
+        assert!(levels.lock().unwrap().iter().any(|&v| v > 0.1));
+
+        session.stop_and_pause();
+        let _ = server.join();
+        let _ = fs::remove_dir_all(dir);
+    }
+}

@@ -476,6 +476,13 @@ headphones = ""
 # Percent of the headphone curve to apply, up to 100.
 headphones_strength = 85
 
+# Wired Android phone live audio over ADB (requires USB debugging and scrcpy).
+[phone]
+# "output" captures all audio and mutes phone speakers (Android 11+);
+# "playback" duplicates app playback while keeping the phone aloud (Android 13+).
+audio_source = "output"
+scrcpy_server = "/usr/share/scrcpy/scrcpy-server"
+
 # ── Keys ───────────────────────────────────────────────────────────────────
 # Any key can run any command, the same ones you type after a colon.
 # An empty command switches a key off.

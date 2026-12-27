@@ -100,6 +100,8 @@ pub enum Command {
     Compare,
     Headphones(String),
     Playlist(String),
+    /// Start/toggle wired Android live audio (`false`) or stop it (`true`).
+    Phone(bool),
     Shuffle,
     Repeat,
     Search,
@@ -141,6 +143,8 @@ impl Command {
             Command::Compare => "compare: raw, tuned".into(),
             Command::Headphones(name) => format!("headphones {name}"),
             Command::Playlist(name) => format!("playlist {name}"),
+            Command::Phone(false) => "phone live audio".into(),
+            Command::Phone(true) => "stop phone audio".into(),
             Command::Shuffle => "shuffle".into(),
             Command::Repeat => "repeat all, one, off".into(),
             Command::Add(scope) => of("add to queue", scope),
@@ -221,6 +225,12 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             }),
             spec("lyrics", &["reload"], "fetch lyrics again, skipping cache", |c| {
                 matches!(c, Command::Lyrics(true))
+            }),
+            spec("phone", &[], "wired Android live audio, on or off", |c| {
+                matches!(c, Command::Phone(false))
+            }),
+            spec("phone", &["stop"], "stop wired phone live audio", |c| {
+                matches!(c, Command::Phone(true))
             }),
             spec("next", &[], "the next song", |c| matches!(c, Command::Skip(Step::Next))),
             spec("previous", &[], "start the song again, then the one before", |c| {
@@ -458,6 +468,8 @@ impl FromStr for Command {
             ["compare" | "ab"] => Some(Command::Compare),
             ["headphones" | "hp", ref rest @ ..] if !rest.is_empty() => Some(Command::Headphones(rest.join(" "))),
             ["playlist" | "pl", ref rest @ ..] if !rest.is_empty() => Some(Command::Playlist(rest.join(" "))),
+            ["phone"] => Some(Command::Phone(false)),
+            ["phone", "stop"] => Some(Command::Phone(true)),
             ["shuffle"] => Some(Command::Shuffle),
             ["repeat"] => Some(Command::Repeat),
             ["add", "next", ref of @ ..] => scope(of).map(Command::AddNext),

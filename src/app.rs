@@ -29,6 +29,7 @@ use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
 use crate::lyrics::{self, Lyrics};
 use crate::mpv::EntryId;
 use crate::notes::Notes;
+use crate::phone::{MediaKey, Phone, PhoneEvent};
 use crate::playlist::Playlist;
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
@@ -58,6 +59,8 @@ pub enum Msg {
     Verified(VerifyNews),
     /// Opt-in lyrics for a song arrived.
     Lyrics(PathBuf, Result<(Lyrics, bool), String>),
+    /// Wired Android phone state, metadata, or live stream event.
+    Phone(PhoneEvent),
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -78,7 +81,8 @@ message_from!(
     Engine(EngineEvent),
     Scanned(Scanned),
     Filed(Filed),
-    Desktop(Wish)
+    Desktop(Wish),
+    Phone(PhoneEvent)
 );
 
 /// What the main loop does after an update.
@@ -121,6 +125,8 @@ pub enum Hit {
     Timeline,
     /// A synced lyric line, in milliseconds from the start of the song.
     Lyric(u32),
+    /// The wired Android phone row in Places.
+    Phone,
 }
 
 impl Hit {
@@ -128,7 +134,7 @@ impl Hit {
     fn is_row(self) -> bool {
         !matches!(
             self,
-            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_)
+            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_) | Hit::Phone
         )
     }
 }
@@ -319,6 +325,9 @@ pub struct App {
     pub notes: Vec<Arc<Notes>>,
     /// Opt-in lyrics per song, populated only while the lyrics pane is shown.
     lyrics: HashMap<PathBuf, lyrics::State>,
+    /// Wired Android phone live playback and passive USB/ADB watcher.
+    pub phone: Phone,
+    phone_starting: bool,
     /// The songs the cursor is on, in the records and in the list that has the
     /// keys, and since when.
     resting: Option<([Option<PathBuf>; 2], Instant)>,
@@ -421,6 +430,7 @@ impl App {
         let open = here.clone().map_or(Place::Everywhere, Place::Folder);
         let volume = settings.audio.volume;
         let hidden = settings.hide.clone();
+        let phone = Phone::start(tx.clone());
         let mut app = App {
             settings,
             source,
@@ -460,6 +470,8 @@ impl App {
             analysis: None,
             notes: Vec::new(),
             lyrics: HashMap::new(),
+            phone,
+            phone_starting: false,
             resting: None,
             tab: 0,
             song: None,
@@ -817,6 +829,7 @@ impl App {
                 };
                 self.lyrics.insert(path, state);
             }
+            Msg::Phone(event) => self.on_phone(event),
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -1097,6 +1110,7 @@ impl App {
 
     /// Let no file be left half done. What has not been begun is left alone.
     pub fn finish(&mut self) {
+        self.stop_phone_live(true);
         if let Some(stop) = self.verifying.take() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1402,6 +1416,76 @@ impl App {
                 self.say(format!("Playlist: {label}"));
             }
             None => self.complain(format!("No playlist matching {name:?}")),
+        }
+    }
+
+    fn toggle_phone(&mut self, stop_only: bool) {
+        if self.phone.is_live() || self.phone_starting {
+            self.stop_phone_live(true);
+            let _ = self.engine.stop();
+            self.say("Phone live audio stopped");
+            return;
+        }
+        if stop_only {
+            self.say("Phone live audio is not active");
+            return;
+        }
+        match self.phone.begin_live(
+            self.settings.phone.scrcpy_server.clone(),
+            self.settings.phone.audio_source,
+            self.tx.clone(),
+        ) {
+            Ok(()) => {
+                self.phone_starting = true;
+                self.say("Connecting to wired phone audio…");
+            }
+            Err(e) => self.complain(format!("{e:#}")),
+        }
+    }
+
+    fn stop_phone_live(&mut self, pause_phone: bool) {
+        self.phone_starting = false;
+        if self.phone.is_live() {
+            self.phone.stop_live(pause_phone);
+        }
+    }
+
+    fn on_phone(&mut self, event: PhoneEvent) {
+        match event {
+            PhoneEvent::State(state) => {
+                let was_live = self.phone.is_live();
+                self.phone.state = state;
+                if was_live && self.phone.state.as_ref().and_then(|s| s.serial()).is_none() {
+                    self.stop_phone_live(false);
+                    let _ = self.engine.stop();
+                    self.say("Phone disconnected");
+                }
+            }
+            PhoneEvent::Track(track) => {
+                self.phone.track = track;
+            }
+            PhoneEvent::LiveReady { session, fd, levels } => {
+                self.phone_starting = false;
+                if let Err(e) = self.engine.open_fd(fd, None) {
+                    self.complain(format!("Could not open phone audio stream: {e}"));
+                    return;
+                }
+                let _ = self.engine.pause(false);
+                self.playback.paused = false;
+                self.playback.phase = Phase::Open;
+                self.phone.attach_live(*session, levels, self.tx.clone());
+                let name = self
+                    .phone
+                    .state
+                    .as_ref()
+                    .map(|s| s.label().to_string())
+                    .unwrap_or_else(|| "Phone".into());
+                self.say(format!("Playing live audio from {name}"));
+            }
+            PhoneEvent::LiveFailed(why) => {
+                self.phone_starting = false;
+                self.complain(format!("Phone audio failed: {why}"));
+            }
         }
     }
 
@@ -1733,6 +1817,7 @@ impl App {
     /// Play these songs instead of the list there is.
     pub fn play_songs(&mut self, songs: Vec<Arc<Song>>, start: usize) {
         let Some(song) = songs.get(start) else { return };
+        self.stop_phone_live(true);
         self.catch_up();
         self.keep(self.queue.clone(), self.cut(), song.title.clone());
         self.queue.replace(songs, start);
@@ -2438,6 +2523,10 @@ impl App {
     }
 
     fn pause(&mut self) {
+        if self.phone.is_live() {
+            self.phone.dispatch(MediaKey::PlayPause);
+            return;
+        }
         if self.playback.is_playing() {
             self.hold(!self.playback.paused);
         } else if self.queue.len() > 0 {
@@ -2459,6 +2548,13 @@ impl App {
     }
 
     fn skip(&mut self, step: Step) {
+        if self.phone.is_live() {
+            self.phone.dispatch(match step {
+                Step::Next => MediaKey::Next,
+                Step::Previous => MediaKey::Previous,
+            });
+            return;
+        }
         // Going back first returns to the start of a song that is well under way.
         if step == Step::Previous && self.playback.position() > 3.0 {
             return self.seek(Seek::To(0.0));
@@ -3005,6 +3101,9 @@ impl App {
                 Some((_, Hit::Lyric(ms))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
                     self.seek(Seek::To(f64::from(ms) / 1000.0));
                 }
+                Some((_, Hit::Phone)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.toggle_phone(false);
+                }
                 Some((_, Hit::Tab(tab))) => self.open_view(&ViewChoice::Number(tab + 1)),
                 Some((_, Hit::Cover)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => self.turn_song(),
                 Some((_, hit)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
@@ -3094,7 +3193,9 @@ impl App {
                 Pane::Queue
             }
             Hit::About => Pane::About,
-            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_) => return,
+            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_) | Hit::Phone => {
+                return;
+            }
         };
     }
 
@@ -3140,6 +3241,7 @@ impl App {
             | Command::Compare
             | Command::Headphones(_)
             | Command::Playlist(_)
+            | Command::Phone(_)
             | Command::Shuffle
             | Command::Repeat
             | Command::View(_)
@@ -3206,6 +3308,7 @@ impl App {
             Command::Compare => self.compare(),
             Command::Headphones(spec) => self.set_headphones(spec),
             Command::Playlist(name) => self.open_playlist_by_name(name),
+            Command::Phone(stop_only) => self.toggle_phone(*stop_only),
             Command::Shuffle => {
                 self.alter("shuffle".into(), None, Queue::toggle_shuffle);
                 self.say(if self.queue.shuffled { "Shuffled" } else { "In order" });
