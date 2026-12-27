@@ -1828,6 +1828,122 @@ fn the_open_place_is_open_the_next_time() {
 }
 
 #[test]
+fn volume_and_choices_stay_across_songs_and_restarts() {
+    let home = home("resume-choices");
+    let base = |vol: Option<u32>| {
+        let extra_vol = vol.map_or(String::new(), |v| format!("volume = {v}\n"));
+        format!(
+            "folders = [{:?}]\ntheme = \"terminal\"\nviews = [\"player\", \"plain\"]\n\
+             [view.plain]\nrows = \"1 1fr 1\"\ndraw = \"title-small\\nqueue\\nline\"\n\
+             [pane.title-small]\ntext = \"vol {{volume}} | {{state}} | {{title}}\"\n\
+             [audio]\noutput = \"null\"\n{extra_vol}",
+            music()
+        )
+    };
+    fs::write(home.join("config/mutty/config.toml"), base(None)).unwrap();
+    let mut t = Term::run(home, Command::new(BIN));
+    t.see("vol 80%");
+    t.see("Orchard");
+    // Set volume, play a song, skip to the next: volume stays 42% and `:volume` shows it.
+    t.keys(":volume 42\r");
+    t.see("vol 42%");
+    t.keys("g\r");
+    t.see("Harbour");
+    t.keys("n");
+    t.see("Lantern");
+    t.see("vol 42%");
+    t.keys(":vol");
+    t.see("volume 42");
+    t.keys("\x1b");
+    t.until("closed prompt", |text| !text.contains("how loud"));
+    // Change other user choices: mute, tune, theme, toggle index, switch tab.
+    t.keys("mS");
+    t.see("muted  tuned");
+    t.keys(":theme nord\r");
+    t.until("closed theme prompt", |text| !text.contains("colours:"));
+    t.keys("b");
+    t.keys("]");
+    t.until("second view", |text| !text.contains("2 records"));
+
+    // Exit and reopen: every choice is remembered.
+    let mut t = t.again(&[]);
+    t.see("vol 42%");
+    t.see("paused  muted  tuned");
+    t.until("still on second view", |text| !text.contains("2 records"));
+    // Switch back to first view and check `:volume`, `:theme` and hidden index.
+    t.keys("[");
+    t.see("2 records");
+    t.keys(":vol");
+    t.see("volume 42");
+    t.keys("\x1b");
+    t.until("closed prompt", |text| !text.contains("how loud"));
+    t.keys(":them");
+    t.see("theme nord");
+    t.keys("\x1b");
+    t.until("closed prompt", |text| !text.contains("colours:"));
+    // Index stays hidden when pressing `h`.
+    t.keys("h");
+    assert!(!t.text().contains("Places"));
+
+    // CLI `--theme` overrides for that run without forgetting `:theme nord`.
+    let home = std::mem::take(&mut t.home);
+    t.keys("q");
+    t.ended();
+    drop(t);
+    let mut cmd = Command::new(BIN);
+    cmd.args(["--theme", "paper"]);
+    let mut t = Term::run(home, cmd);
+    t.see("vol 42%");
+    t.keys(":them");
+    t.see("theme paper");
+    t.keys("\x1b");
+    t.until("closed prompt", |text| !text.contains("colours:"));
+    let mut t = t.again(&[]);
+    t.keys(":them");
+    t.see("theme nord");
+    t.keys("\x1b");
+    t.until("closed prompt", |text| !text.contains("colours:"));
+
+    // Opening a single file uses the saved volume without touching the saved queue.
+    let file = music().join("4.opus");
+    let t = t.again(&[&file]);
+    t.see("vol 42%");
+    t.see("Long");
+    let mut t = t.again(&[]);
+    t.see("vol 42%");
+    t.see("Lantern");
+
+    // Live-reloading config.toml: unrelated edits keep `:theme nord`; changing `theme` wins.
+    let with_theme = |theme: &str, vol: Option<u32>| {
+        let extra_vol = vol.map_or(String::new(), |v| format!("volume = {v}\n"));
+        format!(
+            "folders = [{:?}]\ntheme = {theme:?}\nviews = [\"player\", \"plain\"]\n\
+             [view.plain]\nrows = \"1 1fr 1\"\ndraw = \"title-small\\nqueue\\nline\"\n\
+             [pane.title-small]\ntext = \"vol {{volume}} | {{state}} | {{title}}\"\n\
+             [audio]\noutput = \"null\"\n{extra_vol}",
+            music()
+        )
+    };
+    fs::write(t.home.join("config/mutty/config.toml"), with_theme("paper", None)).unwrap();
+    t.see("Settings loaded");
+    t.keys(":them");
+    t.see("theme paper");
+    t.keys("\x1b");
+    t.until("closed prompt", |text| !text.contains("colours:"));
+
+    // Editing `audio.volume` in config.toml while closed overrides the remembered volume,
+    // while untouched settings (tuning, muted) still stay remembered.
+    let home = std::mem::take(&mut t.home);
+    t.keys("q");
+    t.ended();
+    drop(t);
+    fs::write(home.join("config/mutty/config.toml"), base(Some(65))).unwrap();
+    let t = Term::run(home, Command::new(BIN));
+    t.see("vol 65%");
+    t.see("paused  muted  tuned");
+}
+
+#[test]
 fn the_index_opens_beside_the_records_and_can_be_put_away() {
     let mut t = Term::start("index", &[music()]);
     t.see("Orchard");

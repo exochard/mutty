@@ -76,7 +76,7 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
         let line = found(&choice.line, &words)
             .into_iter()
             .map(|(part, is_hit)| Span::styled(part, if is_hit { hit } else { name }))
-            .chain(choice.example.map(|word| Span::styled(word, quiet)));
+            .chain(choice.example.as_deref().map(|word| Span::styled(word, quiet)));
         c.line(text, y, line.collect());
         let key = choice.key.as_deref().unwrap_or_default();
         c.at_right(text, y, key, quiet);

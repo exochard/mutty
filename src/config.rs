@@ -210,6 +210,8 @@ pub struct Settings {
     /// Views and panes that are switched off at the start.
     pub hide: Hidden,
     pub theme: Theme,
+    /// The theme named by the settings file, before `--theme` or `:theme`.
+    pub theme_name: String,
     pub symbols: Symbols,
     pub audio: Audio,
     pub tuning: Tune,
@@ -724,6 +726,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         hide,
         views,
         theme: theme(theme_name.unwrap_or(&file.theme), &file.colors)?,
+        theme_name: file.theme,
         symbols: file.symbols,
         audio: file.audio,
         tuning: file.tuning,
@@ -742,13 +745,17 @@ pub struct Source {
 
 impl Source {
     pub fn load(&self) -> Result<Settings> {
+        self.load_with(self.theme.as_deref())
+    }
+
+    pub fn load_with(&self, theme: Option<&str>) -> Result<Settings> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => bail!("{}: {e}", self.path.display()),
         };
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-        parse(&name, &text, self.theme.as_deref())
+        parse(&name, &text, theme)
     }
 }
 

@@ -9,7 +9,7 @@ pub struct Choice {
     /// As it is typed, up to the word that is still to come.
     pub line: String,
     /// A word that could follow. Without one the command is whole.
-    pub example: Option<&'static str>,
+    pub example: Option<String>,
     pub told: String,
     pub key: Option<String>,
 }
@@ -36,9 +36,14 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
     // Names there are many of show once it is this command that is typed.
     let is_long = takes.len() > 6 && !typed.starts_with(spec.name);
     if spec.takes_any() || is_long {
+        let example = match spec.name {
+            "volume" => Some(format!("{:.0}", app.volume)),
+            "theme" => Some(app.theme_name().to_string()),
+            _ => spec.takes.first().map(|s| (*s).to_string()),
+        };
         return vec![Choice {
             line: format!("{} ", spec.name),
-            example: spec.takes.first().copied(),
+            example,
             told: spec
                 .told
                 .replace("{}", &format!("{} …", takes[..3.min(takes.len())].join(", "))),
@@ -81,9 +86,9 @@ mod tests {
 
     #[test]
     fn what_begins_so_comes_before_what_only_tells_of_it() {
-        let row = |line: &str, example, told: &str| Choice {
+        let row = |line: &str, example: Option<&str>, told: &str| Choice {
             line: line.into(),
-            example,
+            example: example.map(String::from),
             told: told.into(),
             key: None,
         };

@@ -9,7 +9,7 @@ theme = "cover"
 
 mouse = true
 
-# Open with the song, the second and the queue that mutty was closed with, paused.
+# Open as mutty was closed: the song, paused at its second, the queue, volume and switches.
 resume = true
 
 # Media keys, and the player controls in the panel of the desktop.

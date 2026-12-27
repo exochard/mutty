@@ -29,7 +29,7 @@ use crate::mpv::EntryId;
 use crate::notes::Notes;
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
-use crate::resume::{Keeper, Stand};
+use crate::resume::{Chosen, Keeper, Stand};
 use crate::text::clean;
 use crate::tuning::{self, Recipe, Tuning};
 use crate::typed::Typed;
@@ -289,6 +289,8 @@ pub struct App {
     desktop: Option<Desktop>,
     pub volume: f64,
     pub muted: bool,
+    /// A theme chosen with `:theme` (or remembered), apart from `--theme`.
+    chosen_theme: Option<String>,
     pub tuning: Tuning,
     pub analysis: Option<Arc<Analysis>>,
     /// The notes of the song that plays and of the next, while they show.
@@ -424,6 +426,7 @@ impl App {
             desktop: None,
             volume,
             muted: false,
+            chosen_theme: None,
             tuning: Tuning::new(cache_folder().join("tuning")),
             analysis: None,
             notes: Vec::new(),
@@ -444,13 +447,23 @@ impl App {
         };
         app.scan();
         if app.settings.tuning.on {
-            app.tune();
+            app.set_tuning(true);
         }
         app
     }
 
-    /// Go on where the last time ended: with its song, paused, the queue, and
-    /// the place that was open unless mutty was opened on another.
+    /// The theme in use, by name.
+    pub fn theme_name(&self) -> &str {
+        self.source
+            .theme
+            .as_deref()
+            .or(self.chosen_theme.as_deref())
+            .unwrap_or(&self.settings.theme_name)
+    }
+
+    /// Go on where the last time ended: with its song, paused, the queue, the
+    /// place that was open unless mutty was opened on another, and what was
+    /// changed while it ran.
     pub fn resume(&mut self) {
         let keeper = self.keeper.insert(Keeper::new());
         if !self.settings.resume {
@@ -468,7 +481,50 @@ impl App {
             self.browser.go_to_place(place);
         }
         if stand.song != Path::new("") {
-            self.browser.wait_for(stand.song);
+            self.browser.wait_for(stand.song.clone());
+        }
+        self.apply_choices(stand);
+    }
+
+    /// Take over the volume and switches from the last time, without touching
+    /// what was kept for the library.
+    pub fn resume_choices(&mut self) {
+        if self.settings.resume {
+            self.apply_choices(Keeper::new().read_stand());
+        }
+    }
+
+    fn apply_choices(&mut self, stand: Stand) {
+        if let Some(volume) = stand
+            .volume
+            .and_then(|c| c.apply(&self.settings.audio.volume))
+            .filter(|v| v.is_finite())
+        {
+            self.set_volume(volume.clamp(0.0, 100.0));
+        }
+        if stand.muted != self.muted {
+            self.mute();
+        }
+        if let Some(on) = stand.tuning.and_then(|c| c.apply(&self.settings.tuning.on)) {
+            self.set_tuning(on);
+        }
+        if let Some(name) = stand.theme.and_then(|c| c.apply(&self.settings.theme_name)) {
+            if self.source.theme.is_some() {
+                // CLI `--theme` holds for this run; keep the remembered one for later.
+                self.chosen_theme = Some(name);
+            } else if let Ok(loaded) = self.source.load_with(Some(&name)) {
+                self.settings.theme = loaded.theme;
+                self.chosen_theme = Some(name);
+            }
+        }
+        if let Some(hidden) = stand.hidden.and_then(|c| c.apply(&self.settings.hide)) {
+            self.hidden = hidden;
+        }
+        if let Some(first) = self.settings.tabs.first()
+            && let Some(name) = stand.tab.and_then(|c| c.apply(first))
+            && let Some(tab) = self.settings.tabs.iter().position(|t| t == &name)
+        {
+            self.tab = tab;
         }
     }
 
@@ -483,6 +539,10 @@ impl App {
 
     fn stand(&self) -> Stand {
         let place = self.browser.places().get(self.browser.open_place());
+        let theme = self
+            .chosen_theme
+            .as_ref()
+            .and_then(|name| Chosen::new(self.settings.theme_name.clone(), name.clone()));
         Stand {
             secs: Self::standing(&self.queue, &self.playback).1,
             place: match place.map(|row| &row.place) {
@@ -490,6 +550,17 @@ impl App {
                 _ => PathBuf::new(),
             },
             song: self.browser.cursor().map(Path::to_path_buf).unwrap_or_default(),
+            volume: Chosen::new(self.settings.audio.volume, self.volume),
+            muted: self.muted,
+            tuning: Chosen::new(self.settings.tuning.on, self.tuning.is_on),
+            theme,
+            hidden: Chosen::new(self.settings.hide.clone(), self.hidden.clone()),
+            tab: self
+                .settings
+                .tabs
+                .first()
+                .zip(self.settings.tabs.get(self.tab))
+                .and_then(|(first, now)| Chosen::new(first.clone(), now.clone())),
         }
     }
 
@@ -719,10 +790,19 @@ impl App {
         }
         let (is_on, taste) = (self.settings.tuning.on, self.settings.tuning.taste());
         if is_on != before.tuning.on && is_on != self.tuning.is_on {
-            self.tune();
+            self.set_tuning(is_on);
         } else if taste != before.tuning.taste() {
             // Songs are heard again, and go over to the new taste.
             self.follow();
+        }
+        if self.source.theme.is_none() {
+            if self.settings.theme_name != before.theme_name {
+                self.chosen_theme = None;
+            } else if let Some(name) = &self.chosen_theme
+                && let Ok(loaded) = self.source.load_with(Some(name))
+            {
+                self.settings.theme = loaded.theme;
+            }
         }
         if self.settings.hide != before.hide {
             self.hidden.clone_from(&self.settings.hide);
@@ -1230,23 +1310,31 @@ impl App {
         self.check(set);
     }
 
-    fn tune(&mut self) {
-        if !self.tuning.is_on
-            && let Err(e) = tuning::check()
-        {
-            return self.complain(format!("No tuning here: {e:#}"));
+    fn set_tuning(&mut self, on: bool) -> bool {
+        if on == self.tuning.is_on {
+            return true;
         }
-        self.tuning.is_on = !self.tuning.is_on;
+        if on && let Err(e) = tuning::check() {
+            self.complain(format!("No tuning here: {e:#}"));
+            return false;
+        }
+        self.tuning.is_on = on;
         self.tuning.is_raw = false;
         self.even_out();
         self.catch_up();
         self.put_filter();
         self.follow();
-        self.say(if self.tuning.is_on {
-            "Tuned"
-        } else {
-            "The song as it is"
-        });
+        true
+    }
+
+    fn tune(&mut self) {
+        if self.set_tuning(!self.tuning.is_on) {
+            self.say(if self.tuning.is_on {
+                "Tuned"
+            } else {
+                "The song as it is"
+            });
+        }
     }
 
     fn compare(&mut self) {
@@ -2742,16 +2830,14 @@ impl App {
                 }
                 self.marked.clear();
             }
-            Command::Theme(name) => {
-                let before = self.source.theme.replace(name.clone());
-                match self.source.load() {
-                    Ok(settings) => self.settings.theme = settings.theme,
-                    Err(e) => {
-                        self.source.theme = before;
-                        self.complain(format!("{e:#}"));
-                    }
+            Command::Theme(name) => match self.source.load_with(Some(name)) {
+                Ok(settings) => {
+                    self.settings.theme = settings.theme;
+                    self.source.theme = None;
+                    self.chosen_theme = (name != &self.settings.theme_name).then(|| name.clone());
                 }
-            }
+                Err(e) => self.complain(format!("{e:#}")),
+            },
             Command::Rescan if self.reading.is_empty() => {
                 self.say("Reading the music folders again");
                 self.scan();

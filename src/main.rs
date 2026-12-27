@@ -211,6 +211,7 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     if start.files.is_empty() {
         app.resume();
     } else {
+        app.resume_choices();
         app.play_songs(start.files.iter().map(|f| library::read_alone(f).into()).collect(), 0);
     }
     let shown = show(&mut app, screen, &session, &rx);
