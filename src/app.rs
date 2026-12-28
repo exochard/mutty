@@ -2206,7 +2206,11 @@ impl App {
         }
         let songs = |songs: Range<usize>| songs.filter_map(|i| self.browser.song(i).cloned()).collect();
         match self.focus {
-            _ if self.browser.search.is_some() => (self.here().into_iter().collect(), false),
+            _ if self.browser.search.is_some() => match self.here() {
+                // The row of an artist is about all of theirs.
+                Some(song) if self.browser.is_on_artist() => (self.browser.alike(&song, Scope::Artist), true),
+                song => (song.into_iter().collect(), false),
+            },
             Pane::Index if self.index_row == IndexRow::Place => (self.browser.songs().cloned().collect(), true),
             Pane::Index => (songs(self.browser.open_songs()), true),
             Pane::Queue => {

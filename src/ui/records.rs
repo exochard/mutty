@@ -428,12 +428,22 @@ impl Record<'_> {
             let style = if is_loud { bold(style) } else { style };
             let told = match field {
                 // Marks are for what is done next, so they go before the rest.
-                Field::Mark if plays && !self.marks.is_marked(song) => self.app.sign().to_string(),
-                Field::Mark if show_suspect => "!".to_string(),
-                Field::Mark if note.is_none() && self.app.browser.listening.favorite(&song.path) => {
-                    self.app.settings.symbols.favorite.clone()
+                // The heart stays beside what else there is to say.
+                Field::Mark => {
+                    let next = match plays && !self.marks.is_marked(song) {
+                        _ if show_suspect => "!".to_string(),
+                        true => self.app.sign().to_string(),
+                        false => note.clone().unwrap_or_default(),
+                    };
+                    match self.app.browser.listening.favorite(&song.path) {
+                        // There are three cells for both.
+                        true if width(&next) > 2 => {
+                            format!("{}{}", self.app.settings.symbols.favorite, next.trim_start_matches('+'))
+                        }
+                        true => format!("{}{next}", self.app.settings.symbols.favorite),
+                        false => next,
+                    }
                 }
-                Field::Mark => note.clone().unwrap_or_default(),
                 Field::No if self.playlist.is_some() => (at - self.songs.start + 1).to_string(),
                 field => fact(*field, song),
             };
@@ -458,10 +468,13 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         width: text.width + 2,
     };
     let starting = search.text().trim().is_empty();
-    let count = if starting {
-        String::new()
-    } else {
-        counted(search.found.len(), "song")
+    let songs = counted(search.found.len() - search.artists.len(), "song");
+    let count = match search.artists.len() {
+        _ if starting => String::new(),
+        0 => songs,
+        // The artists stand in the list anyway, and what is typed needs room.
+        _ if area.width < 60 => songs,
+        artists => format!("{}  ·  {songs}", counted(artists, "artist")),
     };
     let list = match &app.typing {
         Some((Typing::Search, typed)) => asked(c, area, "/", typed, count),
@@ -477,7 +490,9 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             .map(|row| row.label.as_str())
             .unwrap_or("library");
         let message = if starting {
-            format!("Search {label}  ·  {}", counted(app.browser.songs().len(), "song"))
+            let artists = counted(app.browser.artists(), "artist");
+            let songs = counted(app.browser.songs().len(), "song");
+            format!("Search {label}  ·  {artists}  ·  {songs}")
         } else if app.reading.is_empty() {
             format!("No matches in {label}")
         } else {
@@ -499,6 +514,33 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         if is_here {
             c.cursor(ground, y, 1, text.x);
         }
+        let accent = c.colors.accent(c.colors.now);
+        let mark = |style: Style| match is_here {
+            true => style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            false => bold(style.fg(accent)),
+        };
+        if let Some(&(records, songs)) = search.artists.get(row) {
+            let size = format!("{}  ·  {}", counted(records, "record"), counted(songs, "song"));
+            let taken = width(&song.album_artist) + width(&size) + usize::from(PAD);
+            let size = if taken > usize::from(text.width) {
+                String::new()
+            } else {
+                size
+            };
+            let style = match is_here {
+                true => cursor,
+                false => bold(c.colors.bright),
+            };
+            let name = fit(
+                &song.album_artist,
+                text.width.saturating_sub(width(&size) as u16 + PAD).into(),
+            );
+            c.line(text, y, marked(&name, &words, style, mark(style)));
+            c.at_right(text, y, &size, if is_here { cursor } else { c.colors.quiet });
+            c.hit(ground, y, 1, Hit::Found(row));
+            y += 1;
+            continue;
+        }
         for (field, column) in &columns {
             let style = match field {
                 _ if is_here => cursor,
@@ -509,10 +551,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             if field.is_number() {
                 c.told(*column, y, *field, &told, style);
             } else {
-                let mark = match is_here {
-                    true => style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                    false => bold(style.fg(c.colors.accent(c.colors.now))),
-                };
+                let mark = mark(style);
                 let told = fit(&told, column.width.into());
                 c.line(*column, y, marked(&told, &words, style, mark));
             }

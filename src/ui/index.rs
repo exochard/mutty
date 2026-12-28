@@ -158,7 +158,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         c.rule(area, y, vec![title], count);
     }
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
-    let rows = rows(app, height);
+    let rows = rows(app);
     let shown = window(&rows, open, height);
     for row in &rows[shown] {
         y += 1;
@@ -166,7 +166,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             Row::Blank => {}
             Row::Owner(i) => {
                 if let Some(song) = app.browser.song(records[*i].start) {
-                    c.text(at.within(PAD, PAD), y, &song.album_artist, c.colors.quiet);
+                    c.text(at.within(PAD, PAD), y, &song.album_artist, bold(c.colors.bright));
                 }
             }
             Row::Record(i) => {
@@ -246,8 +246,8 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32)
     c.hit(at, y, 1, Hit::Record(i));
 }
 
-/// Every record under its artist, with free rows between them if there is room.
-fn rows(app: &App, height: usize) -> Vec<Row> {
+/// Every record under its artist, with a free row before the next one.
+fn rows(app: &App) -> Vec<Row> {
     let mut rows = Vec::new();
     for (i, songs) in app.browser.records().iter().enumerate() {
         if app.browser.starts_artist(songs.start) {
@@ -255,9 +255,6 @@ fn rows(app: &App, height: usize) -> Vec<Row> {
             rows.push(Row::Owner(i));
         }
         rows.push(Row::Record(i));
-    }
-    if rows.len() > height {
-        rows.retain(|row| !matches!(row, Row::Blank));
     }
     rows
 }

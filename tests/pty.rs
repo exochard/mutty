@@ -2860,6 +2860,7 @@ fn favorites_follow_folders_out_of_the_library_and_back_in() {
     t.keys("g*F");
     t.see("Favorites");
     t.see("1 song");
+    t.see("❤");
     folders(&other);
     t.see("No favorites yet");
     folders(&lib);

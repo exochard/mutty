@@ -18,6 +18,7 @@ pub enum Slot {
     Volume,
     Shuffle,
     Repeat,
+    Favorite,
     Number,
 }
 

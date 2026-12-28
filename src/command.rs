@@ -335,7 +335,7 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
     (
         "Finding",
         &[
-            spec("search", &[], "find songs by any word", |c| {
+            spec("search", &[], "find artists, and songs by any word", |c| {
                 matches!(c, Command::Search)
             }),
             spec("favorite", &[], "add to favorites or remove", |c| {

@@ -161,6 +161,8 @@ pub struct Listed {
     /// Title, artists and album, folded.
     haystack: String,
     owner: String,
+    /// Whose it is, folded and with any article, for a search.
+    artist: String,
     record: String,
 }
 
@@ -172,6 +174,7 @@ impl Listed {
                 song.title, song.artist, song.album_artist, song.album
             )),
             owner: song.owner(),
+            artist: fold(&song.album_artist),
             record: fold(&song.album),
             song,
         }
@@ -179,6 +182,22 @@ impl Listed {
 
     pub fn same_owner(&self, other: &Listed) -> bool {
         self.owner == other.owner
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn record(&self) -> &str {
+        &self.record
+    }
+
+    /// Whether every folded word begins a word of whose it is.
+    pub fn is_by(&self, words: &[String]) -> bool {
+        let begins = |at: usize| !self.artist[..at].ends_with(char::is_alphanumeric);
+        words
+            .iter()
+            .all(|word| self.artist.match_indices(word.as_str()).any(|(at, _)| begins(at)))
     }
 
     pub fn same_record(&self, other: &Listed) -> bool {

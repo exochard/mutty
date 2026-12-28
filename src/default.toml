@@ -369,7 +369,7 @@ draw = """
 #   Text between two fields shows while both have something to tell. The wave has
 #   one line, of plain letters.
 #   Fields: title artist album year format state elapsed length left volume
-#   shuffle repeat number
+#   shuffle repeat number favorite (the heart, while the song has one)
 # columns: no mark title artist album year date genre format kbps khz size time
 #   file, with a size as in a view. mark shows what plays, what was added to the
 #   queue and what is marked. While a title has too little room, those that
@@ -393,16 +393,16 @@ text = "4x *{title}* | 4x ~{elapsed}~"
 text = "4x ~{elapsed}~ | ~{length}~"
 
 [pane.title-by]
-text = "*^{artist}^*  {year}  {album}"
+text = "^{favorite}^  *^{artist}^*  {year}  {album}"
 
 [pane.title-state]
 text = "| ~{shuffle}  {repeat}~  *{state}*"
 
 [pane.title-info]
-text = "*^{artist}^*  {year}  {album} | ~{format}  {volume}  {shuffle}  {repeat}~  *{state}*  ~{length}~"
+text = "^{favorite}^  *^{artist}^*  {year}  {album} | ~{format}  {volume}  {shuffle}  {repeat}~  *{state}*  ~{length}~"
 
 [pane.title-by-small]
-text = "*^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*  ~{length}~"
+text = "^{favorite}^  *^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*  ~{length}~"
 
 # In the line above the wave, or in one row without lines at both of its ends.
 [pane.wave]
@@ -470,7 +470,7 @@ columns = "title:3fr artist:2fr"
 playing = "▶"
 paused = "⏸"
 marked = "●"
-favorite = "★"
+favorite = "❤"
 record = "■"
 line = "━"
 shuffle = "shuffle"

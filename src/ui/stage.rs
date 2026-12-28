@@ -106,6 +106,9 @@ fn slot(app: &App, slot: Slot) -> String {
         Slot::Left => song.map(|_| clock(app.length() - p.position())),
         Slot::Volume => Some(format!("{:.0}%", app.volume)),
         Slot::Shuffle => app.queue.shuffled.then(|| app.settings.symbols.shuffle.clone()),
+        Slot::Favorite => song
+            .filter(|s| app.browser.listening.favorite(&s.path))
+            .map(|_| app.settings.symbols.favorite.clone()),
         Slot::Repeat => match app.queue.repeat {
             Repeat::Off => None,
             Repeat::All => Some(app.settings.symbols.repeat.clone()),

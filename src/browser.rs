@@ -114,8 +114,11 @@ fn place_rows(places: Vec<Place>, playlists: &HashMap<PathBuf, Playlist>) -> Vec
 #[derive(Default)]
 pub struct Search {
     text: String,
-    /// Songs of the open place, counted from its first.
+    /// Songs of the open place, counted from its first. Those in front stand
+    /// for an artist each, by their first song there.
     pub found: Vec<usize>,
+    /// How many records and songs each of those artists has there.
+    pub artists: Vec<(usize, usize)>,
     pub at: usize,
 }
 
@@ -447,7 +450,18 @@ impl Browser {
             let mut search = self.search_for(&before.text);
             let is_kept = |at: &usize| self.song(*at).map(|song| &song.path) == found.as_ref();
             let there = || before.at.min(search.found.len().saturating_sub(1));
-            search.at = search.found.iter().position(is_kept).unwrap_or_else(there);
+            // An artist stays one even when another song stands for it now, and
+            // a song does not turn into its artist.
+            let artists = search.artists.len();
+            let kept = if before.at < before.artists.len() {
+                let owner = |at: usize| self.library.0[self.shown[at]].owner();
+                let theirs = found.as_ref().and_then(|song| self.place_of(song)).map(owner);
+                search.found[..artists].iter().position(|&at| Some(owner(at)) == theirs)
+            } else {
+                let songs = search.found[artists..].iter().position(is_kept);
+                songs.map(|at| artists + at)
+            };
+            search.at = kept.unwrap_or_else(there);
             self.search = Some(search);
         }
     }
@@ -499,6 +513,21 @@ impl Browser {
 
     pub fn starts_artist(&self, row: usize) -> bool {
         row == 0 || !self.library.0[self.shown[row]].same_owner(&self.library.0[self.shown[row - 1]])
+    }
+
+    /// Whether the cursor of a search is on an artist.
+    pub fn is_on_artist(&self) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.at < search.artists.len())
+    }
+
+    pub fn artists(&self) -> usize {
+        let owners = self
+            .records
+            .iter()
+            .map(|songs| self.library.0[self.shown[songs.start]].owner());
+        owners.collect::<HashSet<_>>().len()
     }
 
     /// Also works in a playlist, where adjacent songs may belong to different
@@ -575,7 +604,12 @@ impl Browser {
         {
             search.text = text.to_owned();
             let words = search.words();
-            search.found.retain(|&i| self.library.0[self.shown[i]].matches(&words));
+            // An artist can be written in two ways, so they are looked up
+            // again. Songs only ever drop out.
+            let mut songs = search.found.split_off(search.artists.len());
+            songs.retain(|&i| self.library.0[self.shown[i]].matches(&words));
+            (search.found, search.artists) = artists_in(&self.library, &self.shown, &words);
+            search.found.append(&mut songs);
             search.at = 0;
             return;
         }
@@ -590,10 +624,33 @@ impl Browser {
         let words = search.words();
         if !words.is_empty() {
             let all = 0..self.shown.len();
-            search.found = all.filter(|&i| self.library.0[self.shown[i]].matches(&words)).collect();
+            (search.found, search.artists) = artists_in(&self.library, &self.shown, &words);
+            let has = |&i: &usize| self.library.0[self.shown[i]].matches(&words);
+            search.found.extend(all.filter(has));
         }
         search
     }
+}
+
+/// The first song of each artist whose name has these words, and how much each
+/// has.
+fn artists_in(library: &Library, shown: &[usize], words: &[String]) -> (Vec<usize>, Vec<(usize, usize)>) {
+    // In a playlist an artist and a record can come up more than once.
+    let mut all: HashMap<&str, (Option<usize>, HashSet<&str>, usize)> = HashMap::new();
+    for (i, &at) in shown.iter().enumerate() {
+        let song = &library.0[at];
+        let (first, records, songs) = all.entry(song.owner()).or_default();
+        if first.is_none() && song.is_by(words) {
+            *first = Some(i);
+        }
+        records.insert(song.record());
+        *songs += 1;
+    }
+    let found = all.into_values();
+    let found = found.filter_map(|(first, records, songs)| Some((first?, (records.len(), songs))));
+    let mut found: Vec<_> = found.collect();
+    found.sort_unstable();
+    found.into_iter().unzip()
 }
 
 #[cfg(test)]
@@ -774,6 +831,29 @@ mod tests {
         // Nothing to look for is nothing found.
         b.look_for(" ");
         assert!(b.search.as_ref().unwrap().found.is_empty() && b.songs().len() == 2);
+    }
+
+    #[test]
+    fn a_search_finds_artists_before_songs() {
+        let mut b = browser(&[
+            ("a", "Antique", "one"),
+            ("a", "The Queen", "two"),
+            ("a", "The Queen", "three"),
+            ("a", "Queens of Noise", "four"),
+        ]);
+        let found = |b: &Browser| {
+            let search = b.search.as_ref().unwrap();
+            (search.artists.len(), search.found.clone())
+        };
+        // Only a name that has a word beginning so, each once.
+        b.look_for("que");
+        assert_eq!(found(&b), (2, vec![1, 3, 0, 1, 2, 3]));
+        assert_eq!(b.search.as_ref().unwrap().artists, [(2, 2), (1, 1)]);
+        b.look_for("queens");
+        assert_eq!(found(&b), (1, vec![3, 3]));
+        b.look_for("the queen");
+        assert_eq!(found(&b), (1, vec![1, 1, 2]));
+        assert_eq!(b.artists(), 3);
     }
 
     #[test]

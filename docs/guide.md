@@ -13,7 +13,7 @@
 | `h`&nbsp;`l` | move to a neighbouring list |
 | `Alt-h`&nbsp;`Alt-j`&nbsp;`Alt-k`&nbsp;`Alt-l` | move to the pane on the left, below, above or on the right |
 | `Tab`&nbsp;`Shift-Tab` | cycle through the lists |
-| `/` | search as you type; `Enter` goes to the song, `Esc` goes back |
+| `/` | search artists and songs as you type; `Enter` goes there, `Esc` goes back |
 | `{`&nbsp;`}` | previous or next album |
 | `(`&nbsp;`)` | previous or next artist |
 | `Ctrl-Home`&nbsp;`Ctrl-End` | first or last row |
@@ -66,7 +66,7 @@ Added songs play after the current one, in the order added, and stay queued when
 
 ### Library
 
-`*` marks a song, a record or your marked songs as favorites. `:favorites`, `:history`, `:recent` and `:added` are also listed under Places. History shows every play, Recent shows each song once, and Added is newest first. They remember local files while their folders are away.
+`*` gives a song, a record or your marked songs a heart and lists them under Favorites; press it again to take the heart back. `:favorites`, `:history`, `:recent` and `:added` are also listed under Places. History shows every play, Recent shows each song once, and Added is newest first. They remember local files while their folders are away.
 
 ### Playlists
 
