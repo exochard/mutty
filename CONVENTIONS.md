@@ -29,7 +29,7 @@ A fake terminal does not tell how a screen looks. After a visible change, look a
 
 ### Wired Android tests
 
-These interactive tests play through the desktop speakers. Follow the [Android setup](README.md#android-over-usb), including scrcpy. Connect one authorised USB phone on the default ADB port and start a playlist on it. Put a song in shared storage to exercise file playback too.
+These interactive tests play through the desktop speakers. Follow the [Android setup](docs/guide.md#android-over-usb), including scrcpy. Connect one authorised USB phone on the default ADB port and start a playlist on it. Put a song in shared storage to exercise file playback too.
 
 Use a PulseAudio server or PipeWire's PulseAudio service with `parec` available. Lower the desktop volume and silence other apps first. The timer listens to the default output monitor, so a notification can count as the start of a song.
 
