@@ -70,6 +70,8 @@ mutty FILE...         play these files
   --themes            list the themes
   --settings          print the built-in settings, to copy from
   --check             test the terminal, libmpv and the settings
+  --compare FROM..TO FILE DIR
+                      write a blind, volume-matched A/B pair (times in seconds)
   --verify            check albums against official release track lengths
   -h, --help
   -V, --version";
@@ -80,6 +82,7 @@ struct Args {
     theme: Option<String>,
     check: bool,
     verify: bool,
+    compare: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -88,6 +91,20 @@ fn main() -> Result<()> {
         path: config::path(),
         theme: args.theme,
     };
+    if let Some(range) = args.compare {
+        let [file, out] = args.paths.as_slice() else {
+            bail!("Use --compare FROM..TO FILE NEW_DIRECTORY");
+        };
+        if args.check || args.verify {
+            bail!("Run --compare separately from --check and --verify");
+        }
+        return tell(&tuning::compare::render(
+            file,
+            out,
+            &range,
+            &source.load()?.tuning.taste(),
+        )?);
+    }
     if args.check {
         return check(&source);
     }
@@ -108,6 +125,10 @@ fn parse_args() -> Result<Option<Args>> {
             Short('V') | Long("version") => tell(concat!("mutty ", env!("CARGO_PKG_VERSION")))?,
             Long("themes") => tell(&config::theme_names().join("\n"))?,
             Long("settings") => tell(config::DEFAULT.trim_end())?,
+            Long("compare") => {
+                args.compare = Some(parser.value()?.string()?);
+                continue;
+            }
             Long("check") => {
                 args.check = true;
                 continue;

@@ -781,6 +781,11 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// Delay shared by the dry and processed paths, in stereo frames.
+    pub fn latency(&self) -> usize {
+        self.bare.held.len() + self.limiter.delay.held.len()
+    }
+
     /// Milliseconds the sound waits, so that a lift is there when its strike is.
     const AHEAD: usize = 4;
 
@@ -1191,6 +1196,7 @@ mod tests {
                 r_at = Some(i);
             }
         }
+        assert_eq!(l_at, Some(100 + chain.latency()));
         let delay = r_at.unwrap() - l_at.unwrap();
         // ~220 us at 48 kHz is ~10-11 samples of genuine ITD delay.
         assert!((8..=16).contains(&delay), "ITD delay = {delay} samples");

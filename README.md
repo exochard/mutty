@@ -90,6 +90,8 @@ The default `audio_source = "output"` captures device audio and silences the pho
 
 **The sound.** mutty leaves it alone until you press `S`. Then it hears each song once in the background and runs a two-stage chain: first a headphone-agnostic musical refinement (intent-preserving spectral balance, zero-zipper dynamic unmasking, transient punch and peak-safe sustain contrast, delayed crossfeed and Mid/Side stereo space), then optional headphone calibration (`[tuning] headphones`). Quiet songs come up to the loudness of streaming while louder ones stay close to their level with closed-loop equal-loudness matching. `c` switches to the song as it is, at the same loudness, so your ears can judge. It cannot bring back what MP3 or Opus left out, and plays surround sound in stereo. `[tuning]` in the settings controls strength, bass, treble, and headphone profiles.
 
+**Compare by ear.** `mutty --compare 30..42 song.flac trial` writes two copies of the same twelve seconds at matched loudness to a new folder. One has your tuning. Play `A.wav` and `B.wav` with tuning off, then open `key.txt` to see which was which. See the [listening notes and measurements](docs/listening.md).
+
 **The mouse.** Click to choose, double-click to play, right-click for the menu. Click the wave to seek, or the cover to give the song the whole screen.
 
 **Where you left off.** mutty reopens with your queue and the song paused at the same second. Each folder and playlist remembers the row you selected and how far you scrolled. The queue keeps its own cursor. If you picked a lyric line, you can return to it too. Set `resume = false` to start fresh.

@@ -24,6 +24,7 @@ use crate::engine;
 use crate::library::{Song, pack, read_kept, write_whole};
 use crate::mpv::{EndReason, Event, Load};
 
+pub mod compare;
 mod headphones;
 mod measure;
 

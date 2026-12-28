@@ -366,6 +366,64 @@ fn songs_of_every_kind_follow_each_other() {
 }
 
 #[test]
+fn blind_comparison_writes_aligned_level_matched_audio_and_preserves_prior_trials() {
+    let dir = home("blind");
+    let trial = dir.join("trial");
+    let run = |range: &str| {
+        Command::new(BIN)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .args(["--compare", range])
+            .arg(music().join("2.flac"))
+            .arg(&trial)
+            .output()
+            .unwrap()
+    };
+    assert!(!run("2..1").status.success());
+    assert!(!run("NaN..1").status.success());
+    assert!(!run("3..4").status.success());
+    assert!(!trial.exists());
+    let done = run("0..1");
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let levels = ["A.wav", "B.wav"].map(|file| {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(trial.join(file))
+            .args(["-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 48000 * 8);
+        let meter = Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i"])
+            .arg(trial.join(file))
+            .args(["-af", "ebur128", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(meter.status.success());
+        String::from_utf8_lossy(&meter.stderr)
+            .lines()
+            .rev()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("I:")?
+                    .trim()
+                    .strip_suffix(" LUFS")?
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap()
+    });
+    assert!(
+        levels[0].is_finite() && (levels[0] - levels[1]).abs() <= 0.101,
+        "{levels:?}"
+    );
+    let key = fs::read_to_string(trial.join("key.txt")).unwrap();
+    assert!(key.contains("raw") && key.contains("tuned"));
+    assert!(!run("0..1").status.success());
+    assert_eq!(fs::read_to_string(trial.join("key.txt")).unwrap(), key);
+}
+
+#[test]
 fn whoever_reads_the_settings_may_stop_early() {
     for option in ["--settings", "--themes", "--help", "--check"] {
         let (reader, writer) = std::io::pipe().unwrap();
