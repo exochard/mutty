@@ -1,6 +1,9 @@
 //! The player in a fake terminal: keys and clicks go in, the screen is read
 //! back. Songs are made by ffmpeg, and sound goes to mpv's null output, which
-//! takes as long as the real thing.
+//! takes as long as the real thing. The ignored wired tests use desktop audio.
+
+#[path = "pty/wired.rs"]
+mod wired;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -3383,9 +3386,10 @@ mod phone {
                         _ => {
                             assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "held");
                             t.see("0:01 / 1:00");
-                            gate.store(true, Ordering::Release);
                             t.keys(":seek 75%\r");
-                            t.see("0:45 / 1:00")
+                            t.see("0:45 / 1:00");
+                            gate.store(true, Ordering::Release);
+                            t.see("0:46 / 1:00")
                         }
                     }
                 }
@@ -3490,6 +3494,8 @@ mod phone {
                     swap.store(false, Ordering::SeqCst);
                     t.keys(":focus places\r");
                     t.see("DeviceAlpha");
+                    super::wired::indexed(&t, 1);
+                    super::wired::local(&t);
                     t.keys(":phone\r");
                     assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "socket");
                     t.see("RemoteFixture");
