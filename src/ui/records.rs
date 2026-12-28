@@ -112,8 +112,12 @@ impl Page {
             counted(app.browser.records().len(), "record")
         };
         let name = place.map(|row| row.label.clone()).unwrap_or_default();
-        let name = called(c, app, Pane::Records, name);
-        let area = c.heading(spot.area, vec![name], vec![Span::styled(count, c.colors.quiet)]);
+        let title = if playlist.is_some() { "Playlist" } else { &style.title };
+        let heading = vec![
+            called(c, app, Pane::Records, title.into()),
+            Span::styled(format!("  {name}"), c.colors.text),
+        ];
+        let area = c.heading(spot.area, heading, vec![Span::styled(count, c.colors.quiet)]);
         c.clip = area;
         let shape = Shape::of(app, style);
         let records = app.browser.records();

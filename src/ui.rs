@@ -187,8 +187,15 @@ fn bold(style: impl Into<Style>) -> Style {
 
 /// What a list is called in the line above it, brightest where the cursor is.
 fn called(c: &Canvas, app: &App, list: Pane, name: String) -> Span<'static> {
-    let has_cursor = app.focus == list && app.help.is_none();
-    Span::styled(name, bold(if has_cursor { c.colors.bright } else { c.colors.text }))
+    heading_name(c, app.focus == list && app.help.is_none(), name)
+}
+
+fn heading_name(c: &Canvas, active: bool, name: String) -> Span<'static> {
+    if active && !name.is_empty() {
+        Span::styled(format!(" {name} "), bold(c.colors.cursor()))
+    } else {
+        Span::styled(name, bold(c.colors.text))
+    }
 }
 
 /// The lists that something else can take the place of, the best for it first:
@@ -211,7 +218,7 @@ fn stands_in(app: &App) -> Option<Rect> {
 /// What is typed above the list that goes with it, with the cursor behind it.
 /// Tells what is left of the area.
 fn asked(c: &mut Canvas, area: Rect, sign: &'static str, typed: &Typed, count: String) -> Rect {
-    let (shown, before) = typed.seen(room_to_type(area));
+    let (shown, before) = typed.seen(room_to_type(area, &count));
     let list = looked_for(c, area, sign, shown, count);
     let after = area.x + canvas::PAD + 1 + before as u16;
     let y = if c.is_framed { area.y.saturating_sub(1) } else { area.y };
@@ -221,7 +228,7 @@ fn asked(c: &mut Canvas, area: Rect, sign: &'static str, typed: &Typed, count: S
 
 /// The same once nothing is typed any more.
 fn looked_for(c: &mut Canvas, area: Rect, sign: &'static str, text: &str, count: String) -> Rect {
-    let shown = fit(text, room_to_type(area));
+    let shown = fit(text, room_to_type(area, &count));
     let words = vec![
         Span::styled(sign, c.colors.quiet),
         Span::styled(shown, bold(c.colors.bright)),
@@ -232,8 +239,8 @@ fn looked_for(c: &mut Canvas, area: Rect, sign: &'static str, text: &str, count:
 }
 
 /// Cells for what is typed beside the count.
-fn room_to_type(area: Rect) -> usize {
-    usize::from(area.width).saturating_sub(18)
+fn room_to_type(area: Rect, count: &str) -> usize {
+    usize::from(area.width).saturating_sub((width(count) + 8).max(18))
 }
 
 /// How many rows a list needs where it can have so many. Without lines around it
@@ -399,7 +406,8 @@ impl Screen {
         let instead = instead.or(commands.as_ref().map(|(area, _)| *area));
         let mut keys = keys;
         // Without any song there is one thing to say, and nothing to list.
-        let nothing = app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty();
+        let nothing =
+            app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty() && app.phone.state.is_none();
         let search = app.browser.search.is_some();
         // How the cover of what plays is painted.
         let mut cut = None;
@@ -439,7 +447,10 @@ impl Screen {
             }
         }
         canvas.clip = area;
-        let focus = app.placed.area(app.focus).filter(|_| app.placed.lists().count() > 1);
+        let focus = app
+            .placed
+            .area(app.focus)
+            .filter(|_| app.placed.focusable().count() > 1);
         canvas.frame(instead.or(focus));
         // Typing must show even in a view that leaves no room for it.
         let has_line = app.placed.area(Pane::Line).is_some();
@@ -463,7 +474,13 @@ impl Screen {
                 );
             }
             None if app.help.is_some() => app.help = Some(help::draw_over(&mut canvas, app, area)),
-            None => {}
+            None => {
+                if let Some((Typing::Command, text)) = &app.typing
+                    && let Some(place) = commands::overlay(app)
+                {
+                    commands::draw_over(&mut canvas, app, place, text);
+                }
+            }
         }
         menu::draw(&mut canvas, app, area);
         form::draw(&mut canvas, app, area);
@@ -485,7 +502,7 @@ impl Screen {
 fn is_typing_below(app: &App) -> bool {
     match app.typing {
         Some((Typing::Search, _)) => app.placed.area(Pane::Records).is_none(),
-        Some((Typing::Command, _)) => stands_in(app).is_none(),
+        Some((Typing::Command, _)) => stands_in(app).is_none() && commands::overlay(app).is_none(),
         None => false,
     }
 }

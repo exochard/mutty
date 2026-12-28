@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use super::canvas::{Canvas, Cells, PAD, below};
 use super::{Colors, bold, stand_ins};
 use crate::app::App;
-use crate::command::{COMMANDS, Command, Spec, ViewChoice};
+use crate::command::{Command, Spec, ViewChoice};
 use crate::text::{fit, width};
 
 /// Width of one column of the page at the least and at the most, the cells
@@ -47,8 +47,11 @@ pub fn draw_over(c: &mut Canvas, app: &App, window: Rect) -> usize {
 }
 
 fn groups(app: &App) -> Vec<Group> {
-    let groups = COMMANDS.iter().map(|(name, specs)| (*name, keys(app, specs)));
-    groups.collect()
+    app.command_groups()
+        .into_iter()
+        .map(|(name, specs)| (name, keys(app, &specs)))
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect()
 }
 
 impl Page {
@@ -128,7 +131,7 @@ fn lines(groups: Vec<Group>, page: usize, colors: &Colors) -> Vec<Line<'static>>
     let room = lefts.max().unwrap_or(0) + 3;
     let mut lines = Vec::new();
     for (name, entries) in groups {
-        lines.push(Line::from(Span::styled(name, bold(colors.bright))));
+        lines.push(Line::from(Span::styled(name, bold(colors.accent(colors.now)))));
         for (left, right) in entries {
             let blank = " ".repeat(room - width(&left));
             let right = fit(&right, page.saturating_sub(room));
@@ -145,7 +148,7 @@ fn lines(groups: Vec<Group>, page: usize, colors: &Colors) -> Vec<Line<'static>>
 
 /// The keys bound to some commands and what they do. Keys that do the same share
 /// a line while it has room. Those that lead to no other tab are left out.
-fn keys(app: &App, specs: &[Spec]) -> Vec<(String, String)> {
+fn keys(app: &App, specs: &[&Spec]) -> Vec<(String, String)> {
     let tabs = app.settings.tabs.len();
     let leads_nowhere = |c: &Command| match c {
         Command::View(ViewChoice::Number(n)) => tabs == 1 || *n > tabs,
@@ -155,7 +158,10 @@ fn keys(app: &App, specs: &[Spec]) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = Vec::new();
     for spec in specs {
         for (key, command) in app.settings.keys.bound(|c| (spec.is)(c) && !leads_nowhere(c)) {
-            let words = command.words();
+            let words = app
+                .context()
+                .description(command)
+                .map_or_else(|| command.words(), String::from);
             let shares = |(keys, w): &&mut (String, String)| *w == words && width(keys) + 2 + width(&key) <= KEYS;
             match entries.iter_mut().find(shares) {
                 Some((keys, _)) => *keys += &format!("  {key}"),

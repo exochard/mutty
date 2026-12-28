@@ -458,7 +458,7 @@ fn takes(pane: Pane) -> &'static [&'static str] {
         Pane::Notes => &["speed"],
         Pane::Lyrics | Pane::Tuning => &["title"],
         Pane::Index => &["title", "places"],
-        Pane::Records => &["columns", "found", "sleeve", "name"],
+        Pane::Records => &["columns", "found", "sleeve", "name", "title"],
         Pane::Queue => &["title", "columns"],
         Pane::About => &["title", "facts"],
         Pane::Tabs | Pane::Cover | Pane::Line => &[],

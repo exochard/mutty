@@ -79,7 +79,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         }) => {
             let pos = if app.plays(song) { app.playback.position() } else { 0.0 };
             let active = data.active(pos);
-            let center = active.unwrap_or(0);
+            let center = app.lyric_row.or(active).unwrap_or(0).min(lines.len().saturating_sub(1));
             let top = center
                 .saturating_sub(height / 2)
                 .min(lines.len().saturating_sub(height));
@@ -87,6 +87,10 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             for (row, (idx, line)) in lines.iter().enumerate().skip(top).take(height).enumerate() {
                 let y = i32::from(area.y) + row as i32;
                 let style = match active {
+                    _ if app.focus == Pane::Lyrics && idx == center => {
+                        c.cursor(at, y, 1, at.x);
+                        bold(c.colors.cursor())
+                    }
                     Some(now) if idx == now => bold(accent),
                     Some(now) if idx < now => c.colors.quiet,
                     _ => c.colors.text.into(),
@@ -104,7 +108,9 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             ..
         }) => {
             let len = lines.len();
-            let top = if len <= height || !app.plays(song) {
+            let top = if let Some(selected) = app.lyric_row {
+                selected.saturating_sub(height / 2).min(len.saturating_sub(height))
+            } else if len <= height || !app.plays(song) {
                 0
             } else {
                 let share = (app.playback.position() / app.length().max(1.0)).clamp(0.0, 1.0);
@@ -112,7 +118,13 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             };
             for (row, line) in lines.iter().skip(top).take(height).enumerate() {
                 let y = i32::from(area.y) + row as i32;
-                c.text(at, y, &fit(line, at.width.into()), c.colors.text);
+                let style = if app.focus == Pane::Lyrics && app.lyric_row.unwrap_or(top) == top + row {
+                    c.cursor(at, y, 1, at.x);
+                    bold(c.colors.cursor())
+                } else {
+                    c.colors.text.into()
+                };
+                c.text(at, y, &fit(line, at.width.into()), style);
             }
         }
     }

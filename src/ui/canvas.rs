@@ -119,9 +119,13 @@ impl Canvas<'_, '_> {
         let buffer = self.f.buffer_mut();
         self.lines.draw(buffer, None, self.colors.frame());
         if let Some(area) = around {
-            let color = blend(self.colors.ground(), self.colors.accent(self.colors.now), 0.55);
+            let color = blend(self.colors.ground(), self.colors.accent(self.colors.now), 0.75);
             self.lines.draw(buffer, Some(area), color);
         }
+        self.draw_headings();
+    }
+
+    pub fn draw_headings(&mut self) {
         for heading in std::mem::take(self.headings) {
             let ending = heading.right.width() as u16;
             let y = heading.y.into();

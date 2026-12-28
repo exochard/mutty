@@ -14,12 +14,37 @@ use crate::typed::Typed;
 const LINE: u16 = 18;
 const KEY: u16 = 12;
 /// Cells that all of it takes at the most.
-const MOST: u16 = 88;
+const MOST: u16 = 104;
 
 enum Row {
     Name(&'static str),
     Choice(usize, Choice),
     Free,
+}
+
+/// When the available rows are split between short lists, use their combined
+/// height. The playing song stays above them where there is room.
+pub fn overlay(app: &App) -> Option<Rect> {
+    let window = app.screen;
+    if window.width < 36 || window.height < 6 {
+        return None;
+    }
+    let lists = app.placed.lists().map(|spot| spot.with_lines().y).min().unwrap_or(0);
+    let top = if window.height.saturating_sub(lists) >= 12 {
+        lists
+    } else {
+        0
+    };
+    let width = window.width.min(MOST + 2 * PAD + 2);
+    Some(Rect::new((window.width - width) / 2, top, width, window.height - top))
+}
+
+pub fn draw_over(c: &mut Canvas, app: &App, area: Rect, text: &Typed) {
+    c.step_back(&app.placed, None, None);
+    let inner = c.open_box(area, "");
+    c.is_framed = true;
+    draw(c, app, inner, text);
+    c.draw_headings();
 }
 
 pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
@@ -37,12 +62,22 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
     // Free rows only stand between the groups.
     let first = usize::from(matches!(rows.first(), Some(Row::Free)));
     let rows = &rows[first..];
-    let area = asked(c, area, ":", typed, super::counted(count, "command"));
+    let summary = format!("{} · {}", app.context().label(), super::counted(count, "command"));
+    let area = asked(c, area, ":", typed, summary);
     let area = if area.height >= 4 {
         area.inner(Margin::new(0, 1))
     } else {
         area
     };
+    if count == 0 {
+        c.text(
+            Cells::of(area).within(PAD, PAD),
+            area.y.into(),
+            "No matching commands",
+            c.colors.quiet,
+        );
+        return;
+    }
 
     let at = rows
         .iter()
@@ -54,6 +89,15 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
     let whole = Cells::of(area).within(1, 1);
     let mut text = whole.within(PAD - 1, PAD - 1);
     text.width = text.width.min(MOST);
+    let widest = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Choice(_, choice) => Some(width(&choice.line) + choice.example.as_deref().map_or(0, width)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let column = LINE.max(widest.saturating_add(2).min(usize::from(text.width / 2)) as u16);
     let words: Vec<String> = fold(typed.text()).split_whitespace().map(String::from).collect();
     let bottom = i32::from(area.bottom());
     for (y, row) in (i32::from(area.y)..bottom).zip(&rows[top..]) {
@@ -62,7 +106,7 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
             Row::Name(name) => {
                 // Never leave an orphan group heading on the last visible row.
                 if y + 1 < bottom {
-                    c.text(text, y, name, bold(c.colors.bright));
+                    c.text(text, y, name, bold(c.colors.accent(c.colors.now)));
                 }
                 continue;
             }
@@ -86,10 +130,17 @@ pub fn draw(c: &mut Canvas, app: &App, area: Rect, typed: &Typed) {
             .into_iter()
             .map(|(part, is_hit)| Span::styled(part, if is_hit { hit } else { name }))
             .chain(choice.example.as_deref().map(|word| Span::styled(word, quiet)));
-        c.line(text, y, line.collect());
+        c.line(
+            Cells {
+                width: column.saturating_sub(2).min(text.width),
+                ..text
+            },
+            y,
+            line.collect(),
+        );
         let key = choice.key.as_deref().unwrap_or_default();
         c.at_right(text, y, key, quiet);
-        let told = text.within(LINE.max(width(&choice.line) as u16 + 2), KEY);
+        let told = text.within(column, if text.width < 70 { width(key) as u16 + 1 } else { KEY });
         c.text(told, y, &choice.told, quiet);
         c.hit(whole, y, 1, Hit::Choice(i));
     }

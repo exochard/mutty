@@ -191,10 +191,11 @@ wave-small wave-small     wave-small
 [view.lists-small]
 lines = true
 columns = "36 1fr"
-rows = "fit 1fr"
+rows = "fit 1fr 1fr"
 drawers = "index"
 draw = """
 index records-small
+index lyrics
 index queue
 """
 
@@ -401,6 +402,7 @@ places = "Places"
 title = "Records"
 
 [pane.records]
+title = "Library"
 columns = "no:2 time:7 mark:3 title:1fr size:6 kbps:9"
 found = "title:9fr artist:5fr album:6fr time:9"
 sleeve = 20
@@ -486,6 +488,8 @@ scrcpy_server = "/usr/share/scrcpy/scrcpy-server"
 # ── Keys ───────────────────────────────────────────────────────────────────
 # Any key can run any command, the same ones you type after a colon.
 # An empty command switches a key off.
+# For a direct jump, bind a key to "focus queue" or "focus library".
+# Type :focus for the list. The highlighted heading owns the current keys.
 
 [keys]
 j = "down"

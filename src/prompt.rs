@@ -1,7 +1,7 @@
 //! The list behind the colon: every command that goes with what was typed.
 
 use crate::app::App;
-use crate::command::{COMMANDS, Command, Spec};
+use crate::command::{Command, Spec};
 use crate::text::fold;
 
 /// A row of the list.
@@ -19,13 +19,15 @@ pub struct Choice {
 pub fn choices(app: &App, typed: &str) -> Vec<(&'static str, Vec<Choice>)> {
     let typed = fold(typed.trim_start());
     let of = |spec: &Spec| rows(app, spec, &typed);
+    let groups = app.command_groups();
     if typed.is_empty() {
-        let groups = COMMANDS
-            .iter()
-            .map(|(name, specs)| (*name, specs.iter().flat_map(of).collect()));
-        return groups.collect();
+        return groups
+            .into_iter()
+            .map(|(name, specs)| (name, specs.into_iter().flat_map(of).collect::<Vec<_>>()))
+            .filter(|(_, group)| !group.is_empty())
+            .collect();
     }
-    let all = COMMANDS.iter().flat_map(|(_, specs)| specs.iter().flat_map(of));
+    let all = groups.into_iter().flat_map(|(_, specs)| specs.into_iter().flat_map(of));
     let mut near: Vec<(usize, Choice)> = all.filter_map(|row| Some((distance(&row, &typed)?, row))).collect();
     near.sort_by_key(|(distance, _)| *distance);
     vec![("", near.into_iter().map(|(_, row)| row).collect())]
@@ -60,7 +62,11 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
         Some(Choice {
             line,
             example: None,
-            told: spec.told.replace("{}", word),
+            told: match (&wanted, app.context().description(&wanted)) {
+                (Command::Move(_), _) => spec.told.replace("{}", word),
+                (_, Some(words)) => words.to_string(),
+                _ => spec.told.replace("{}", word),
+            },
             key: app.key_of(&wanted),
         })
     };

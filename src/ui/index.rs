@@ -7,9 +7,10 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 use super::canvas::{Canvas, Cells, PAD};
-use super::{bold, called};
+use super::{bold, heading_name};
 use crate::app::{App, Hit};
 use crate::config::PaneStyle;
+use crate::focus::{Focus, IndexRow};
 use crate::layout::Pane;
 use crate::text::width;
 
@@ -26,9 +27,14 @@ enum Row {
 }
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
+    let active = |which| app.context() == which && app.help.is_none();
     let area = c.heading(
         area,
-        vec![called(c, app, Pane::Index, style.places.clone())],
+        vec![heading_name(
+            c,
+            active(Focus::Places) || active(Focus::Phone),
+            style.places.clone(),
+        )],
         Vec::new(),
     );
     let at = Cells::of(area);
@@ -55,11 +61,23 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
 
     if let Some(phone) = &app.phone.state {
         let live = app.phone.is_live();
-        let badge = phone.badge(live);
+        let badge = if app.phone.connecting() {
+            "connecting…"
+        } else {
+            phone.badge(live)
+        };
         let accent = c.colors.accent(c.colors.now);
         let look = if live { bold(accent) } else { c.colors.text.into() };
         let badge_style = if live { bold(accent) } else { c.colors.quiet };
-        if live {
+        let here = active(Focus::Phone);
+        let (look, badge_style) = if here {
+            (bold(c.colors.cursor()), c.colors.cursor())
+        } else {
+            (look, badge_style)
+        };
+        if here {
+            c.cursor(at, y, 1, at.x + PAD);
+        } else if live {
             c.fill(at, y, 1, c.colors.resting());
         }
         let taken = width(badge) as u16 + PAD + 1;
@@ -75,7 +93,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             Some(at) => format!("{} / {}", at + 1, playlists.len()),
             None => playlists.len().to_string(),
         };
-        let pl_title = called(c, app, Pane::Index, "Playlists".into());
+        let pl_title = heading_name(c, active(Focus::Playlists), "Playlists".into());
         y += 1;
         c.rule(area, y, vec![pl_title], vec![Span::styled(pl_count, c.colors.quiet)]);
         y += 1;
@@ -103,7 +121,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         0 => String::new(),
         all => format!("{} / {all}", open + 1),
     };
-    let title = called(c, app, Pane::Index, style.title.clone());
+    let title = heading_name(c, active(Focus::Albums), style.title.clone());
     // A free row, or the last place would run into the line.
     y += 1;
     c.rule(area, y, vec![title], vec![Span::styled(count, c.colors.quiet)]);
@@ -150,7 +168,7 @@ fn draw_place_row(
     is_many: bool,
 ) {
     let is_open = i == open_place;
-    let is_here = focused && app.at_places && is_open;
+    let is_here = focused && app.index_row == IndexRow::Place && is_open;
     let is_one_of_many = is_open && is_many;
     let look = match is_open {
         true if is_here => bold(c.colors.cursor()),
@@ -176,7 +194,7 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32)
 }
 
 fn record_named(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32, label: &str) {
-    let focused = app.focus == Pane::Index && !app.at_places;
+    let focused = app.focus == Pane::Index && app.index_row == IndexRow::Album;
     let Some(song) = app.browser.song(app.browser.records()[i].start) else {
         return;
     };

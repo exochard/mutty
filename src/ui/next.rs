@@ -87,6 +87,17 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     };
     let left = now + parts.iter().map(secs).sum::<f64>();
     let left = if left >= 1.0 { clock(left) } else { String::new() };
+    let total = parts.iter().map(|part| part.songs.len()).sum::<usize>();
+    let left = if total > 0 && area.width >= 40 {
+        let count = counted(total, "song");
+        if left.is_empty() {
+            count
+        } else {
+            format!("{count}  ·  {left}")
+        }
+    } else {
+        left
+    };
     let title = called(c, app, Pane::Queue, style.title.clone());
     let area = c.heading(area, vec![title], vec![Span::styled(left, c.colors.quiet)]);
     let ground = Cells::of(area);
@@ -127,10 +138,16 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             }
         }
     }
-    c.stretches(at, y + 1, app.settings.symbols.line, &line);
-
     let places = Places::of(parts);
-    let first = y + i32::from(HEAD);
+    // Keep room for the rows themselves in a short queue. Drop the padding
+    // around its timeline before scrolling a neighbouring song out of view.
+    let head = (i32::from(area.height) - places.rows.min(i32::from(RECORD)))
+        .clamp(1, i32::from(HEAD))
+        .min(i32::from(area.height.saturating_sub(1)));
+    if head > 0 {
+        c.stretches(at, y + head / 2, app.settings.symbols.line, &line);
+    }
+    let first = y + head;
     let room = i32::from(area.bottom()) - first;
     if room < 1 {
         return;

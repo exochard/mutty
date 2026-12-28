@@ -4,8 +4,8 @@
 use ratatui::layout::{Margin, Rect};
 use ratatui::text::Span;
 
+use super::blend;
 use super::canvas::{Canvas, Cells, PAD};
-use super::{blend, bold};
 use crate::app::App;
 use crate::config::PaneStyle;
 use crate::dots;
@@ -42,7 +42,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         None => {}
     }
     let told = notes.join("  ");
-    let title = Span::styled(style.title.clone(), bold(c.colors.text));
+    let title = super::called(c, app, crate::layout::Pane::Tuning, style.title.clone());
     let area = c.heading(area, vec![title], vec![Span::styled(told, c.colors.quiet)]);
     let place = area.inner(Margin::new(PAD, 1));
     // The frequency ticks have the last row, and an empty one above them.

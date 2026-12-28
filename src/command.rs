@@ -66,6 +66,7 @@ pub enum Command {
     Top,
     Bottom,
     Pane(PaneMove),
+    GoTo(crate::focus::Focus),
     View(ViewChoice),
     /// Switch a view or pane on the screen off or on.
     Toggle(String),
@@ -169,7 +170,8 @@ impl Command {
             Command::Rows(_) => "up, down".into(),
             Command::Pages(_) => "half a page".into(),
             Command::Top | Command::Bottom => "first, last".into(),
-            Command::Pane(_) => "other list".into(),
+            Command::Pane(_) => "other pane".into(),
+            Command::GoTo(to) => format!("go to {}", to.label()),
             Command::View(ViewChoice::Cycle(_)) => "previous, next tab".into(),
             Command::View(_) => "tab".into(),
             Command::Toggle(name) => name.clone(),
@@ -323,7 +325,8 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("page", SIDES, "half a page {}", |c| matches!(c, Command::Pages(_))),
             spec("top", &[], "the first row", |c| matches!(c, Command::Top)),
             spec("bottom", &[], "the last row", |c| matches!(c, Command::Bottom)),
-            spec("list", AROUND, "go {} to another list", |c| {
+            spec("focus", &["library"], "go to {}", |c| matches!(c, Command::GoTo(_))),
+            spec("list", AROUND, "go {} to another pane", |c| {
                 matches!(c, Command::Pane(PaneMove::To(_)))
             }),
             spec("list", STEPS, "go to the {} list", |c| {
@@ -386,6 +389,10 @@ pub fn specs() -> impl Iterator<Item = &'static Spec> {
 }
 
 impl Spec {
+    pub fn example(&self) -> Option<Command> {
+        self.lines(self.takes).next()?.parse().ok()
+    }
+
     /// It takes any number or free-form value, and the words listed are examples.
     pub fn takes_any(&self) -> bool {
         matches!(self.name, "seek" | "volume" | "headphones" | "save")
@@ -463,6 +470,7 @@ impl FromStr for Command {
         let words: Vec<&str> = line.split_whitespace().collect();
         let parsed = match words[..] {
             ["play", ref of @ ..] => scope(of).map(Command::Play),
+            ["focus", name] => crate::focus::Focus::named(name).map(Command::GoTo),
             ["pause"] => Some(Command::Pause),
             ["next"] => Some(Command::Skip(Step::Next)),
             ["previous"] => Some(Command::Skip(Step::Previous)),
@@ -533,6 +541,18 @@ impl FromStr for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_has_a_valid_example_for_pane_help() {
+        for spec in specs() {
+            let example = spec.example().unwrap_or_else(|| panic!("no example for {}", spec.name));
+            assert!((spec.is)(&example), "{example:?} is outside {}", spec.name);
+        }
+        for target in crate::focus::Focus::ALL {
+            let line = format!("focus {}", target.label().to_lowercase());
+            assert_eq!(line.parse(), Ok(Command::GoTo(target)));
+        }
+    }
 
     #[test]
     fn every_listed_command_can_be_typed_and_is_listed_once() {

@@ -23,6 +23,7 @@ use crate::disk::Disk;
 use crate::edges::{self, Edges};
 use crate::engine::{self, Engine, EngineEvent, Play, Update};
 use crate::files::{self, Change, Filed};
+use crate::focus::{Action, Focus, IndexRow};
 use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
@@ -297,8 +298,9 @@ pub struct App {
     covers: Arc<Store>,
     pub arts: Arts,
     pub browser: Browser,
-    /// The cursor of the index is on a place rather than on a record.
-    pub at_places: bool,
+    pub index_row: IndexRow,
+    /// None follows the current lyric. A manual selection lasts until seek or Esc.
+    pub lyric_row: Option<usize>,
     pub queue: Queue,
     /// The cursor in what comes next: the first song of its part, by its number.
     queue_at: u32,
@@ -453,7 +455,8 @@ impl App {
             covers,
             arts: Arts::default(),
             browser: Browser::new(places, &open),
-            at_places: false,
+            index_row: IndexRow::Album,
+            lyric_row: None,
             queue: Queue::default(),
             queue_at: 0,
             before: Vec::new(),
@@ -1295,6 +1298,7 @@ impl App {
 
     /// The queue points at a song that mpv has just opened.
     fn begin(&mut self) {
+        self.lyric_row = None;
         self.playback.codec.clear();
         self.playback.sample_rate = 0.0;
         self.playback.phase = Phase::Asked;
@@ -1433,7 +1437,11 @@ impl App {
     }
 
     fn toggle_lyrics(&mut self, reload: bool) {
+        self.lyric_row = None;
         if reload {
+            if self.phone.is_live() {
+                return self.say("Lyrics follow local songs");
+            }
             self.hidden.remove(Pane::Lyrics.name());
             if let Some(song) = self.subject().cloned() {
                 self.fetch_lyrics(song, true);
@@ -1507,7 +1515,7 @@ impl App {
             Some(at) => {
                 let label = places[at].label.clone();
                 self.awaited_place = None;
-                self.at_places = false;
+                self.index_row = IndexRow::Album;
                 self.browser.go_to_place(at);
                 self.focus = Pane::Records;
                 self.say(format!("Playlist: {label}"));
@@ -1553,6 +1561,9 @@ impl App {
                 let serial = |s: &crate::phone::PhoneState| s.serial().map(str::to_owned);
                 let changed = self.phone.state.as_ref().and_then(serial) != state.as_ref().and_then(serial);
                 self.phone.state = state;
+                if self.phone.state.is_none() && self.index_row == IndexRow::Phone {
+                    self.index_row = IndexRow::Place;
+                }
                 if changed && (self.phone.is_live() || self.phone.connecting()) {
                     self.stop_phone_live(false);
                     self.say("Phone disconnected");
@@ -1944,10 +1955,12 @@ impl App {
         }
         match self.focus {
             Pane::About => self.queue.current().cloned(),
-            Pane::Index if self.at_places => None,
+            Pane::Index if self.index_row == IndexRow::Phone => None,
+            Pane::Index if self.index_row == IndexRow::Place => None,
             Pane::Index => self.browser.song(self.browser.open_songs().start).cloned(),
             Pane::Queue => self.queue.song(self.coming_at()?.songs.start).cloned(),
-            _ => self.browser.selected().cloned(),
+            Pane::Records => self.browser.selected().cloned(),
+            _ => None,
         }
     }
 
@@ -1964,7 +1977,7 @@ impl App {
         let songs = |songs: Range<usize>| songs.filter_map(|i| self.browser.song(i).cloned()).collect();
         match self.focus {
             _ if self.browser.search.is_some() => (self.here().into_iter().collect(), false),
-            Pane::Index if self.at_places => (self.browser.songs().cloned().collect(), true),
+            Pane::Index if self.index_row == IndexRow::Place => (self.browser.songs().cloned().collect(), true),
             Pane::Index => (songs(self.browser.open_songs()), true),
             Pane::Queue => {
                 let part = self.coming_at();
@@ -2127,7 +2140,7 @@ impl App {
                 }
                 return;
             }
-            Pane::Index if self.at_places => 0,
+            Pane::Index if self.index_row == IndexRow::Place => 0,
             Pane::Index => self.browser.open_songs().start,
             _ => self.browser.at(),
         };
@@ -2244,7 +2257,7 @@ impl App {
         if let Some(first) = self.browser.alike(&song, scope).first() {
             self.end_search(false);
             self.browser.locate(first);
-            self.at_places = false;
+            self.index_row = IndexRow::Album;
             self.show_pane(Pane::Records);
         }
     }
@@ -2293,7 +2306,7 @@ impl App {
         }
         if !self.marked.is_empty() {
             chosen.push(("Let go", Command::Back));
-        } else if !(self.focus == Pane::Index && self.at_places) {
+        } else if !(self.focus == Pane::Index && self.index_row == IndexRow::Place) {
             chosen.push(("Mark", Command::Mark(Scope::Chosen)));
         }
         if songs.len() == 1 && self.plays(&songs[0]) && self.song.is_none() {
@@ -2302,7 +2315,7 @@ impl App {
         if self.focus == Pane::Queue || songs.iter().any(is_queued) {
             chosen.push(("Remove", Command::Remove));
         }
-        let is_place = self.focus == Pane::Index && self.at_places && self.marked.is_empty();
+        let is_place = self.focus == Pane::Index && self.index_row == IndexRow::Place && self.marked.is_empty();
         let on_disk = |scope| {
             [
                 ("Rename", Command::Rename(scope)),
@@ -2311,7 +2324,11 @@ impl App {
         };
         let mut sections = Vec::new();
         let mut about = |name: String, kind, items: Vec<(&'static str, Command)>| {
-            let items = items.into_iter().map(item).collect();
+            let items = items
+                .into_iter()
+                .filter(|(_, cmd)| !matches!(self.action(cmd), Action::Unavailable(_)))
+                .map(item)
+                .collect();
             sections.push(Section { name, kind, items });
         };
         if let Some(song) = self.here() {
@@ -2458,7 +2475,7 @@ impl App {
         if self.is_at_work() {
             return None;
         }
-        let is_place = self.focus == Pane::Index && self.at_places && self.browser.search.is_none();
+        let is_place = self.focus == Pane::Index && self.index_row == IndexRow::Place && self.browser.search.is_none();
         let (mut songs, _) = self.chosen(scope);
         let mut seen = HashSet::new();
         songs.retain(|song| seen.insert(song.path.clone()));
@@ -2743,18 +2760,30 @@ impl App {
                 self.browser.go_to(browser::step(self.browser.at(), by, songs));
             }
             Pane::Index => {
-                // The places first, and then the records.
-                let (places, records) = (self.browser.places().len(), self.browser.records().len());
-                let at = match self.at_places {
-                    true => self.browser.open_place(),
-                    false => places + self.browser.open_record(),
+                // The device sits between folders and playlists and is never
+                // passed to the browser as a folder number.
+                let places = self.browser.places();
+                let phone = self
+                    .phone
+                    .state
+                    .as_ref()
+                    .map(|_| places.partition_point(|p| !p.place.is_playlist()));
+                let count = places.len() + usize::from(phone.is_some());
+                let at = match self.index_row {
+                    IndexRow::Place => {
+                        self.browser.open_place() + usize::from(phone.is_some_and(|p| self.browser.open_place() >= p))
+                    }
+                    IndexRow::Phone => phone.unwrap_or(0),
+                    IndexRow::Album => count + self.browser.open_record(),
                 };
-                match browser::step(at, by, places + records) {
+                match browser::step(at, by, count + self.browser.records().len()) {
                     to if to == at => {}
-                    to if to < places => self.open_place(to),
-                    to => self.open_record(to - places),
+                    to if Some(to) == phone => self.index_row = IndexRow::Phone,
+                    to if to < count => self.open_place(to - usize::from(phone.is_some_and(|p| to > p))),
+                    to => self.open_record(to - count),
                 }
             }
+            Pane::Lyrics => self.move_lyric(by),
             Pane::Queue => {
                 let parts = self.queue.coming();
                 let here = self
@@ -2768,15 +2797,49 @@ impl App {
         }
     }
 
+    fn move_lyric(&mut self, by: i32) {
+        let Some(lyrics::State::Ready { data, .. }) = self.subject().and_then(|song| self.lyrics_for(song)) else {
+            return;
+        };
+        let count = match data {
+            Lyrics::Synced(lines) => lines.len(),
+            Lyrics::Plain(lines) => lines.len(),
+            _ => return,
+        };
+        let row = self
+            .lyric_row
+            .or_else(|| data.active(self.playback.position()))
+            .unwrap_or(0);
+        self.lyric_row = Some(browser::step(row, by, count));
+    }
+
+    fn seek_lyric(&mut self) {
+        if let Some(lyrics::State::Ready {
+            data: data @ Lyrics::Synced(lines),
+            ..
+        }) = self.queue.current().and_then(|song| self.lyrics_for(song))
+        {
+            let at = self
+                .lyric_row
+                .or_else(|| data.active(self.playback.position()))
+                .unwrap_or(0);
+            if let Some(line) = lines.get(at) {
+                let to = line.at;
+                self.lyric_row = None;
+                self.seek(Seek::To(to));
+            }
+        }
+    }
+
     fn open_place(&mut self, place: usize) {
         self.awaited_place = None;
-        self.at_places = true;
+        self.index_row = IndexRow::Place;
         self.browser.go_to_place(place);
     }
 
     fn open_record(&mut self, record: usize) {
         self.awaited_place = None;
-        self.at_places = false;
+        self.index_row = IndexRow::Album;
         if let Some(songs) = self.browser.records().get(record) {
             self.browser.go_to(songs.start);
         }
@@ -2790,7 +2853,7 @@ impl App {
     /// The lists of the screen that the cursor can go to, those in drawers too.
     fn lists(&self) -> Vec<(Pane, Rect)> {
         let placed = self.place(self.tab, &self.hidden, None);
-        let lists = placed.lists().filter(|spot| self.has_rows(spot.pane));
+        let lists = placed.focusable().filter(|spot| self.has_rows(spot.pane));
         lists.map(|spot| (spot.pane, spot.area)).collect()
     }
 
@@ -2804,8 +2867,55 @@ impl App {
         }
     }
 
+    fn focus_on(&mut self, to: Focus) {
+        let pane = to.pane();
+        match to {
+            Focus::Song if self.song.is_none() => return self.turn_song(),
+            Focus::Queue if !self.has_rows(pane) => return self.say("Nothing queued next"),
+            Focus::Phone if self.phone.state.is_none() => return self.say("No Android phone connected"),
+            Focus::Playlists if !self.browser.places().iter().any(|row| row.place.is_playlist()) => {
+                return self.say("No playlists found");
+            }
+            _ => {}
+        }
+        let mut hidden = self.hidden.clone();
+        hidden.remove(pane.name());
+        if self.place(self.tab, &hidden, None).area(pane).is_none() {
+            self.leave_song();
+        }
+        let tabs = std::iter::once(self.tab).chain(0..self.settings.tabs.len());
+        let Some(tab) = { tabs }.find(|i| self.place(*i, &hidden, None).area(pane).is_some()) else {
+            return self.say(format!("{} is unavailable in this layout", to.label()));
+        };
+        self.tab = tab;
+        self.hidden = hidden;
+        self.focus = pane;
+        match to {
+            Focus::Phone => self.index_row = IndexRow::Phone,
+            Focus::Albums => self.index_row = IndexRow::Album,
+            Focus::Places | Focus::Playlists => {
+                let playlist = to == Focus::Playlists;
+                let here = self.browser.open_place();
+                let places = self.browser.places();
+                if places.get(here).is_some_and(|row| row.place.is_playlist() == playlist) {
+                    self.index_row = IndexRow::Place;
+                } else if let Some(row) = places.iter().position(|row| row.place.is_playlist() == playlist) {
+                    self.open_place(row);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn move_focus(&mut self, to: PaneMove) {
-        let lists = self.lists();
+        let mut lists = self.lists();
+        // Keep Tab and horizontal browsing among lists. In particular, h at
+        // a closed index must not jump to the playback controls above it.
+        if matches!(to, PaneMove::Cycle(_) | PaneMove::To(Side::Left | Side::Right))
+            && (self.focus.is_list() || self.focus == Pane::Lyrics || matches!(to, PaneMove::Cycle(_)))
+        {
+            lists.retain(|(pane, _)| pane.is_list() || *pane == Pane::Lyrics || *pane == self.focus);
+        }
         let Some(here) = lists.iter().position(|(p, _)| *p == self.focus) else {
             return self.settle_focus();
         };
@@ -2821,7 +2931,14 @@ impl App {
                     side => side,
                 };
                 let there = lists.iter().filter(|(_, r)| lies(*r, side, from) || lies(*r, or, from));
-                there.min_by_key(|(_, r)| (r.x.abs_diff(from.x) + r.y.abs_diff(from.y), r.y))
+                there.min_by_key(|(p, r)| {
+                    (
+                        !p.is_list() && self.focus.is_list() && matches!(side, Side::Left | Side::Right),
+                        !lies(*r, side, from),
+                        r.x.abs_diff(from.x) + r.y.abs_diff(from.y),
+                        r.y,
+                    )
+                })
             }
         };
         if let Some((pane, _)) = found {
@@ -2831,7 +2948,7 @@ impl App {
 
     /// Keep the cursor in a list that is on screen, and out of one that is not.
     pub fn settle_focus(&mut self) {
-        let lists: Vec<Pane> = self.placed.lists().map(|spot| spot.pane).collect();
+        let lists: Vec<Pane> = self.placed.focusable().map(|spot| spot.pane).collect();
         if !lists.contains(&self.focus) {
             let records = lists.iter().find(|pane| **pane == Pane::Records);
             self.focus = records.or(lists.first()).copied().unwrap_or(Pane::Wave);
@@ -2945,7 +3062,7 @@ impl App {
     fn locate(&mut self) {
         if let Some(song) = self.queue.current().cloned() {
             self.browser.locate(&song);
-            self.at_places = false;
+            self.index_row = IndexRow::Album;
             self.show_pane(Pane::Records);
         }
     }
@@ -2987,6 +3104,7 @@ impl App {
             return Next::Go;
         };
         let was_marked = !self.marked.is_empty();
+        let valid = !matches!(self.action(&command), Action::Unavailable(_));
         let next = self.run(&command);
         // One key after the other adds or marks one song after the other.
         let goes_on = match command {
@@ -2994,7 +3112,7 @@ impl App {
             Command::Mark(Scope::Chosen) => true,
             _ => false,
         };
-        if goes_on && self.help.is_none() {
+        if valid && goes_on && self.help.is_none() {
             self.step(1);
         }
         next
@@ -3100,6 +3218,18 @@ impl App {
             // With one there is no other to go to.
             "view" if self.settings.tabs.len() == 1 => Vec::new(),
             "view" => self.settings.tabs.clone(),
+            "focus" => Focus::ALL
+                .into_iter()
+                .filter(|to| match to {
+                    Focus::Phone => self.phone.state.is_some(),
+                    Focus::Playlists => self.browser.places().iter().any(|row| row.place.is_playlist()),
+                    Focus::Queue => self.has_rows(Pane::Queue),
+                    Focus::Song => self.queue.current().is_some(),
+                    Focus::Tuning => self.tuning.is_on && self.placed.area(Pane::Tuning).is_some(),
+                    _ => true,
+                })
+                .map(|to| to.label().to_lowercase())
+                .collect(),
             "theme" => config::theme_names(),
             "headphones" => tuning::HEADPHONES
                 .iter()
@@ -3210,9 +3340,14 @@ impl App {
                     self.seek(Seek::Share(share));
                 }
                 Some((_, Hit::Lyric(ms))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.lyric_row = None;
+                    self.focus = Pane::Lyrics;
                     self.seek(Seek::To(f64::from(ms) / 1000.0));
                 }
                 Some((_, Hit::Phone)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.end_search(false);
+                    self.focus = Pane::Index;
+                    self.index_row = IndexRow::Phone;
                     self.toggle_phone(false);
                 }
                 Some((_, Hit::Tab(tab))) => self.open_view(&ViewChoice::Number(tab + 1)),
@@ -3251,7 +3386,8 @@ impl App {
                 }
                 let below = self
                     .placed
-                    .lists()
+                    .focusable()
+                    .filter(|spot| spot.pane.is_list() || spot.pane == Pane::Lyrics)
                     .find(|spot| spot.area.contains(at))
                     .map(|spot| spot.pane);
                 match below {
@@ -3317,6 +3453,8 @@ impl App {
         self.help = match command {
             Command::Rows(by) => line(*by),
             Command::Pages(by) => line(by * 10),
+            Command::Pane(PaneMove::To(Side::Right) | PaneMove::Cycle(Step::Next)) => line(10),
+            Command::Pane(PaneMove::To(Side::Left) | PaneMove::Cycle(Step::Previous)) => line(-10),
             Command::Top => Some(0),
             Command::Bottom => Some(usize::MAX),
             Command::Help | Command::Back => None,
@@ -3335,6 +3473,7 @@ impl App {
             | Command::Verify(_)
             | Command::Locate
             | Command::Song
+            | Command::GoTo(_)
             | Command::Pane(_) => Some(top),
             // It would play the list below.
             Command::Pause if self.queue.len() == 0 => Some(top),
@@ -3385,6 +3524,10 @@ impl App {
         {
             return Next::Go;
         }
+        if let Action::Unavailable(why) = self.action(command) {
+            self.say(why);
+            return Next::Go;
+        }
         // What a command is about depends on the song that plays by now.
         self.catch_up();
         match command {
@@ -3393,9 +3536,17 @@ impl App {
             Command::Top => self.step(i32::MIN),
             Command::Bottom => self.step(i32::MAX),
             Command::Pane(to) => self.move_focus(*to),
+            Command::GoTo(to) => self.focus_on(*to),
             Command::View(choice) => self.open_view(choice),
             Command::Toggle(name) => self.toggle(name),
             Command::Lyrics(reload) => self.toggle_lyrics(*reload),
+            Command::Play(Scope::Chosen) => match self.context() {
+                Focus::Phone => self.toggle_phone(false),
+                Focus::Lyrics => self.seek_lyric(),
+                Focus::Player => self.pause(),
+                Focus::Tuning => self.compare(),
+                _ => self.play(Scope::Chosen),
+            },
             Command::Play(scope) => self.play(*scope),
             Command::Add(scope) => self.add(*scope, false),
             Command::AddNext(scope) => self.add(*scope, true),
@@ -3404,6 +3555,14 @@ impl App {
             Command::Move(by) => self.carry(if *by > 0 { Step::Next } else { Step::Previous }),
             Command::Mark(scope) => self.mark(*scope),
             Command::Show(scope) => self.show(*scope),
+            Command::Menu
+                if matches!(
+                    self.context(),
+                    Focus::Phone | Focus::Lyrics | Focus::Tuning | Focus::Player
+                ) =>
+            {
+                return self.obey(&Command::Prompt);
+            }
             Command::Menu => self.open_menu(),
             Command::Undo => self.undo(),
             Command::Rename(scope) => self.rename(*scope),
@@ -3437,6 +3596,7 @@ impl App {
                 self.choice = 0;
             }
             Command::Help => self.help = Some(0),
+            Command::Back if self.focus == Pane::Lyrics && self.lyric_row.is_some() => self.lyric_row = None,
             Command::Back => {
                 self.message = None;
                 if self.marked.is_empty() {

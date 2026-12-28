@@ -195,6 +195,16 @@ fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, r
         c.text(rest, ground - 1, more, c.colors.text);
         return ending_at(c, app, place, ground, of_right, right);
     }
+    // At ordinary text size the credit can use the space beneath the title.
+    if let ([(look, _)], Some((name, more))) = (&left[..], aside(&told))
+        && of_left == 1
+        && sizes[0] >= 4
+        && width(name) <= usize::from(rest.width)
+    {
+        c.text(rest, ground - 2, name, styled(c, app, *look));
+        c.text(rest, ground - 1, more, c.colors.quiet);
+        return ending_at(c, app, place, ground, of_right, right);
+    }
     // One that is too long for its size gets two lines of half of that.
     let half = sizes[0] / 2;
     let halves = halves(&told, usize::from(rest.width / half.max(1)));
@@ -304,6 +314,13 @@ pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     }
     let mut place = area.inner(Margin::new(PAD, 0));
     let mut y = area.y;
+    if app.focus == Pane::Wave && app.help.is_none() && place.width > 18 {
+        let name = super::called(c, app, Pane::Wave, "Player".into());
+        let row = i32::from(area.y + area.height / 2);
+        c.line(Cells { x: place.x, width: 8 }, row, name.into());
+        place.x += 10;
+        place.width -= 10;
+    }
     if let Some(line) = style.text.first() {
         let (left, right) = line.text.fill(|s| slot(app, s));
         if !left.is_empty() || !right.is_empty() {

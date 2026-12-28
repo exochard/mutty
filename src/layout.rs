@@ -198,6 +198,15 @@ impl Placed {
     pub fn lists(&self) -> impl Iterator<Item = &Spot> {
         self.spots.iter().filter(|spot| spot.pane.is_list())
     }
+
+    /// Keep the browsing order first, then the controls above the lists.
+    pub fn focusable(&self) -> impl Iterator<Item = &Spot> {
+        self.lists().chain(
+            self.spots
+                .iter()
+                .filter(|spot| matches!(spot.pane, Pane::Lyrics | Pane::Wave | Pane::Tuning)),
+        )
+    }
 }
 
 /// All views of the settings, checked against each other.

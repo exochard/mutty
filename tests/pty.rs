@@ -1394,6 +1394,75 @@ fn the_page_of_keys_shields_what_it_covers() {
 }
 
 #[test]
+fn commands_follow_the_focused_pane() {
+    let mut t = Term::start("scoped", &[music()]);
+    t.see("Orchard");
+    t.keys("gaa:focus queue\r:");
+    t.see("Queue ·");
+    t.see("save the queue as a new playlist");
+    t.keys("rename");
+    t.see("0 commands");
+    t.keys("\r");
+    t.see("Choose a song or a record");
+    t.keys("?");
+    let keys = t.see("move in queue");
+    assert!(!keys.contains("to the trash"), "{keys}");
+    t.keys("?:focus places\r:");
+    t.see("Places ·");
+    t.see("play this folder");
+    t.keys("\x1b");
+    t.until("places again", |text| !text.contains("commands"));
+    t.keys(":focus albums\r:");
+    t.see("Albums ·");
+    t.see("play from this record");
+    t.keys("\x1b");
+    t.until("records again", |text| !text.contains("commands"));
+    t.keys(":focus library\r:move up\r");
+    t.see("Move songs in the queue");
+    t.keys(":focus player\r:");
+    t.see("Player ·");
+    t.see("go to a moment");
+}
+
+#[test]
+fn narrow_panes_still_show_their_commands() {
+    let mut t = Term::start("narrow-commands", &[music()]);
+    t.see("Orchard");
+    t.resize(90, 22);
+    t.keys("G\rgaa\tg:");
+    t.see("Queue ·");
+    t.see("save the queue as a new playlist");
+    t.keys("move down\r");
+    t.until("queue reordered", |screen| {
+        next(screen).first().is_some_and(|s| s.starts_with("+1 Lantern"))
+    });
+}
+
+#[test]
+fn navigate_lyrics_and_seek_without_moving_the_library_cursor() {
+    let dir = home("lyrics-cursor");
+    let lib = copies(&dir, "music");
+    fs::write(lib.join("4.lrc"), "[00:00.00]First verse\n[00:30.50]Second verse\n").unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.keys("G\r ");
+    t.see("paused");
+    t.keys(":focus lyrics\r");
+    t.see("Second verse");
+    t.keys("j:");
+    t.see("Lyrics ·");
+    t.see("seek to this line");
+    t.keys("\x1b");
+    t.until("lyrics again", |text| !text.contains("commands"));
+    t.keys("\r");
+    t.see("0:30 / 1:00");
+    t.keys(":focus library\ra");
+    t.see("Long[31m Way added");
+}
+
+#[test]
 fn the_commands_are_listed_while_one_is_typed() {
     let mut t = Term::start("commands", &[music()]);
     t.see("Orchard");
@@ -2708,7 +2777,16 @@ mod phone {
         t.keys(" :seek 51%\r");
         t.see("0:30 / 1:00");
         end.store(which == "failed", Ordering::Relaxed);
-        t.keys(":phone\r");
+        if which == "stop-live" {
+            t.keys(":focus phone\rkj:");
+            t.see("Phone ·");
+            t.see("start or stop phone audio");
+            t.keys("\x1b");
+            t.until("phone row", |text| !text.contains("commands"));
+            t.keys("\r");
+        } else {
+            t.keys(":phone\r");
+        }
         t.see("Connecting to wired");
         if which == "failed" {
             t.see("Phone audio failed");
