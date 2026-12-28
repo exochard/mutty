@@ -187,8 +187,10 @@ fn verify_cli(source: &Source, paths: &[PathBuf]) -> Result<()> {
         }
         drop(tx);
         for scanned in rx {
-            if let library::ScanNews::Songs(songs) = scanned.news {
-                all.extend(songs);
+            match scanned.news {
+                library::ScanNews::Songs(songs) => all.extend(songs),
+                library::ScanNews::Failed(why) => eprintln!("{why}"),
+                library::ScanNews::Reading(..) | library::ScanNews::Playlists(_) => {}
             }
         }
         all
@@ -230,12 +232,15 @@ fn start(paths: &[PathBuf]) -> Result<Start> {
             let mut expanded = Vec::new();
             for file in files {
                 if playlist::is_playlist(file) {
-                    if let Some(pl) = playlist::parse(file) {
-                        expanded.extend(pl.tracks.into_iter().filter(|p| p.is_file()));
-                    }
+                    let pl = playlist::parse(file)?;
+                    expanded.extend(pl.tracks.into_iter().filter(|p| p.is_file()));
                 } else {
                     expanded.push(file.clone());
                 }
+            }
+            // An explicit list must never become an implicit library scan.
+            if expanded.is_empty() {
+                bail!("{}: no local songs found", files[0].display());
             }
             Ok(Start {
                 here: None,

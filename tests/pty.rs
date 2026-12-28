@@ -2440,6 +2440,28 @@ fn mistakes_on_the_command_line_never_touch_the_terminal() {
 }
 
 #[test]
+fn an_empty_playlist_never_verifies_the_configured_library() {
+    let dir = home("empty-playlist");
+    let list = dir.join("Missing.m3u8");
+    fs::write(&list, "#EXTM3U\ngone.opus\n").unwrap();
+    let result = Command::new(BIN)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .arg("--verify")
+        .arg(&list)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("Missing.m3u8") && error.contains("no local songs"),
+        "{error}"
+    );
+    assert!(!dir.join("cache").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn m3u8_playlists_keep_order_and_resume() {
     let dir = home("m3u8");
     let lib = copies(

@@ -22,11 +22,11 @@ pub fn is_playlist(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u"))
 }
 
-/// Read and parse a `.m3u8` or `.m3u` file. Returns `None` if it cannot be read.
-pub fn parse(path: &Path) -> Option<Playlist> {
-    let bytes = fs::read(path).ok()?;
+pub fn parse(path: &Path) -> anyhow::Result<Playlist> {
+    use anyhow::Context;
+    let bytes = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
-    Some(parse_text(path, &text))
+    Ok(parse_text(path, &text))
 }
 
 /// Parse playlist text as if it lived at `path`.

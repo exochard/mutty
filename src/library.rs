@@ -420,11 +420,22 @@ impl Scanner {
         // A disk that is not there today leaves an empty folder behind. Any other
         // has been emptied by hand.
         ensure!(is_disk || !was_disk || !songs.is_empty(), "the disk is not there");
-        let mut playlists: Vec<Playlist> = playlist_files.iter().filter_map(|p| playlist::parse(p)).collect();
+        let mut playlists = Vec::new();
+        let mut unreadable = Vec::new();
+        for path in playlist_files {
+            match playlist::parse(&path) {
+                Ok(list) => playlists.push(list),
+                Err(error) => unreadable.push(error),
+            }
+        }
         playlists.sort_by(|a, b| fold(&a.name).cmp(&fold(&b.name)).then_with(|| a.path.cmp(&b.path)));
         tell(ScanNews::Playlists(playlists));
         // The songs go first: they are worth more than saving them.
         tell(ScanNews::Songs(songs.iter().map(|c| c.song.clone()).collect()));
+        // A bad playlist does not make the disk or its songs unavailable.
+        for error in unreadable {
+            tell(ScanNews::Failed(format!("{error:#}")));
+        }
         if fresh > 0 || songs.len() != before || is_disk != was_disk {
             self.remember(is_disk, &songs)
                 .context("what was read could not be saved")?;

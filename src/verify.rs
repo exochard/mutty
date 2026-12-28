@@ -599,23 +599,20 @@ fn evaluate_release(songs: &[Arc<Song>], release: &OfficialAlbum) -> Vec<(PathBu
 fn find_track(song: &Song, tracks: &[OfficialTrack]) -> Option<usize> {
     let want_raw = norm_title(&song.title);
     let want_core = strip_edition(&want_raw);
-    // 1. Exact normalised title match.
-    if let Some(i) = tracks.iter().position(|t| norm_title(&t.title) == want_raw) {
-        return Some(i);
-    }
-    // 2. Stripped edition/parenthetical title match.
-    if !want_core.is_empty()
-        && let Some(i) = tracks
-            .iter()
-            .position(|t| strip_edition(&norm_title(&t.title)) == want_core)
-    {
+    // Several discs can have the same title. Prefer the tagged position
+    // among equally good matches, even when the pressings differ in length.
+    let numbered = |t: &OfficialTrack| song.no > 0 && t.disc == song.disc && t.no == song.no;
+    let matched = tracks.iter().enumerate().filter_map(|(i, t)| {
+        let title = norm_title(&t.title);
+        let exact = title == want_raw;
+        (exact || !want_core.is_empty() && strip_edition(&title) == want_core).then_some((!exact, !numbered(t), i))
+    });
+    if let Some((_, _, i)) = matched.min() {
         return Some(i);
     }
     // 3. Same disc + track number (when the track number is present and titles
     //    aren't completely unrelated, or when no other title matched).
-    if song.no > 0
-        && let Some(i) = tracks.iter().position(|t| t.disc == song.disc && t.no == song.no)
-    {
+    if let Some(i) = tracks.iter().position(numbered) {
         let cand = strip_edition(&norm_title(&tracks[i].title));
         if cand == want_core || cand.contains(&want_core) || want_core.contains(&cand) || tracks.len() == 1 {
             return Some(i);
@@ -859,9 +856,10 @@ fn strip_edition(norm: &str) -> String {
     if words.len() >= 2
         && let Some(&last) = words.last()
         && ((last.len() == 4 && last.chars().all(|c| c.is_ascii_digit()))
-            || (last.len() >= 3
-                && last[..last.len() - 2].chars().all(|c| c.is_ascii_digit())
-                && matches!(&last[last.len() - 2..], "st" | "nd" | "rd" | "th")))
+            || ["st", "nd", "rd", "th"].iter().any(|suffix| {
+                last.strip_suffix(suffix)
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }))
     {
         return words[..words.len() - 1].join(" ");
     }
@@ -909,6 +907,26 @@ mod tests {
             art: None,
             path: PathBuf::from(format!("/music/{no:02} {title}.opus")),
         })
+    }
+
+    #[test]
+    fn a_repeated_title_uses_its_disc_and_track_number_even_in_other_scripts() {
+        let tracks = [(1, 1, 80.), (1, 2, 120.), (2, 2, 160.)].map(|(disc, no, secs)| OfficialTrack {
+            disc,
+            no,
+            secs,
+            title: "Night 東京".into(),
+        });
+        let release = OfficialAlbum {
+            release_id: "fixture".into(),
+            title: "Evening".into(),
+            date: String::new(),
+            tracks: tracks.to_vec(),
+        };
+        let mut song = fake_song(2, "Night 東京", 160.);
+        Arc::make_mut(&mut song).disc = 2;
+        let results = evaluate_against(&[song], &[release]);
+        assert_eq!(results[0].1, Verdict::Official { official_secs: 160. });
     }
 
     #[test]
