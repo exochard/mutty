@@ -2555,69 +2555,214 @@ fn opt_in_lyrics_stay_hidden_until_toggled_and_read_sidecar_lrc() {
     let _ = fs::remove_dir_all(lib);
 }
 
-#[test]
-fn wired_phone_appears_in_places_over_fake_adb() {
+mod phone {
+    use super::*;
+    use std::io;
     use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::{sleep, spawn};
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_srv = stop.clone();
-
-    let server = std::thread::spawn(move || {
-        let _ = listener.set_nonblocking(true);
-        let read_req = |s: &mut std::net::TcpStream| -> Option<String> {
+    fn serve(
+        mut s: std::net::TcpStream,
+        tx: Sender<String>,
+        gate: Arc<AtomicBool>,
+        swap: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        end: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        fn request(s: &mut std::net::TcpStream) -> io::Result<String> {
             let mut len = [0u8; 4];
-            s.read_exact(&mut len).ok()?;
-            let n = usize::from_str_radix(std::str::from_utf8(&len).ok()?, 16).ok()?;
-            let mut buf = vec![0u8; n];
-            s.read_exact(&mut buf).ok()?;
-            String::from_utf8(buf).ok()
-        };
-        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut s, _)) => {
-                    let stop_conn = stop_srv.clone();
-                    std::thread::spawn(move || {
-                        let _ = s.set_nonblocking(false);
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                        let Some(req) = read_req(&mut s) else { return };
-                        if req == "host:track-devices" {
-                            let _ = s.write_all(b"OKAY");
-                            let body = "R5CRFAKE\tdevice\n";
-                            let _ = s.write_all(format!("{:04X}{body}", body.len()).as_bytes());
-                            let _ = s.flush();
-                            while !stop_conn.load(std::sync::atomic::Ordering::Relaxed) {
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                        } else if req == "host:transport:R5CRFAKE" {
-                            let _ = s.write_all(b"OKAY");
-                            if let Some(cmd) = read_req(&mut s)
-                                && cmd.starts_with("exec:getprop ro.product.model")
-                            {
-                                let _ = s.write_all(b"OKAYGalaxy S21\n");
-                            }
-                        }
-                    });
+            s.read_exact(&mut len)?;
+            let mut buf = vec![0; usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap()];
+            s.read_exact(&mut buf)?;
+            Ok(String::from_utf8(buf).unwrap())
+        }
+        let id = request(&mut s)?;
+        s.write_all(b"OKAY")?;
+        if id == "host:track-devices" {
+            s.write_all(b"0009A\tdevice\n")?;
+            while !stop.load(Ordering::Relaxed) && !swap.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(10));
+            }
+            s.write_all(b"0009B\tdevice\n")?;
+            let _ = s.read(&mut [0u8]);
+            return Ok(());
+        }
+        let cmd = request(&mut s)?;
+        if cmd.starts_with("exec:CLASSPATH=") && end.load(Ordering::Relaxed) {
+            return s.write_all(b"FAIL0006failed");
+        }
+        if cmd.starts_with("localabstract:") {
+            let _ = tx.send("socket".into());
+            while !stop.load(Ordering::Relaxed) && !gate.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(10));
+            }
+            s.write_all(b"OKAY")?;
+            while !end.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                s.write_all(&[0x0f; 3840])?;
+                sleep(Duration::from_millis(20));
+            }
+            drop(s);
+
+            return Ok(());
+        }
+        s.write_all(b"OKAY")?;
+        if cmd == "sync:" {
+            loop {
+                let mut h = [0; 8];
+                s.read_exact(&mut h)?;
+                if &h[..4] == b"DONE" {
+                    break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20));
+                let n = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+                s.read_exact(&mut vec![0; n])?;
+            }
+            s.write_all(b"OKAY\0\0\0\0")?;
+        } else if cmd == "exec:getprop ro.product.model" {
+            s.write_all(if id.ends_with(":A") {
+                b"DeviceAlpha\n"
+            } else {
+                b"DeviceBeta\n"
+            })?;
+        } else if cmd.starts_with("exec:CLASSPATH=") {
+            let _ = s.read(&mut [0u8]);
+        } else if cmd == "exec:dumpsys media_session" {
+            s.write_all(b"active=true\nstate=PlaybackState {state=3, position=4000, speed=1}\nmetadata: size=3, description=RemoteFixture, OtherArtist, Band\n")?;
+        } else if cmd.starts_with("exec:cmd media_session") || cmd.starts_with("exec:rm ") {
+            let _ = tx.send(format!("{id} {cmd}"));
+        }
+        Ok(())
+    }
+
+    fn exercise(which: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        let [gate, swap, end, stop] = std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
+        let (g, w, e, done) = (gate.clone(), swap.clone(), end.clone(), stop.clone());
+        let server = spawn(move || {
+            for s in listener.incoming().flatten() {
+                if done.load(Ordering::Relaxed) {
+                    break;
                 }
-                Err(_) => break,
+                let (t, g, w, d, e) = (tx.clone(), g.clone(), w.clone(), done.clone(), e.clone());
+                spawn(move || {
+                    let _ = serve(s, t, g, w, d, e);
+                });
+            }
+        });
+        let dir = home(which);
+        let lib = copies(&dir, "library");
+        let scrcpy = dir.join("scrcpy");
+        fs::write(&scrcpy, b"#!/bin/sh\necho scrcpy 5.2\n").unwrap();
+        fs::set_permissions(&scrcpy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("server.jar"), b"fixture").unwrap();
+        settings(
+            &dir,
+            &format!("desktop=false\n[phone]\nscrcpy_server={:?}\n", dir.join("server.jar")),
+        );
+        let mut cmd = Command::new(BIN);
+        cmd.arg(&lib)
+            .env("ANDROID_ADB_SERVER_PORT", port.to_string())
+            .env("PATH", &dir);
+        let mut t = Term::run(dir, cmd);
+        t.see("Orchard");
+        t.keys("h");
+        t.see("DeviceAlpha");
+        t.see("ready");
+        t.keys("lG\r");
+        t.see("4/4");
+        t.keys(" :seek 51%\r");
+        t.see("0:30 / 1:00");
+        end.store(which == "failed", Ordering::Relaxed);
+        t.keys(":phone\r");
+        t.see("Connecting to wired");
+        if which == "failed" {
+            t.see("Phone audio failed");
+        } else {
+            assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "socket");
+        }
+        match which {
+            "cancel" => {
+                t.keys(":phone stop\r");
+                t.see("Phone live audio stopped");
+            }
+            "local" => {
+                t.keys("G\r");
+                t.see("0:00 / 1:00");
+            }
+            _ => {}
+        }
+        gate.store(true, Ordering::SeqCst);
+        if !matches!(which, "cancel" | "local" | "failed") {
+            t.see("RemoteFixture");
+            t.keys("n");
+            assert_eq!(
+                rx.recv_timeout(LIMIT).unwrap(),
+                "host:transport:A exec:cmd media_session dispatch next"
+            );
+            match which {
+                "swap" => {
+                    swap.store(true, Ordering::SeqCst);
+                    t.see("Phone disconnected");
+                    t.keys("h");
+                    t.see("DeviceBeta");
+                }
+                "eof" => {
+                    end.store(true, Ordering::SeqCst);
+                    t.see("Phone audio ended");
+                }
+                _ => {
+                    t.keys(":phone stop\r");
+                    t.see("Phone live audio stopped");
+                    assert_eq!(
+                        rx.recv_timeout(LIMIT).unwrap(),
+                        "host:transport:A exec:cmd media_session dispatch pause"
+                    );
+                }
             }
         }
-    });
-
-    let dir = home("phone");
-    let mut cmd = Command::new(BIN);
-    cmd.arg(music()).env("ANDROID_ADB_SERVER_PORT", port.to_string());
-    let mut t = Term::run(dir, cmd);
-    t.see("Orchard");
-    t.keys("h");
-    t.see("Galaxy S21");
-    t.see("ready");
-    t.keys("q");
-    t.ended();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = server.join();
+        let cleanup = rx.recv_timeout(LIMIT).unwrap();
+        assert!(
+            cleanup.starts_with("host:transport:A exec:rm -f /data/local/tmp/mutty-"),
+            "{cleanup}"
+        );
+        if which != "local" {
+            t.see("0:30 / 1:00");
+            t.keys(" ");
+            t.see("0:31 / 1:00");
+        }
+        t.keys("q");
+        assert!(t.ended().success());
+        assert!(rx.try_recv().is_err());
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+    }
+    #[test]
+    fn helper_start_failure() {
+        exercise("failed");
+    }
+    #[test]
+    fn cancel_during_connect() {
+        exercise("cancel");
+    }
+    #[test]
+    fn local_play_during_connect() {
+        exercise("local");
+    }
+    #[test]
+    fn resume_after_stop() {
+        exercise("stop-live");
+    }
+    #[test]
+    fn stream_ended() {
+        exercise("eof");
+    }
+    #[test]
+    fn another_device() {
+        exercise("swap");
+    }
 }

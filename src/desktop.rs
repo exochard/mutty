@@ -15,6 +15,7 @@ use zbus::zvariant::{ObjectPath, Value};
 
 use crate::command::Step;
 use crate::library::Song;
+use crate::phone::PhoneTrack;
 use crate::queue::Repeat;
 use crate::text::quoted;
 
@@ -58,6 +59,7 @@ pub enum Status {
 pub struct Facts {
     /// The song with its entry in the queue.
     pub song: Option<(u32, Arc<Song>)>,
+    pub phone: Option<PhoneTrack>,
     pub length: f64,
     pub status: Status,
     /// Whether there is something to play, and a song on either side.
@@ -144,6 +146,18 @@ struct Shared {
 
 impl Shared {
     fn metadata(&self) -> HashMap<&'static str, Value<'static>> {
+        if let Some(phone) = &self.facts.phone {
+            return HashMap::from([
+                (
+                    "mpris:trackid",
+                    Value::from(ObjectPath::from_static_str_unchecked("/mutty/phone")),
+                ),
+                ("mpris:length", micros(phone.duration_secs).into()),
+                ("xesam:title", phone.title.clone().into()),
+                ("xesam:artist", vec![phone.artist.clone()].into()),
+                ("xesam:album", phone.album.clone().into()),
+            ]);
+        }
         let Some((entry, song)) = &self.facts.song else {
             return HashMap::new();
         };
@@ -193,7 +207,7 @@ impl Shared {
     }
 
     fn can_seek(&self) -> bool {
-        self.facts.status != Status::Stopped && self.facts.length > 0.0
+        self.facts.phone.is_none() && self.facts.status != Status::Stopped && self.facts.length > 0.0
     }
 
     /// All that changes, but for the position, which nobody is told of.
@@ -257,7 +271,7 @@ fn serve(news: &Receiver<News>, ask: Ask) -> zbus::Result<()> {
         let (before, now, sought) = {
             let mut shared = shared();
             let before = shared.all();
-            let is_same = shared.facts.song == facts.song;
+            let is_same = facts.phone.is_none() && shared.facts.phone.is_none() && shared.facts.song == facts.song;
             let is_elsewhere = (shared.clock.now() - clock.now()).abs() >= DRIFT;
             let sought = (is_same && is_elsewhere).then_some(clock.now());
             *shared = Shared { facts, clock };

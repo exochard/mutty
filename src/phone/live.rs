@@ -15,12 +15,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::pipe::pipe;
 
 use super::adb;
 use crate::text::clean;
 
-const REMOTE_JAR: &str = "/data/local/tmp/mutty-scrcpy.jar";
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 const BITS_PER_SAMPLE: u16 = 16;
@@ -62,6 +62,7 @@ impl AudioSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKey {
     PlayPause,
+    Play,
     Pause,
     Next,
     Previous,
@@ -71,6 +72,7 @@ impl MediaKey {
     fn word(self) -> &'static str {
         match self {
             MediaKey::PlayPause => "play-pause",
+            MediaKey::Play => "play",
             MediaKey::Pause => "pause",
             MediaKey::Next => "next",
             MediaKey::Previous => "previous",
@@ -289,7 +291,8 @@ fn field_between<'a>(text: &'a str, key: &str, end: &str) -> Option<&'a str> {
 /// A running live PCM stream from a wired Android phone into an OS pipe (`OwnedFd`).
 pub struct LiveSession {
     addr: SocketAddr,
-    serial: String,
+    pub(super) serial: String,
+    jar: String,
     stop: Arc<AtomicBool>,
     server_thread: Option<JoinHandle<()>>,
     pump_thread: Option<JoinHandle<()>>,
@@ -303,69 +306,71 @@ impl LiveSession {
         scrcpy_server_path: &Path,
         version: &str,
         source: AudioSource,
+        stop: Arc<AtomicBool>,
     ) -> Result<(Self, OwnedFd, LiveLevels)> {
         let jar = fs::read(scrcpy_server_path)
             .with_context(|| format!("could not read scrcpy server at {}", scrcpy_server_path.display()))?;
-        adb::push_bytes(addr, serial, &jar, REMOTE_JAR, 0o644)?;
-
         let scid = format!("{:08x}", (RandomState::new().hash_one(0) as u32) & 0x7FFF_FFFF);
+        if stop.load(Ordering::Relaxed) {
+            bail!("connection cancelled");
+        }
+        // A cancelled start may still be cleaning up when the next one begins.
+        let remote = format!("/data/local/tmp/mutty-{scid}.jar");
+        let mut session = Self {
+            addr,
+            serial: serial.to_string(),
+            jar: remote.clone(),
+            stop: stop.clone(),
+            server_thread: None,
+            pump_thread: None,
+        };
+        adb::push_bytes(addr, serial, &jar, &remote, 0o644)?;
+        if stop.load(Ordering::Relaxed) {
+            bail!("connection cancelled");
+        }
         let (audio_source, audio_dup) = source.scrcpy_args();
         let cmd = format!(
-            "CLASSPATH={REMOTE_JAR} app_process / com.genymobile.scrcpy.Server {version} \
+            "CLASSPATH={remote} app_process / com.genymobile.scrcpy.Server {version} \
              scid={scid} log_level=error raw_stream=true tunnel_forward=true \
              video=false control=false audio_codec=raw audio_source={audio_source} \
              audio_dup={audio_dup} cleanup=false"
         );
         let server_stream = adb::spawn_exec(addr, serial, &cmd)?;
-        let stop = Arc::new(AtomicBool::new(false));
         let stop_server = stop.clone();
-        let server_thread = thread::Builder::new()
-            .name("phone-scrcpy".into())
-            .spawn(move || drain_until_stop(server_stream, &stop_server))?;
+        session.server_thread = Some(
+            thread::Builder::new()
+                .name("phone-scrcpy".into())
+                .spawn(move || drain_until_stop(server_stream, &stop_server))?,
+        );
 
         let socket_name = format!("scrcpy_{scid}");
         let audio_sock = connect_audio_socket(addr, serial, &socket_name, &stop)?;
         audio_sock.set_read_timeout(Some(Duration::from_millis(250)))?;
 
         let (read_fd, write_fd) = pipe().context("could not create PCM pipe")?;
+        fcntl_setfl(&write_fd, OFlags::NONBLOCK)?;
         let levels: LiveLevels = Arc::new(Mutex::new(VecDeque::with_capacity(LEVEL_BARS)));
         let levels_pump = levels.clone();
         let stop_pump = stop.clone();
-        let pump_thread = thread::Builder::new()
-            .name("phone-pcm".into())
-            .spawn(move || pump_pcm(audio_sock, write_fd, levels_pump, &stop_pump))?;
+        session.pump_thread = Some(
+            thread::Builder::new()
+                .name("phone-pcm".into())
+                .spawn(move || pump_pcm(audio_sock, write_fd, levels_pump, &stop_pump))?,
+        );
 
-        Ok((
-            LiveSession {
-                addr,
-                serial: serial.to_string(),
-                stop,
-                server_thread: Some(server_thread),
-                pump_thread: Some(pump_thread),
-            },
-            read_fd,
-            levels,
-        ))
+        Ok((session, read_fd, levels))
     }
 
-    /// Stop the stream, pause the phone first, and remove the temp helper jar.
-    pub fn stop_and_pause(&mut self) {
+    pub fn stop_and_pause(self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = dispatch(self.addr, &self.serial, MediaKey::Pause);
-        let _ = adb::exec(self.addr, &self.serial, &format!("rm -f {REMOTE_JAR}"));
-        if let Some(t) = self.pump_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.server_thread.take() {
-            let _ = t.join();
-        }
     }
 }
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = adb::exec(self.addr, &self.serial, &format!("rm -f {REMOTE_JAR}"));
+        let _ = adb::exec(self.addr, &self.serial, &format!("rm -f {}", self.jar));
         if let Some(t) = self.pump_thread.take() {
             let _ = t.join();
         }
@@ -416,8 +421,17 @@ fn pump_pcm(mut sock: TcpStream, write_fd: OwnedFd, levels: LiveLevels, stop: &A
                     }
                     guard.push_back(rms);
                 }
-                if writer.write_all(&buf[..n]).is_err() {
-                    break;
+                // mpv can stop reading before it closes the fd. Never wait
+                // indefinitely on a full pipe while the player joins this thread.
+                let mut left = &buf[..n];
+                while !left.is_empty() && !stop.load(Ordering::Relaxed) {
+                    match writer.write(left) {
+                        Ok(0) => return,
+                        Ok(wrote) => left = &left[wrote..],
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                        Err(_) => return,
+                    }
                 }
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
@@ -489,6 +503,34 @@ Sessions Stack - have 2 sessions:
         assert_eq!(&h[0..4], b"RIFF");
         assert_eq!(&h[8..12], b"WAVE");
         assert_eq!(u32::from_le_bytes(h[24..28].try_into().unwrap()), 48_000);
+    }
+
+    #[test]
+    fn stopping_with_a_full_pcm_pipe_releases_the_writer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock, _) = listener.accept().unwrap();
+        let (reader, writer) = pipe().unwrap();
+        fcntl_setfl(&writer, OFlags::NONBLOCK).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let levels: LiveLevels = Arc::default();
+        let history = levels.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pump = thread::spawn(move || {
+            pump_pcm(sock, writer, history, &flag);
+            tx.send(()).unwrap();
+        });
+        sender.write_all(&[0; 128 * 1024]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while levels.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        stop.store(true, Ordering::SeqCst);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(reader);
+        pump.join().unwrap();
     }
 
     #[test]
@@ -564,8 +606,8 @@ Sessions Stack - have 2 sessions:
             drop(s_srv);
         });
 
-        let (mut session, read_fd, levels) =
-            LiveSession::start(addr, "FAKE1", &fake_jar, "5.2", AudioSource::Output).unwrap();
+        let (session, read_fd, levels) =
+            LiveSession::start(addr, "FAKE1", &fake_jar, "5.2", AudioSource::Output, Arc::default()).unwrap();
         let mut reader = fs::File::from(read_fd);
         let mut wav = [0u8; 44];
         reader.read_exact(&mut wav).unwrap();
@@ -575,7 +617,7 @@ Sessions Stack - have 2 sessions:
         assert!(levels.lock().unwrap().iter().any(|&v| v > 0.1));
 
         session.stop_and_pause();
-        let _ = server.join();
+        server.join().unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 }
