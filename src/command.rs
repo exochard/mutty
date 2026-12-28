@@ -100,6 +100,7 @@ pub enum Command {
     Compare,
     Headphones(String),
     Playlist(String),
+    Save(String),
     /// Start/toggle wired Android live audio (`false`) or stop it (`true`).
     Phone(bool),
     Shuffle,
@@ -143,6 +144,7 @@ impl Command {
             Command::Compare => "compare: raw, tuned".into(),
             Command::Headphones(name) => format!("headphones {name}"),
             Command::Playlist(name) => format!("playlist {name}"),
+            Command::Save(name) => format!("save queue as {name}"),
             Command::Phone(false) => "phone live audio".into(),
             Command::Phone(true) => "stop phone audio".into(),
             Command::Shuffle => "shuffle".into(),
@@ -289,6 +291,9 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             }),
             spec("move", SIDES, "{} in the queue", |c| matches!(c, Command::Move(_))),
             spec("clear", &[], "empty what comes next", |c| matches!(c, Command::Clear)),
+            spec("save", &["name"], "save the queue as a new playlist", |c| {
+                matches!(c, Command::Save(_))
+            }),
             spec("undo", &[], "take back the last change", |c| matches!(c, Command::Undo)),
         ],
     ),
@@ -383,7 +388,7 @@ pub fn specs() -> impl Iterator<Item = &'static Spec> {
 impl Spec {
     /// It takes any number or free-form value, and the words listed are examples.
     pub fn takes_any(&self) -> bool {
-        matches!(self.name, "seek" | "volume" | "headphones")
+        matches!(self.name, "seek" | "volume" | "headphones" | "save")
     }
 
     /// The command with each word it takes, as it would be typed.
@@ -468,6 +473,7 @@ impl FromStr for Command {
             ["compare" | "ab"] => Some(Command::Compare),
             ["headphones" | "hp", ref rest @ ..] if !rest.is_empty() => Some(Command::Headphones(rest.join(" "))),
             ["playlist" | "pl", ref rest @ ..] if !rest.is_empty() => Some(Command::Playlist(rest.join(" "))),
+            ["save", ref rest @ ..] if !rest.is_empty() => Some(Command::Save(rest.join(" "))),
             ["phone"] => Some(Command::Phone(false)),
             ["phone", "stop"] => Some(Command::Phone(true)),
             ["shuffle"] => Some(Command::Shuffle),

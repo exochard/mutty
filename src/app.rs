@@ -45,6 +45,7 @@ pub enum Msg {
     Engine(EngineEvent),
     Scanned(Scanned),
     Filed(Filed),
+    Saved(PathBuf, Result<Playlist, String>),
     /// From a media key or the panel.
     Desktop(Wish),
     /// More of what is drawn has been made.
@@ -280,6 +281,7 @@ pub struct App {
     folders: BTreeMap<PathBuf, Vec<Arc<Song>>>,
     /// Playlists discovered under each folder.
     playlists: BTreeMap<PathBuf, Vec<Playlist>>,
+    saving: Option<JoinHandle<()>>,
     /// A remembered place (e.g. a playlist) waiting to be discovered on scan.
     awaited_place: Option<PathBuf>,
     /// Files read so far and files in all, while a folder is being read.
@@ -440,6 +442,7 @@ impl App {
             here,
             folders: BTreeMap::new(),
             playlists: BTreeMap::new(),
+            saving: None,
             awaited_place: None,
             reading: BTreeMap::new(),
             at_work: None,
@@ -851,6 +854,17 @@ impl App {
             Msg::Heard => self.heard_song(),
             Msg::Edge => self.measured_edge(),
             Msg::Verified(news) => self.verified(news),
+            Msg::Saved(folder, result) => {
+                self.saving = None;
+                match result {
+                    Ok(list) => {
+                        self.say(format!("Saved {} · {} songs", list.name, list.tracks.len()));
+                        self.playlists.entry(folder).or_default().push(list);
+                        self.sync_places();
+                    }
+                    Err(why) => self.complain(why),
+                }
+            }
             Msg::Lyrics(path, result) => {
                 let state = match result {
                     Ok((data, local)) => lyrics::State::Ready { data, local },
@@ -1140,6 +1154,9 @@ impl App {
     /// Let no file be left half done. What has not been begun is left alone.
     pub fn finish(&mut self) {
         self.stop_phone_live(true);
+        if let Some(worker) = self.saving.take() {
+            let _ = worker.join();
+        }
         if let Some(stop) = self.verifying.take() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1450,6 +1467,27 @@ impl App {
                 self.say(format!("Headphones: {trimmed}"));
             }
             Err(e) => self.complain(format!("{e:#}")),
+        }
+    }
+
+    fn save_queue(&mut self, name: &str) {
+        if self.saving.is_some() {
+            return self.say("Still saving the previous playlist");
+        }
+        let Some(folder) = self.here.as_ref().or_else(|| self.settings.folders.first()).cloned() else {
+            return self.complain("Open a music folder first");
+        };
+        let tracks = (0..self.queue.len())
+            .filter_map(|i| self.queue.song(i).map(|s| s.path.clone()))
+            .collect();
+        let tx = self.tx.clone();
+        let name = name.to_string();
+        match std::thread::Builder::new().name("playlist".into()).spawn(move || {
+            let saved = crate::playlist::save(&folder, name, tracks).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Saved(folder, saved));
+        }) {
+            Ok(worker) => self.saving = Some(worker),
+            Err(e) => self.complain(format!("Cannot save playlist: {e}")),
         }
     }
 
@@ -3314,6 +3352,7 @@ impl App {
             | Command::Compare
             | Command::Headphones(_)
             | Command::Playlist(_)
+            | Command::Save(_)
             | Command::Phone(_)
             | Command::Shuffle
             | Command::Repeat
@@ -3381,6 +3420,7 @@ impl App {
             Command::Compare => self.compare(),
             Command::Headphones(spec) => self.set_headphones(spec),
             Command::Playlist(name) => self.open_playlist_by_name(name),
+            Command::Save(name) => self.save_queue(name),
             Command::Phone(stop_only) => self.toggle_phone(*stop_only),
             Command::Shuffle => {
                 self.alter("shuffle".into(), None, Queue::toggle_shuffle);

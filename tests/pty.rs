@@ -2462,6 +2462,37 @@ fn an_empty_playlist_never_verifies_the_configured_library() {
 }
 
 #[test]
+fn save_queue_as_a_new_playlist() {
+    let dir = home("save-queue");
+    let lib = copies(&dir, "music");
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.keys("G\r ga");
+    t.see("Harbour added");
+    t.keys(":save ../bad\r");
+    t.see("Choose a playlist name");
+    assert!(!lib.join("bad.m3u8").exists());
+    t.keys(":save Late Mix\r");
+    t.see("Saved Late Mix");
+    let file = lib.join("Playlists/Late Mix.m3u8");
+    let saved = fs::read_to_string(&file).unwrap();
+    let tracks: Vec<_> = saved
+        .lines()
+        .filter_map(|line| line.strip_prefix("file://"))
+        .map(|line| line.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(tracks, ["1.mp3", "2.flac", "3.m4a", "4.opus", "1.mp3"]);
+    t.keys("C:save Late Mix\r");
+    t.see("already exists");
+    assert_eq!(fs::read_to_string(file).unwrap(), saved);
+    t.keys(":pl Late Mix\r");
+    t.see("Playlist: Late Mix");
+    t.see("5 songs");
+}
+
+#[test]
 fn m3u8_playlists_keep_order_and_resume() {
     let dir = home("m3u8");
     let lib = copies(

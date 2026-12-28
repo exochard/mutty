@@ -35,7 +35,8 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
     let takes = app.takes(spec);
     // Names there are many of show once it is this command that is typed.
     let is_long = takes.len() > 6 && !typed.starts_with(spec.name);
-    if (spec.takes_any() && !typed.starts_with(spec.name)) || is_long || matches!(spec.name, "seek" | "volume") {
+    if (spec.takes_any() && !typed.starts_with(spec.name)) || is_long || matches!(spec.name, "seek" | "volume" | "save")
+    {
         let example = match spec.name {
             "volume" => Some(format!("{:.0}", app.volume)),
             "theme" => Some(app.theme_name().to_string()),

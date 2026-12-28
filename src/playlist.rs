@@ -1,10 +1,13 @@
 //! Playlists in `.m3u8` and `.m3u` files: parsing entries, resolving relative
 //! paths without touching the disk, and keeping track order intact.
 
+use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::text::clean;
+use crate::text::{clean, quoted};
 
 /// A playlist read from a `.m3u8` or `.m3u` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +30,61 @@ pub fn parse(path: &Path) -> anyhow::Result<Playlist> {
     let bytes = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(parse_text(path, &text))
+}
+
+/// Publish only a complete file. An existing playlist, including one created
+/// by another player during the write, always wins.
+pub fn save(folder: &Path, name: String, tracks: Vec<PathBuf>) -> anyhow::Result<Playlist> {
+    use anyhow::{Context, bail, ensure};
+    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, open, openat, renameat_with, unlinkat};
+    ensure!(
+        !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\']) && !name.contains(char::is_control),
+        "Choose a playlist name without a path"
+    );
+    ensure!(!tracks.is_empty(), "The queue is empty");
+    let dir = folder.join("Playlists");
+    match fs::create_dir(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(e).context(format!("Cannot create {}", dir.display()));
+        }
+        _ => {}
+    }
+    let parent = open(
+        &dir,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("Cannot open {}", dir.display()))?;
+    let file = format!("{name}.m3u8");
+    let part = format!(".mutty-{}.part", std::process::id());
+    let fd = openat(
+        &parent,
+        &part,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )?;
+    let write = || -> anyhow::Result<()> {
+        let mut out = std::io::BufWriter::new(fs::File::from(fd));
+        writeln!(out, "#EXTM3U\n#PLAYLIST:{name}")?;
+        for path in &tracks {
+            writeln!(out, "file://{}", quoted(&std::path::absolute(path)?))?;
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        match renameat_with(&parent, &part, &parent, &file, RenameFlags::NOREPLACE) {
+            Err(rustix::io::Errno::EXIST) => bail!("Playlist {name} already exists"),
+            result => Ok(result?),
+        }
+    };
+    if let Err(e) = write() {
+        let _ = unlinkat(&parent, &part, AtFlags::empty());
+        return Err(e);
+    }
+    Ok(Playlist {
+        path: dir.join(file),
+        name,
+        tracks,
+    })
 }
 
 /// Parse playlist text as if it lived at `path`.
@@ -115,7 +173,7 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> OsString {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -131,7 +189,7 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    OsString::from_vec(out)
 }
 
 fn hex(b: u8) -> Option<u8> {
@@ -146,6 +204,15 @@ fn hex(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_urls_keep_every_byte_of_a_local_name() {
+        let file = PathBuf::from(OsString::from_vec(b"/music/one #\n%\xff.flac".to_vec()));
+        assert_eq!(
+            parse_text(Path::new("x.m3u8"), &format!("file://{}", quoted(&file))).tracks,
+            [file]
+        );
+    }
 
     #[test]
     fn parses_extm3u_with_relative_paths_and_unicode_name() {
