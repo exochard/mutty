@@ -4,7 +4,7 @@ mutty is a music player for the Linux terminal. The whole screen takes its colou
 
 ![mutty in a terminal: a library of records, then four of them played in turn, each giving the whole screen its colour](docs/mutty.webp)
 
-Records are listed on the left, with the songs of the one you choose beside them. The broken line above the songs has a piece for each, longer for a longer song. The wave under the title is drawn from the sound of the whole song.
+Records are listed on the left, with the songs of the one you choose beside them. The broken line above the songs has a piece for each, longer for a longer song. The wave under the title is drawn from the sound of the whole song. In a [wide terminal](docs/library.webp), you can see the tuning curve and the queue alongside the library.
 
 Press `f` to give the current song the whole screen:
 
@@ -29,6 +29,7 @@ mutty --check
 mutty                 # this folder if it has songs, or ~/Music
 mutty ~/Downloads/live
 mutty song.flac other.mp3
+mutty "Late Mix.m3u8"
 ```
 
 It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between songs, and uses about 1% of one processor core while playing.
@@ -38,7 +39,9 @@ It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between
 | `Enter` | play the song, record or folder under the cursor |
 | `Space`&nbsp;`n`&nbsp;`p` | pause, next, previous |
 | `←`&nbsp;`→` | seek 5 seconds, or 60 with `Shift` |
-| `j`&nbsp;`k`&nbsp;`h`&nbsp;`l` | move up and down, and from list to list |
+| `j`&nbsp;`k` | move down or up within the focused pane |
+| `h`&nbsp;`l` | move to a neighbouring list |
+| `Tab`&nbsp;`Shift-Tab` | cycle through the lists in either direction |
 | `/` | search as you type; `Enter` goes to the song |
 | `o` | go to the current song |
 | `f` | give the current song the whole screen |
@@ -53,19 +56,32 @@ It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between
 | `s`&nbsp;`r` | shuffle, repeat |
 | `b` | hide or show the column on the left |
 | `N` | draw the musical notes as they sound |
-| `:` | every command |
-| `?` | every key |
+| `L` | show or hide lyrics |
+| `:` | find a command for this pane |
+| `?` | see which keys work here |
 | `q` | quit |
 
 `x` opens the menu, here in a smaller window:
 
 ![The menu, in three columns: what can be done with the song, with its record and with its artist](docs/menu.webp)
 
-`:` lists the commands and narrows the list as you type. Other words for a command work too: `silence` finds `mute`. Some commands take a value, as in `:seek 1:30` or `:theme nord`. You can bind any of them to a key.
+The highlighted heading tells you which pane has the keys. Press `:` to see its actions first. Type a few letters to narrow the list, use the arrows or `Ctrl-j` and `Ctrl-k` to choose a row, then press Enter. You can search the descriptions too. Typing `silence` finds `mute`.
 
-![The commands that begin with "re", each with what it does, and its key where it has one](docs/commands.webp)
+Use `:focus queue` to jump to Next, `:focus albums` for Records or `:focus library` to return to the songs. Type `:focus` to see the other destinations. Any command can go in `[keys]`, for example `Q = "focus queue"`. Playback keys such as Space and `n` work across panes.
 
-**The queue.** Songs you add play after the current one, in the order you added them and before the rest of the list; `A` puts one first. They are marked `+1`, `+2`, and stay queued when you start another record.
+![With Next focused, the command list starts with actions to play, move, remove or save queued songs](docs/commands.webp)
+
+**The queue.** Songs you add play after the current one, in the order you added them and before the rest of the list. They are marked `+1`, `+2`, and stay queued when you start another record. In the queue, `J` and `K` move a row down and up, `A` puts it first and `d` removes it. To change tags or trash a file, choose the song in the library.
+
+**Playlists.** Open an M3U or M3U8 file from the shell, choose it under Playlists, or type `:pl Late Mix`. The library shows the songs it has found on disk. `:save Late Mix` writes the whole queue, including repeats, to `Playlists/Late Mix.m3u8` under the folder you opened or the first configured music folder. Choose a new name each time. Existing playlists stay intact.
+
+**Lyrics.** Press `L` or type `:focus lyrics`. For `song.flac`, mutty looks for `song.lrc` beside it. With no local lyrics or cached result, it sends the title, artist and available album and duration to LRCLIB. Lyrics are off by default. In synced lyrics, use `j` and `k` to pick a line, then Enter to jump there or Esc to follow playback again. `:lyrics reload` skips the cache.
+
+**Check a record.** In the library, `:verify` compares the selected album's track lengths with published releases. `:verify all` checks the open collection. From the shell, try `mutty --verify "Late Mix.m3u8"`. Lookups use album and artist names on Deezer, iTunes and MusicBrainz. Differences are for you to review. The check leaves the files alone.
+
+**Wired Android audio.** Install ADB and scrcpy, enable USB debugging on the phone and run `adb start-server`. Connect the cable and allow this computer on the phone. Select the phone under Places and press Enter, or type `:phone`. If needed, set `scrcpy_server` in `[phone]` to the server file from your scrcpy installation.
+
+The default `audio_source = "output"` captures device audio and silences the phone speakers. Use `"playback"` for apps that support duplicating playback on Android 13 or later. While live, Space, `n` and `p` control the phone. `:phone stop` pauses it and leaves your local song ready to resume with Space. Set `ANDROID_ADB_SERVER_PORT=0` to disable discovery.
 
 **Your files.** `e` and `D` act on the song or record under the cursor, or on everything you have marked. `:rename artist` renames an artist on all their records in the open folder. mutty writes the tags of Opus, Vorbis, FLAC and MP3 files and leaves the file names alone. Only the fields you edit change; covers, other tags and the sound stay byte for byte. It reads the new file back before it replaces the old one. `D` moves files to your desktop's trash, and `u` brings them back.
 

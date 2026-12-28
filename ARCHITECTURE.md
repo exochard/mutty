@@ -8,6 +8,11 @@ mutty is one process. libmpv decodes and plays inside it, and ratatui draws the 
 | --- | --- | --- |
 | main (`main.rs`, `app.rs`) | all state, and every byte written to the terminal | |
 | `mpv-events` (`engine.rs`) | waiting for the events of the playing core | `EngineEvent` |
+| `playlist` | a snapshot of the queue, written as a new M3U8 file | `Saved` |
+| `verify` | release lookups and track matching for the selected albums | `Verified` after each album |
+| `lyrics` | local lyrics, the cache and the LRCLIB retry deadline | `Lyrics` |
+| `phone-watch`, `phone-start`, `phone-meta` | ADB discovery, stream setup and the current media session | `Phone` |
+| `phone-scrcpy`, `phone-pcm` | the helper connection and audio socket | audio to mpv through a pipe, levels to the waveform |
 | `input` | crossterm's reader | keys, clicks, pastes, sizes |
 | `scan` (`library.rs`) | the walk through the music folders; reads tags and covers on all processors. Changes to files come before it (`files.rs`) | `Filed`, `Scanned` |
 | `covers` (`gallery.rs`) | the covers on screen: decoding them and making them dots; half as many as there are processors | `Ready`, when more are; `Cover`, for a song the scan has not come to |
@@ -31,6 +36,12 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `art.rs`: which cover a song and its record have, and the copy of each cover on this machine. `cover.rs`: the colours in a cover, and the sleeve made from it in the size it is drawn in. `gallery.rs`: makes the sleeves in the background, the first on screen first, and keeps them while there is room.
 - `dots.rs`: cells as dots, eight or two to each. It knows the character for every pattern of dots, and leaves each cell of a cover the two colours that come closest to it.
 - `app.rs`: what each key, click and message does.
+- `focus.rs` identifies the target inside the current pane. Key bindings, typed commands and menus consult the same rules. The command list and key help put actions for that target first.
+- `playlist.rs` reads local M3U entries and saves queues. The writer creates a temporary file beside the destination and renames it only if the destination is still free.
+- `verify.rs` looks up album releases and matches tracks. The shell and the player use the same matcher and cache.
+- `lyrics.rs` reads sidecars and fetches missing lyrics. `ui/lyrics.rs` follows the playback clock unless the listener has selected a line.
+- `phone/adb.rs` speaks to the local ADB server. `phone/live.rs` owns the temporary helper and the PCM stream. `phone/mod.rs` ties the stream and metadata to one connection attempt.
+- `edges.rs` measures padding at joins between tracks. `ui/tuning.rs` draws the current tone curve.
 - `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/letters.rs` has the large letters, `ui/lines.rs` the lines between the panes. `ui/stage.rs` has the title and the wave, `ui/about.rs` the facts of the song that plays, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/form.rs` the names that are edited, `ui/commands.rs` the commands while one is typed, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.
 - `desktop.rs`: MPRIS, for media keys and panels. The main loop hands it a copy of what plays when something in it is new; what others ask for comes back as a `Wish`.
@@ -42,6 +53,9 @@ Workers report through one channel. The main loop draws, waits for a message or 
 
 ## Invariants
 
+- Duration, codec and playback events carry the mpv entry that produced them. An update from an earlier entry cannot change the position restored by Undo.
+- A phone connection replaces local playback only when mpv accepts the pipe. The local queue keeps its paused position. Each connection owns a stop flag, and only events carrying the active flag can attach a stream or change its metadata. A change of device ends the session.
+- The lyrics worker serializes cache updates across songs. Local files and cached lyrics are still available while LRCLIB requests are on hold.
 - mpv's playlist holds the song that plays and the one after it. That is what makes the change between them gapless. Everything else about order belongs to `Queue`. Changes to what comes next go through `App::alter`, which first catches up with mpv, then tells it, and keeps a copy of the queue from before if something changed. Starting another song keeps such a copy with what it cut off.
 - Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. Undo goes back to such a copy. Where the change had started a song, the one it cut off goes on, or the music stops if there was none. Otherwise the song that plays goes on, what has been heard since the change does not come again, and all else still does.
 - `Playback::waits` is a song that is on without its file being open: one from the last time, or one that could not be heard because its disk or the audio output is away. It has a second to go on from and counts as paused, so ask `is_on` where a song is shown or sought, and `is_playing` where mpv has to have it.
