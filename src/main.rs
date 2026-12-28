@@ -18,6 +18,7 @@ mod form;
 mod gallery;
 mod layout;
 mod library;
+mod listening;
 mod lyrics;
 mod mpv;
 mod notes;

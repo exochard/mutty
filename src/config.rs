@@ -141,6 +141,7 @@ pub struct Symbols {
     pub repeat_one: String,
     /// Beside a song that is marked.
     pub marked: String,
+    pub favorite: String,
     /// Before the name of a record, in its colour.
     #[serde(deserialize_with = "letter")]
     pub record: char,

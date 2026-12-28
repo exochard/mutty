@@ -168,7 +168,9 @@ mod tests {
     fn facts(form: &Form) -> Vec<(String, Vec<(Fact, To)>)> {
         let told = |change: Change| match change {
             Change::Tell(song, facts) => (song.title.clone(), facts),
-            Change::Retell(..) | Change::Trash(_) | Change::Fetch(_) => panic!("a form only tells facts"),
+            Change::Retell(..) | Change::Trash(..) | Change::Fetch(_) | Change::Playlist(_) => {
+                panic!("a form only tells facts")
+            }
         };
         form.changes().unwrap().into_iter().map(told).collect()
     }

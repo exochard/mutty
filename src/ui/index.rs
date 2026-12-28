@@ -158,17 +158,6 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         c.rule(area, y, vec![title], count);
     }
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
-    if let Some(playlist) = app.browser.open_playlist() {
-        if !records.is_empty() && height > 0 {
-            y += 1;
-            if height > 1 {
-                c.text(at.within(PAD, PAD), y, "Playlist", c.colors.quiet);
-                y += 1;
-            }
-            record_named(c, app, 0, true, at, y, &playlist.name);
-        }
-        return;
-    }
     let rows = rows(app, height);
     let shown = window(&rows, open, height);
     for row in &rows[shown] {
@@ -222,21 +211,9 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32)
     let Some(song) = app.browser.song(app.browser.records()[i].start) else {
         return;
     };
-    record_named(c, app, i, is_open, at, y, song.album_name());
-}
-
-fn record_named(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32, label: &str) {
+    let label = song.album_name();
     let focused = app.focus == Pane::Index && app.index_row == IndexRow::Album;
-    let Some(song) = app.browser.song(app.browser.records()[i].start) else {
-        return;
-    };
-    let plays = if app.browser.open_playlist().is_some() {
-        app.queue
-            .current()
-            .is_some_and(|now| app.browser.songs().any(|s| s.path == now.path))
-    } else {
-        app.queue.current().is_some_and(|now| now.shares_record(song))
-    };
+    let plays = app.queue.current().is_some_and(|now| now.shares_record(song));
     let accent = c.accent(song);
     let cursor = c.colors.cursor();
     let (mark, name) = match is_open {
@@ -272,14 +249,10 @@ fn record_named(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y
 /// Every record under its artist, with free rows between them if there is room.
 fn rows(app: &App, height: usize) -> Vec<Row> {
     let mut rows = Vec::new();
-    let songs = app.browser.records().iter().map(|songs| app.browser.song(songs.start));
-    let mut before = None;
-    for (i, song) in songs.enumerate() {
-        let owner = song.map(|song| song.owner());
-        if owner != before {
+    for (i, songs) in app.browser.records().iter().enumerate() {
+        if app.browser.starts_artist(songs.start) {
             rows.extend((i > 0).then_some(Row::Blank));
             rows.push(Row::Owner(i));
-            before = owner;
         }
         rows.push(Row::Record(i));
     }

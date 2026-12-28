@@ -83,6 +83,15 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// Connection-local URIs must never become playable after a restart.
+    pub fn local(&self) -> Self {
+        let mut local = self.clone();
+        let on = self.at.and_then(|at| self.id(at));
+        local.change().retain(|e| !e.song.on_phone());
+        local.at = on.and_then(|id| local.place(id));
+        local
+    }
+
     /// A queue that was kept, with the song it stopped at on again.
     pub fn resumed(mut self) -> Self {
         self.at.take_if(|at| *at >= self.entries.len());
@@ -551,6 +560,20 @@ mod tests {
 
     fn order(q: &Queue) -> Vec<u16> {
         q.entries.iter().map(|e| e.song.no).collect()
+    }
+
+    #[test]
+    fn a_saved_mixed_queue_keeps_only_the_local_entries_and_their_position() {
+        let mut phone = song(3);
+        Arc::make_mut(&mut phone).path = "mutty-phone://1/3".into();
+        let mut q = Queue::default();
+        q.replace([phone.clone(), song(1), phone, song(2)], 3);
+        let kept = q.local().resumed();
+        assert_eq!(order(&kept), [1, 2]);
+        assert_eq!(kept.at(), Some(1));
+        q.jump(2);
+        assert_eq!(q.local().resumed().at(), None);
+        assert_eq!(order(&q), [3, 1, 3, 2]);
     }
 
     #[test]

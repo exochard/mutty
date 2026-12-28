@@ -44,6 +44,11 @@ It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between
 | `Alt-h`&nbsp;`Alt-j`&nbsp;`Alt-k`&nbsp;`Alt-l` | move to the pane on the left, below, above or on the right |
 | `Tab`&nbsp;`Shift-Tab` | cycle through the lists in either direction |
 | `/` | search as you type. `Enter` goes to the song and `Esc` takes you back to the pane you came from |
+| `{`&nbsp;`}` | jump to the previous or next album |
+| `(`&nbsp;`)` | jump to the previous or next artist |
+| `Ctrl-Home`&nbsp;`Ctrl-End` | first or last row, including in search results |
+| `*`&nbsp;`F` | toggle a favorite, or open Favorites |
+| `P` | browse music stored on a connected Android phone |
 | `o` | go to the current song |
 | `f` | give the current song the whole screen |
 | `a`&nbsp;`A` | add to the queue, or play next |
@@ -74,7 +79,11 @@ Use `:focus queue` to jump to Next, `:focus albums` for Records or `:focus libra
 
 **The queue.** Songs you add play after the current one, in the order you added them and before the rest of the list. They are marked `+1`, `+2`, and stay queued when you start another record. In the queue, `J` and `K` move a row down and up, `A` puts it first and `d` removes it. To change tags or trash a file, choose the song in the library.
 
-**Playlists.** Open an M3U or M3U8 file from the shell, choose it under Playlists, or type `:pl Late Mix`. The library shows the songs it has found on disk. `:save Late Mix` writes the whole queue, including repeats, to `Playlists/Late Mix.m3u8` under the folder you opened or the first configured music folder. Choose a new name each time. Existing playlists stay intact.
+**Your library.** Press `*` on a song, a record or a group of marked songs. Open `F` or `:favorites` to find them again. If you play the same song twice, `:history` shows both plays and `:recent` shows the song once. Pausing and resuming keep the same play. `:added` lists songs by when mutty first found them, newest first. Songs found together sort by path. These lists also appear under Places. They remember local files while their folders are away.
+
+**Playlists.** Open an M3U or M3U8 file from the shell, choose it under Playlists, or type `:pl Late Mix`. To make a new playlist, use `:save Late Mix`. It writes the whole queue, including repeats, to `Playlists/Late Mix.m3u8` under the folder you opened or the first configured music folder. It refuses to overwrite an existing file.
+
+Use `:append Late Mix` to add the selection to an existing playlist. In the open playlist, `J` and `K` move a song down and up. `U` removes just that entry, even when the song appears twice. Missing files stay in the playlist. `:playlist-name Night Drive` changes the title and keeps the filename. `:trash-playlist` asks before moving the playlist file to the trash. The songs stay on disk. Press `u` to undo an edit.
 
 **Lyrics.** Press `L` or type `:focus lyrics`. For `song.flac`, mutty looks for `song.lrc` beside it. With no local lyrics or cached result, it sends the title, artist and available album and duration to LRCLIB. Lyrics are off by default. `:lyrics reload` skips the cache.
 
@@ -82,7 +91,11 @@ In [this example with a sample LRC file](docs/lyrics.webp), the play marker foll
 
 **Check a record.** In the library, `:verify` compares the selected album's track lengths with published releases. `:verify all` checks the open collection. From the shell, try `mutty --verify "Late Mix.m3u8"`. Lookups use album and artist names on Deezer, iTunes and MusicBrainz. Differences are for you to review. The check leaves the files alone.
 
-**Wired Android audio.** Install ADB and scrcpy, enable USB debugging on the phone and run `adb start-server`. Connect the cable and allow this computer on the phone. Select the phone under Places and press Enter, or type `:phone`. If needed, set `scrcpy_server` in `[phone]` to the server file from your scrcpy installation.
+**Music on Android.** Install ADB, enable USB debugging on your phone and run `adb start-server`. Connect the cable and allow this computer on the phone. Press `P` or type `:phone files` to browse the songs Android lists as music in shared storage. They also appear in All songs. If access fails, check the permission on the phone and press `P` again.
+
+Play a song with Enter. mutty copies it into a temporary file as it plays and fetches the next song ahead of time. A finished copy keeps playing if you unplug the phone. Seeking beyond the part already copied waits for the transfer. Phone files are read-only and stay out of saved queues, playlists and listening history.
+
+**Live Android audio.** To hear an app running on the phone, install scrcpy as well. Choose the phone model under Places and press Enter, or type `:phone`. If needed, set `scrcpy_server` in `[phone]` to the server file from your scrcpy installation.
 
 The default `audio_source = "output"` captures device audio and silences the phone speakers. Use `"playback"` for apps that support duplicating playback on Android 13 or later. While live, Space, `n` and `p` control the phone. `:phone stop` pauses it and leaves your local song ready to resume with Space. Set `ANDROID_ADB_SERVER_PORT=0` to disable discovery.
 

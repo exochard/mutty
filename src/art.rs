@@ -87,6 +87,21 @@ impl Store {
         arts.find(|art| !art.is_none()).unwrap_or(Art::NONE)
     }
 
+    /// An unnamed phone copy has no directory to search for a cover. Its
+    /// decoders use positional reads, leaving this cursor to the tag reader.
+    pub fn embedded(&self, copy: &fs::File, song: &Path) -> Art {
+        let read = || {
+            let file = lofty::probe::Probe::new(std::io::BufReader::new(copy))
+                .options(ParseOptions::new().read_properties(false))
+                .guess_file_type()
+                .ok()?
+                .read()
+                .ok()?;
+            Some(self.keep(own_picture(&file)?, song))
+        };
+        crate::term::contain(read).flatten().unwrap_or(Art::NONE)
+    }
+
     /// Take in the picture of a song. One that cannot be shown is none.
     pub fn keep(&self, picture: &[u8], song: &Path) -> Art {
         let id = name(picture);
@@ -236,7 +251,9 @@ impl Arts {
     /// What a song carries itself, or has beside it. `None` while that is not
     /// known.
     pub fn own(&self, song: &Song) -> Option<Art> {
-        song.art.or_else(|| self.found.get(&song.path).copied())
+        song.art
+            .or_else(|| self.found.get(&song.path).copied())
+            .or_else(|| song.on_phone().then_some(Art::NONE))
     }
 
     /// The cover of its record.

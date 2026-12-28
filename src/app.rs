@@ -27,11 +27,12 @@ use crate::focus::{Action, Focus, IndexRow};
 use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
+use crate::listening::{Collection, Listening};
 use crate::lyrics::{self, Lyrics};
 use crate::mpv::EntryId;
 use crate::notes::Notes;
 use crate::phone::{MediaKey, Phone, PhoneEvent};
-use crate::playlist::Playlist;
+use crate::playlist::{Edit, Playlist};
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
 use crate::resume::{Chosen, Keeper, Saved, Stand};
@@ -171,7 +172,7 @@ pub struct MenuItem {
 enum Act {
     Run(Command),
     /// Put these in the trash, now that it was asked.
-    Trash(Vec<Arc<Song>>),
+    Trash(Vec<Change>, String),
     Close,
 }
 
@@ -212,6 +213,7 @@ enum Phase {
 pub struct Playback {
     entry: Option<EntryId>,
     phase: Phase,
+    continuing: bool,
     /// The place in the queue that mpv goes on to by itself.
     next: Option<(EntryId, usize)>,
     /// Gapless end-trim currently active on `entry`, and on `next`.
@@ -432,7 +434,8 @@ impl App {
         disk: Arc<Disk>,
         tx: Sender<Msg>,
     ) -> Self {
-        let places = places(&settings.folders, here.as_ref());
+        let mut places = places(&settings.folders, here.as_ref());
+        places.extend(Collection::ALL.map(Place::Collection));
         let open = here.clone().map_or(Place::Everywhere, Place::Folder);
         let volume = settings.audio.volume;
         let hidden = settings.hide.clone();
@@ -496,6 +499,10 @@ impl App {
             row: None,
             clicked: None,
         };
+        match Listening::load() {
+            Ok(data) => app.browser.listening = data,
+            Err(error) => app.complain(format!("Cannot read listening history · {error}")),
+        }
         app.scan();
         if app.settings.tuning.on {
             app.set_tuning(true);
@@ -533,10 +540,7 @@ impl App {
         if let Some(secs) = stand.secs.filter(|_| self.queue.at().is_some()) {
             self.wait_at(secs);
         }
-        let is_open = |row: &PlaceRow| match &row.place {
-            Place::Folder(p) | Place::Playlist(p) => *p == stand.place,
-            Place::Everywhere => false,
-        };
+        let is_open = |row: &PlaceRow| row.place.saved() == stand.place;
         if self.here.is_none() && stand.place != Path::new("") {
             if let Some(place) = self.browser.places().iter().position(is_open) {
                 self.browser.go_to_place(place);
@@ -608,11 +612,13 @@ impl App {
             .and_then(|name| Chosen::new(self.settings.theme_name.clone(), name.clone()));
         let stand = Stand {
             secs: Self::standing(&self.queue, &self.playback).1,
-            place: match place.map(|row| &row.place) {
-                Some(Place::Folder(path) | Place::Playlist(path)) => path.clone(),
-                _ => PathBuf::new(),
-            },
-            song: self.browser.cursor().map(Path::to_path_buf).unwrap_or_default(),
+            place: place.map(|row| row.place.saved().to_owned()).unwrap_or_default(),
+            song: self
+                .browser
+                .cursor()
+                .filter(|p| p.is_absolute())
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
             volume: Chosen::new(self.settings.audio.volume, self.volume),
             muted: self.muted,
             tuning: Chosen::new(self.settings.tuning.on, self.tuning.is_on),
@@ -770,7 +776,7 @@ impl App {
     fn folders(&self) -> Vec<PathBuf> {
         let folder = |row: &PlaceRow| match &row.place {
             Place::Folder(folder) => Some(folder.clone()),
-            Place::Everywhere | Place::Playlist(_) => None,
+            Place::Everywhere | Place::Playlist(_) | Place::Phone | Place::Collection(_) => None,
         };
         self.browser.places().iter().rev().filter_map(folder).collect()
     }
@@ -952,6 +958,20 @@ impl App {
 
     fn sync_places(&mut self) {
         let mut all_places = places(&self.settings.folders, self.here.as_ref());
+        let one = all_places.len() == 1;
+        all_places.extend(Collection::ALL.map(Place::Collection));
+        if self
+            .phone
+            .state
+            .as_ref()
+            .and_then(crate::phone::PhoneState::serial)
+            .is_some()
+        {
+            if one {
+                all_places.insert(0, Place::Everywhere);
+            }
+            all_places.push(Place::Phone);
+        }
         let mut all_playlists: Vec<Playlist> = self.playlists.values().flatten().cloned().collect();
         all_playlists.sort_by(|a, b| {
             crate::text::fold(&a.name)
@@ -965,10 +985,7 @@ impl App {
         self.browser.set_playlists(all_playlists);
         self.browser.set_places(all_places);
         if let Some(wanted) = &self.awaited_place {
-            let is_wanted = |row: &PlaceRow| match &row.place {
-                Place::Folder(p) | Place::Playlist(p) => p == wanted,
-                Place::Everywhere => false,
-            };
+            let is_wanted = |row: &PlaceRow| row.place.saved() == wanted;
             if let Some(at) = self.browser.places().iter().position(is_wanted) {
                 self.browser.go_to_place(at);
                 self.awaited_place = None;
@@ -977,7 +994,13 @@ impl App {
     }
 
     fn show_folders(&mut self) {
-        let library = Library::new(self.folders.values().flatten().cloned());
+        let library = Library::new(
+            self.folders
+                .values()
+                .flatten()
+                .chain(&self.phone.catalog.songs)
+                .cloned(),
+        );
         self.arts.records = library.arts();
         self.browser.set_library(library);
     }
@@ -1007,6 +1030,9 @@ impl App {
                 self.sync_places();
             }
             ScanNews::Songs(songs) => {
+                if let Err(why) = self.browser.listening.discover(songs.iter().map(|s| s.path.as_path())) {
+                    self.complain(format!("{why:#}"));
+                }
                 self.reading.remove(&scanned.folder);
                 self.away.retain(|folder| *folder != scanned.folder);
                 self.folders.insert(scanned.folder.clone(), songs);
@@ -1058,6 +1084,21 @@ impl App {
             Filed::Done { back, failed, read } => (back, failed, read),
         };
         let Some(work) = self.at_work.take() else { return };
+        for change in &back {
+            if let Change::Playlist(edit) = change {
+                let moved = edit.moved.filter(|&(_, from)| {
+                    self.browser.at() == from && self.browser.open_playlist().is_some_and(|p| p.path == edit.path)
+                });
+                let updated = crate::playlist::parse_text(&edit.path, &edit.before);
+                for list in self.playlists.values_mut().flatten().filter(|pl| pl.path == edit.path) {
+                    *list = updated.clone();
+                }
+                self.sync_places();
+                if let Some((to, _)) = moved {
+                    self.browser.go_to(to);
+                }
+            }
+        }
         let trouble = failed.first().map(|(change, why)| {
             let name = change.path().file_name().unwrap_or_default();
             let name = clean(&name.to_string_lossy());
@@ -1071,7 +1112,7 @@ impl App {
             Then::Keep(told) => {
                 let gone = |change: &Change| match change {
                     Change::Fetch(trashed) => Some(trashed.from.clone()),
-                    Change::Tell(..) | Change::Retell(..) | Change::Trash(_) => None,
+                    Change::Tell(..) | Change::Retell(..) | Change::Trash(..) | Change::Playlist(_) => None,
                 };
                 let gone: Vec<PathBuf> = back.iter().filter_map(gone).collect();
                 let queue = self.queue.clone();
@@ -1227,6 +1268,15 @@ impl App {
             EngineEvent::Update(entry, _) if self.playback.entry != Some(entry) => {}
             EngineEvent::Update(_, Update::Running) if self.playback.phase == Phase::Asked => {}
             EngineEvent::Update(_, Update::Running) => {
+                if self.playback.phase == Phase::Opening
+                    && !self.playback.continuing
+                    && let Some(song) = self.queue.current().filter(|s| !s.on_phone())
+                {
+                    match self.browser.listening.played(&song.path) {
+                        Ok(()) => self.browser.refresh_collections(),
+                        Err(why) => self.complain(format!("{why:#}")),
+                    }
+                }
                 self.playback.phase = Phase::Open;
                 self.playback.failed = None;
                 match self.playback.wanted.take() {
@@ -1320,6 +1370,7 @@ impl App {
         self.playback.codec.clear();
         self.playback.sample_rate = 0.0;
         self.playback.phase = Phase::Asked;
+        self.playback.continuing = false;
         self.playback.position = 0.0;
         self.playback.read_at = None;
         self.playback.wanted = None;
@@ -1497,6 +1548,9 @@ impl App {
     }
 
     fn save_queue(&mut self, name: &str) {
+        if (0..self.queue.len()).any(|i| self.queue.song(i).is_some_and(|s| s.on_phone())) {
+            return self.complain("Playlists need local files");
+        }
         if self.saving.is_some() {
             return self.say("Still saving the previous playlist");
         }
@@ -1514,6 +1568,38 @@ impl App {
         }) {
             Ok(worker) => self.saving = Some(worker),
             Err(e) => self.complain(format!("Cannot save playlist: {e}")),
+        }
+    }
+
+    fn favorite(&mut self) {
+        let (songs, _) = self.chosen(Scope::Chosen);
+        if songs.is_empty() || songs.iter().any(|song| song.on_phone()) {
+            return self.say("Choose local songs for favorites");
+        }
+        let paths: Vec<_> = songs.iter().map(|s| s.path.as_path()).collect();
+        match self.browser.listening.toggle(&paths) {
+            Ok(added) => {
+                self.marked.clear();
+                self.browser.refresh_collections();
+                self.say(if added {
+                    "Added to favorites"
+                } else {
+                    "Removed from favorites"
+                });
+            }
+            Err(why) => self.complain(format!("{why:#}")),
+        }
+    }
+
+    fn collection(&mut self, kind: Collection) {
+        if let Some(at) = self
+            .browser
+            .places()
+            .iter()
+            .position(|row| row.place == Place::Collection(kind))
+        {
+            self.open_place(at);
+            self.show_pane(Pane::Records);
         }
     }
 
@@ -1535,10 +1621,76 @@ impl App {
                 self.awaited_place = None;
                 self.index_row = IndexRow::Album;
                 self.browser.go_to_place(at);
-                self.focus = Pane::Records;
+                self.show_pane(Pane::Records);
                 self.say(format!("Playlist: {label}"));
             }
             None => self.complain(format!("No playlist matching {name:?}")),
+        }
+    }
+
+    fn edit_playlist(&mut self, command: &Command) {
+        if self.is_at_work() {
+            return;
+        }
+        let append = match command {
+            Command::Append(name) => Some(name.as_str()),
+            _ => None,
+        };
+        if append == Some("") || matches!(command, Command::PlaylistName(name) if name.is_empty()) {
+            let prefix = if append.is_some() { "append " } else { "playlist-name " };
+            self.typing = Some((Typing::Command, prefix.to_string().into()));
+            self.choice = 0;
+            return;
+        }
+        let list = match append {
+            Some(name) => self.browser.playlist_named(name),
+            None => self.browser.open_playlist(),
+        };
+        let Some(list) = list else {
+            return self.say("Choose a playlist by its full name");
+        };
+        let at = self.browser.at();
+        let slot = |row| self.browser.playlist_slot(row);
+        let mut target = None;
+        let (edit, told) = match command {
+            Command::Append(_) => {
+                let (songs, _) = self.chosen(Scope::Chosen);
+                let paths = songs.iter().map(|s| s.path.clone()).collect();
+                (Edit::Append(paths), format!("Added to {}", list.name))
+            }
+            Command::PlaylistName(name) => (Edit::Name(name.clone()), format!("Named {name}")),
+            Command::TrashPlaylist => {
+                let change = Change::Trash(list.path.clone(), Some(list.source.clone()));
+                return self.confirm_trash(format!("Playlist · {}", list.name), vec![change]);
+            }
+            Command::Unlist => {
+                let Some(i) = slot(at) else {
+                    return self.say("Choose a playlist song");
+                };
+                (Edit::Remove(i), format!("Removed from {}", list.name))
+            }
+            Command::Move(by) => {
+                let to = browser::step(at, *by, self.browser.songs().len());
+                if at == to {
+                    return;
+                }
+                let (Some(a), Some(b)) = (slot(at), slot(to)) else {
+                    return;
+                };
+                target = Some(to);
+                (Edit::Swap(a, b), format!("Moved in {}", list.name))
+            }
+            _ => return,
+        };
+        match list.edit(edit) {
+            Ok(mut edit) => {
+                if append.is_some() {
+                    self.marked.clear();
+                }
+                edit.moved = target.map(|to| (at, to));
+                self.change(vec![Change::Playlist(edit)], Then::Keep(told));
+            }
+            Err(error) => self.complain(error.to_string()),
         }
     }
 
@@ -1564,6 +1716,20 @@ impl App {
         }
     }
 
+    fn phone_files(&mut self) {
+        let Some(at) = self.browser.places().iter().position(|row| row.place == Place::Phone) else {
+            let Some(state) = &self.phone.state else {
+                return self.say("No Android phone connected");
+            };
+            return self.say(format!("Android phone · {}", state.badge(false)));
+        };
+        if self.phone.music_error.is_some() {
+            self.phone.read_music(self.tx.clone());
+        }
+        self.open_place(at);
+        self.show_pane(Pane::Records);
+    }
+
     fn stop_phone_live(&mut self, pause_phone: bool) {
         let live = self.phone.is_live();
         self.phone.stop_live(pause_phone);
@@ -1577,16 +1743,51 @@ impl App {
         match event {
             PhoneEvent::State(state) => {
                 let serial = |s: &crate::phone::PhoneState| s.serial().map(str::to_owned);
-                let changed = self.phone.state.as_ref().and_then(serial) != state.as_ref().and_then(serial);
+                let old = self.phone.state.as_ref().and_then(serial);
+                let changed = old != state.as_ref().and_then(serial);
                 self.phone.state = state;
                 if self.phone.state.is_none() && self.index_row == IndexRow::Phone {
                     self.index_row = IndexRow::Place;
                 }
-                if changed && (self.phone.is_live() || self.phone.connecting()) {
-                    self.stop_phone_live(false);
-                    self.say("Phone disconnected");
+                if changed {
+                    if old.is_some() {
+                        self.stop_phone_live(false);
+                        self.catch_up();
+                        let gone = paths(self.phone.catalog.songs.iter());
+                        self.marked.retain(|s| !s.on_phone());
+                        self.playback.failed = None;
+                        self.queue.forget(&gone);
+                        for before in &mut self.before {
+                            before.queue = before.queue.local();
+                        }
+                        self.say("Phone disconnected");
+                    }
+                    self.phone.read_music(self.tx.clone());
+                    self.sync_places();
+                    self.show_folders();
+                    self.follow();
                 }
             }
+            PhoneEvent::Songs(flag, result) if self.phone.connected(&flag) => {
+                self.phone.indexing = false;
+                match result {
+                    Ok(catalog) => {
+                        self.phone.catalog = catalog;
+                        self.show_folders();
+                    }
+                    Err(why) => self.phone.music_error = Some(why),
+                }
+            }
+            PhoneEvent::File(flag, path, result) if self.phone.connected(&flag) => match result {
+                Ok(art) => {
+                    self.arts.found.insert(path, art);
+                }
+                Err(why) => {
+                    if let Some(song) = self.phone.catalog.songs.iter().find(|s| s.path == path) {
+                        self.complain(format!("{} · {why}", song.title));
+                    }
+                }
+            },
             PhoneEvent::Track(stop, track) if self.phone.accepts(&stop) => self.phone.track = track,
             PhoneEvent::LiveReady {
                 stop,
@@ -1698,6 +1899,12 @@ impl App {
         let current = self.queue.current().cloned();
         let place = self.queue.upcoming();
         let next = place.and_then(|p| self.queue.song(p)).cloned();
+        crate::phone::copy::retain(current.as_deref(), next.as_deref());
+        if let Some(song) = &next
+            && let Err(why) = self.phone.prepare(song, &self.covers, self.tx.clone())
+        {
+            self.complain(format!("{} · {why}", song.title));
+        }
         let (end_cur, start_next) = match &current {
             Some(cur) => self.join_cut(cur, next.as_deref()),
             None => (None, None),
@@ -1925,6 +2132,11 @@ impl App {
     }
 
     fn play_from(&mut self, place: usize, secs: f64) {
+        if let Some(song) = self.queue.song(place)
+            && let Err(why) = self.phone.prepare(song, &self.covers, self.tx.clone())
+        {
+            return self.complain(format!("{} · {why}", song.title));
+        }
         self.stop_phone_live(true);
         self.queue.jump(place);
         let Some(song) = self.queue.current().cloned() else {
@@ -1967,7 +2179,7 @@ impl App {
     }
 
     /// The song under the cursor. A record is spoken for by its first.
-    fn here(&self) -> Option<Arc<Song>> {
+    pub(crate) fn here(&self) -> Option<Arc<Song>> {
         if let Some(search) = &self.browser.search {
             return self.browser.song(search.hit()?).cloned();
         }
@@ -2289,7 +2501,8 @@ impl App {
             MenuItem { label, key, act }
         };
         let (songs, is_one) = self.chosen(Scope::Chosen);
-        if songs.is_empty() {
+        let playlist = self.editing_playlist() || self.context() == Focus::Playlists;
+        if songs.is_empty() && !playlist {
             return;
         }
         let is_queued = |song: &Arc<Song>| self.queue.which_added(&song.path).is_some();
@@ -2334,6 +2547,22 @@ impl App {
             chosen.push(("Remove", Command::Remove));
         }
         let is_place = self.focus == Pane::Index && self.index_row == IndexRow::Place && self.marked.is_empty();
+        if !is_place && !songs.iter().any(|s| s.on_phone()) {
+            let favorite = songs.iter().all(|song| self.browser.listening.favorite(&song.path));
+            chosen.push((if favorite { "Unfavorite" } else { "Favorite" }, Command::Favorite));
+            if self.browser.places().iter().any(|r| r.place.is_playlist()) {
+                chosen.push(("Add to playlist", Command::Append(String::new())));
+            }
+        }
+        if self.editing_playlist() && !songs.is_empty() && self.marked.is_empty() {
+            if self.browser.at() > 0 {
+                chosen.push(("Move up", Command::Move(-1)));
+            }
+            if self.browser.at() + 1 < self.browser.songs().len() {
+                chosen.push(("Move down", Command::Move(1)));
+            }
+            chosen.push(("Remove from playlist", Command::Unlist));
+        }
         let on_disk = |scope| {
             [
                 ("Rename", Command::Rename(scope)),
@@ -2383,6 +2612,19 @@ impl App {
         } else {
             chosen.extend(on_disk(Scope::Chosen).into_iter().filter(|_| !is_place));
             about(told(&songs), "", chosen);
+        }
+        if playlist && let Some(list) = self.browser.open_playlist() {
+            if songs.is_empty() {
+                sections.clear();
+            }
+            sections.push(Section {
+                name: list.name.clone(),
+                kind: "playlist",
+                items: vec![
+                    item(("Rename playlist", Command::PlaylistName(String::new()))),
+                    item(("Trash playlist", Command::TrashPlaylist)),
+                ],
+            });
         }
         self.menu = Some(Menu {
             sections,
@@ -2457,10 +2699,8 @@ impl App {
         let items = self.menu.take().into_iter().flat_map(|menu| menu.sections);
         match items.flat_map(|section| section.items).nth(row).map(|item| item.act) {
             Some(Act::Run(command)) => return self.run(&command),
-            Some(Act::Trash(songs)) => {
-                let told = format!("{} moved to the trash", told(&songs));
-                let trash = |song: &Arc<Song>| Change::Trash(song.path.clone());
-                self.change(songs.iter().map(trash).collect(), Then::Keep(told));
+            Some(Act::Trash(changes, told)) => {
+                self.change(changes, Then::Keep(told));
             }
             Some(Act::Close) | None => {}
         }
@@ -2514,6 +2754,10 @@ impl App {
             self.say("Choose a song or a record");
             return None;
         }
+        if songs.iter().any(|song| song.on_phone()) {
+            self.say("Phone music is read-only");
+            return None;
+        }
         let name = match scope {
             Scope::Artist if songs.len() == 1 => songs[0].album_artist.clone(),
             Scope::Artist => format!("{}, {} songs", songs[0].album_artist, songs.len()),
@@ -2536,6 +2780,7 @@ impl App {
             };
             self.browser.alike(&song, Scope::Album)
         };
+        let songs: Vec<_> = songs.into_iter().filter(|song| !song.on_phone()).collect();
         let albums = verify::group_by_album(&songs);
         if albums.is_empty() {
             return self.say("No tagged album to verify");
@@ -2622,12 +2867,20 @@ impl App {
         let Some((name, songs)) = self.on_disk(scope) else {
             return;
         };
+        let changes = songs
+            .iter()
+            .map(|song| Change::Trash(song.path.clone(), None))
+            .collect();
+        self.confirm_trash(name, changes);
+    }
+
+    fn confirm_trash(&mut self, name: String, changes: Vec<Change>) {
         let key = |command| self.key_of(&command);
         let items = vec![
             MenuItem {
                 label: "Move to the trash",
                 key: key(Command::Play(Scope::Chosen)),
-                act: Act::Trash(songs),
+                act: Act::Trash(changes, format!("{name} moved to the trash")),
             },
             MenuItem {
                 label: "Keep",
@@ -2683,7 +2936,9 @@ impl App {
             self.hold(!self.playback.paused);
         } else if self.queue.len() > 0 {
             // One that waits goes on, and any other begins.
+            let continuing = self.playback.waits;
             self.play_from(self.queue.at().unwrap_or(0), self.playback.position());
+            self.playback.continuing = continuing;
         } else {
             self.play(Scope::Chosen);
         }
@@ -3178,10 +3433,19 @@ impl App {
                 let row = self.choices(text.text()).nth(self.choice);
                 text = row.map_or(text, |row| row.line.into());
             }
-            _ => match stepped(key) {
-                Some(way) => by = way,
-                None => drop(text.key(key)),
-            },
+            _ => {
+                let moving = kind == Typing::Search
+                    && (!matches!(key.code, KeyCode::Char(_)) || key.modifiers.contains(KeyModifiers::CONTROL));
+                by = match self.keys().command(key).filter(|_| moving) {
+                    Some(Command::Pages(pages)) => self.page() * pages,
+                    Some(Command::Top) => i32::MIN,
+                    Some(Command::Bottom) => i32::MAX,
+                    _ => stepped(key).unwrap_or_else(|| {
+                        text.key(key);
+                        0
+                    }),
+                };
+            }
         }
         if by != 0 {
             self.typing = Some((kind, text));
@@ -3264,7 +3528,7 @@ impl App {
                 .map(|s| (*s).to_string())
                 .chain(["off".into()])
                 .collect(),
-            "playlist" => self
+            "playlist" | "append" => self
                 .browser
                 .places()
                 .iter()
@@ -3507,6 +3771,14 @@ impl App {
             | Command::Clear
             | Command::Move(_)
             | Command::Mark(_)
+            | Command::Favorite
+            | Command::Artist(_)
+            | Command::Album(_)
+            | Command::Append(_)
+            | Command::PlaylistName(_)
+            | Command::TrashPlaylist
+            | Command::Unlist
+            | Command::Collection(_)
             | Command::Show(_)
             | Command::Menu
             | Command::Undo
@@ -3535,6 +3807,7 @@ impl App {
             | Command::Playlist(_)
             | Command::Save(_)
             | Command::Phone(_)
+            | Command::PhoneFiles
             | Command::Shuffle
             | Command::Repeat
             | Command::View(_)
@@ -3575,6 +3848,9 @@ impl App {
         match command {
             Command::Rows(by) => self.step(*by),
             Command::Pages(by) => self.step(by * self.page()),
+            Command::Artist(step) | Command::Album(step) => {
+                self.browser.jump(*step, matches!(command, Command::Artist(_)))
+            }
             Command::Top => self.step(i32::MIN),
             Command::Bottom => self.step(i32::MAX),
             Command::Pane(to) => self.move_focus(*to),
@@ -3594,6 +3870,10 @@ impl App {
             Command::AddNext(scope) => self.add(*scope, true),
             Command::Remove => self.remove(),
             Command::Clear => self.clear(),
+            Command::Move(_) if self.editing_playlist() => self.edit_playlist(command),
+            Command::Append(_) | Command::Unlist | Command::PlaylistName(_) | Command::TrashPlaylist => {
+                self.edit_playlist(command)
+            }
             Command::Move(by) => self.carry(if *by > 0 { Step::Next } else { Step::Previous }),
             Command::Mark(scope) => self.mark(*scope),
             Command::Show(scope) => self.show(*scope),
@@ -3621,8 +3901,11 @@ impl App {
             Command::Compare => self.compare(),
             Command::Headphones(spec) => self.set_headphones(spec),
             Command::Playlist(name) => self.open_playlist_by_name(name),
+            Command::Favorite => self.favorite(),
+            Command::Collection(kind) => self.collection(*kind),
             Command::Save(name) => self.save_queue(name),
             Command::Phone(stop_only) => self.toggle_phone(*stop_only),
+            Command::PhoneFiles => self.phone_files(),
             Command::Shuffle => {
                 self.alter("shuffle".into(), None, Queue::toggle_shuffle);
                 self.say(if self.queue.shuffled { "Shuffled" } else { "In order" });
@@ -3658,7 +3941,7 @@ impl App {
             Command::Rescan if self.reading.is_empty() => {
                 self.say("Reading the music folders again");
                 self.scan();
-                self.arts.found.clear();
+                self.arts.found.retain(|path, _| !path.is_absolute());
                 return Next::ReadCovers;
             }
             Command::Rescan => {}

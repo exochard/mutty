@@ -230,6 +230,9 @@ impl Known {
 
     fn save(&self) {
         let songs = self.songs.iter().filter_map(|(path, (entry, numbers))| {
+            if !path.is_absolute() {
+                return None;
+            }
             Some((path.as_os_str().as_bytes(), entry, numbers.as_ref()?.as_slice()))
         });
         let songs: Vec<_> = songs.collect();

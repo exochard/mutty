@@ -43,11 +43,12 @@ pub enum To {
 }
 
 pub enum Change {
+    Playlist(crate::playlist::Revision),
     /// Give a song other facts than it is shown with.
     Tell(Arc<Song>, Vec<(Fact, To)>),
     /// Put back what the tags said.
     Retell(PathBuf, Told),
-    Trash(PathBuf),
+    Trash(PathBuf, Option<Arc<str>>),
     Fetch(Trashed),
 }
 
@@ -85,7 +86,12 @@ pub enum Filed {
 
 /// Make changes one after the other, and tell of each.
 pub fn make(changes: Vec<Change>, folders: &[Scanner], tell: impl Fn(Filed)) {
-    let paths: Vec<PathBuf> = changes.iter().map(|change| change.path().to_path_buf()).collect();
+    let paths: Vec<PathBuf> = changes
+        .iter()
+        .map(Change::path)
+        .filter(|p| !crate::playlist::is_playlist(p))
+        .map(Path::to_owned)
+        .collect();
     let (mut back, mut failed) = (Vec::new(), Vec::new());
     for (count, change) in (1..).zip(changes) {
         match change.make() {
@@ -113,8 +119,9 @@ impl Change {
     /// The file it is about, where it belongs.
     pub fn path(&self) -> &Path {
         match self {
+            Change::Playlist(edit) => &edit.path,
             Change::Tell(song, _) => &song.path,
-            Change::Retell(path, _) | Change::Trash(path) => path,
+            Change::Retell(path, _) | Change::Trash(path, _) => path,
             Change::Fetch(trashed) => &trashed.from,
         }
     }
@@ -122,15 +129,43 @@ impl Change {
     /// Make it, and tell what takes it back. When it fails, the file is as it was.
     fn make(&self) -> Result<Change> {
         Ok(match self {
+            Change::Playlist(edit) => {
+                ensure!(
+                    fs::symlink_metadata(&edit.path)?.is_file(),
+                    "playlist is no longer a regular file"
+                );
+                rewrite(&edit.path, |bytes| {
+                    ensure!(bytes == edit.before.as_bytes(), "playlist changed since the last scan");
+                    Ok((edit.after.as_bytes().to_vec(), ()))
+                })?;
+                Change::Playlist(crate::playlist::Revision {
+                    path: edit.path.clone(),
+                    before: edit.after.clone(),
+                    after: edit.before.clone(),
+                    moved: edit.moved.map(|(from, to)| (to, from)),
+                })
+            }
             Change::Tell(song, facts) => Change::Retell(
                 song.path.clone(),
                 rewrite(&song.path, |bytes| tell(song, bytes, facts))?,
             ),
             Change::Retell(path, told) => Change::Retell(path.clone(), rewrite(path, |bytes| retell(bytes, told))?),
-            Change::Trash(path) => Change::Fetch(trash(path)?),
+            Change::Trash(path, snapshot) => {
+                if let Some(snapshot) = snapshot {
+                    ensure!(
+                        fs::symlink_metadata(path)?.is_file(),
+                        "playlist is no longer a regular file"
+                    );
+                    ensure!(
+                        fs::read(path)? == snapshot.as_bytes(),
+                        "playlist changed since the last scan"
+                    );
+                }
+                Change::Fetch(trash(path)?)
+            }
             Change::Fetch(trashed) => {
                 fetch(trashed)?;
-                Change::Trash(trashed.from.clone())
+                Change::Trash(trashed.from.clone(), None)
             }
         })
     }

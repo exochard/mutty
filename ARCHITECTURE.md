@@ -12,6 +12,7 @@ mutty is one process. libmpv decodes and plays inside it, and ratatui draws the 
 | `verify` | release lookups and track matching for the selected albums | `Verified` after each album |
 | `lyrics` | local lyrics, the cache and the LRCLIB retry deadline | `Lyrics` |
 | `phone-watch`, `phone-start`, `phone-meta` | ADB discovery, stream setup and the current media session | `Phone` |
+| `phone-music`, `phone-file` | MediaStore queries, ADB sync reads and embedded covers | `Phone` with the connection that requested the work |
 | `phone-scrcpy`, `phone-pcm` | the helper connection and audio socket | audio to mpv through a pipe, levels to the waveform |
 | `input` | crossterm's reader | keys, clicks, pastes, sizes |
 | `scan` (`library.rs`) | the walk through the music folders; reads tags and covers on all processors. Changes to files come before it (`files.rs`) | `Filed`, `Scanned` |
@@ -32,15 +33,17 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `template.rs`: lines of text with `{fields}` and marks for bold, quiet and accent.
 - `browser.rs` keeps the selected song, row and scroll position for each folder and playlist. The row distinguishes repeats in a playlist. While a saved playlist is loading, the folder on screen keeps its own position. `queue.rs` owns the playing order and the songs added by hand. `resume.rs` saves both. Playback time, the queue cursor and the selected lyric line belong to the matching queue snapshot.
 - `library.rs`: songs, their sorting, the scan and its cache. `disk.rs`: who goes first on the disk with the music.
+- `listening.rs` stores a local path once, in discovery order. Favorites and plays refer to it by index. The browser resolves those indices against the current folders. History keeps every play and Recently played takes only the newest one per path.
 - `files.rs`: changing the tags of songs, and the trash. `tags.rs`: the tags of a file as the bytes they are, taken out and put back. `form.rs`: the names, dates and numbers of songs while they are edited, and what has to be written then. `typed.rs`: a line of text with a cursor in it.
 - `art.rs`: which cover a song and its record have, and the copy of each cover on this machine. `cover.rs`: the colours in a cover, and the sleeve made from it in the size it is drawn in. `gallery.rs`: makes the sleeves in the background, the first on screen first, and keeps them while there is room.
 - `dots.rs`: cells as dots, eight or two to each. It knows the character for every pattern of dots, and leaves each cell of a cover the two colours that come closest to it.
 - `app.rs`: what each key, click and message does.
 - `focus.rs` identifies the target inside the current pane. Key input, menus and help use the same bindings, with the target's overrides applied to the global keys. Directional moves follow the rectangles of visible panes. List navigation can also open a drawer. Cancelling search restores the original view and focus.
-- `playlist.rs` reads local M3U entries and saves queues. The writer creates a temporary file beside the destination and renames it only if the destination is still free.
+- `playlist.rs` maps each M3U entry to its source line. A new queue export claims a free filename. Edits use the file worker, which checks the previous contents before replacing a playlist. Undo checks the edited contents before restoring the original bytes.
 - `verify.rs` looks up album releases and matches tracks. The shell and the player use the same matcher and cache.
 - `lyrics.rs` reads sidecars and fetches missing lyrics. `ui/lyrics.rs` follows the playback clock unless the listener has selected a line.
-- `phone/adb.rs` speaks to the local ADB server. `phone/live.rs` owns the temporary helper and the PCM stream. `phone/mod.rs` ties the stream and metadata to one connection attempt.
+- `phone/adb.rs` speaks to the local ADB server. `phone/live.rs` owns the temporary helper and the PCM stream. `phone/songs.rs` joins MediaStore columns by numeric ID. Remote paths travel only in sync requests. A phone song in the library has a URI scoped to the connection.
+- `phone/copy.rs` holds the current and upcoming copies in unnamed files. `mpv/stream.rs` gives each decoder a reader with its own offset. A read ahead of the writer waits for data, cancellation or failure. Pulling the cable wakes blocked readers and leaves completed files readable.
 - `edges.rs` measures padding at joins between tracks. `ui/tuning.rs` draws the current tone curve.
 - `tuning/compare.rs` renders blind comparisons offline. It aligns the processed audio using the filter chain's delay and matches the loudness of the two excerpts before publishing the directory.
 - `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/letters.rs` has the large letters, `ui/lines.rs` the lines between the panes. `ui/stage.rs` has the title and the wave, `ui/about.rs` the facts of the song that plays, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/form.rs` the names that are edited, `ui/commands.rs` the commands while one is typed, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
@@ -55,7 +58,8 @@ Workers report through one channel. The main loop draws, waits for a message or 
 ## Invariants
 
 - Duration, codec and playback events carry the mpv entry that produced them. An update from an earlier entry cannot change the position restored by Undo.
-- A phone connection replaces local playback only when mpv accepts the pipe. The local queue keeps its paused position. Each connection owns a stop flag, and only events carrying the active flag can attach a stream or change its metadata. A change of device ends the session.
+- Live phone audio replaces local playback only when mpv accepts the pipe. The local queue keeps its paused position. Live capture and the music index have separate stop flags. Only events carrying the active flag can update either one, even when the same serial reconnects.
+- A local play enters history on the first running event for the opening entry. A resumed position continues the same play. Players lock a separate file and reread the listening state before replacing it, so a stale snapshot cannot overwrite another player's changes.
 - The lyrics worker serializes cache updates across songs. Local files and cached lyrics are still available while LRCLIB requests are on hold.
 - mpv's playlist holds the song that plays and the one after it. That is what makes the change between them gapless. Everything else about order belongs to `Queue`. Changes to what comes next go through `App::alter`, which first catches up with mpv, then tells it, and keeps a copy of the queue from before if something changed. Starting another song keeps such a copy with what it cut off.
 - Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. Undo goes back to such a copy. Where the change had started a song, the one it cut off goes on, or the music stops if there was none. Otherwise the song that plays goes on, what has been heard since the change does not come again, and all else still does.

@@ -167,8 +167,38 @@ pub fn exec(addr: SocketAddr, serial: &str, cmd: &str) -> Result<Vec<u8>> {
     let mut stream = transport(addr, serial)?;
     request(&mut stream, &format!("exec:{cmd}"))?;
     let mut out = Vec::new();
-    stream.take(MAX_RESPONSE as u64).read_to_end(&mut out)?;
+    stream.take(MAX_RESPONSE as u64 + 1).read_to_end(&mut out)?;
+    ensure!(out.len() <= MAX_RESPONSE, "ADB response too large");
     Ok(out)
+}
+
+/// RECV takes the path verbatim, including spaces, quotes and commas.
+pub(super) fn receive(
+    addr: SocketAddr,
+    serial: &str,
+    path: &str,
+    mut data: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut stream = transport(addr, serial)?;
+    request(&mut stream, "sync:")?;
+    stream.write_all(b"RECV")?;
+    stream.write_all(&u32::try_from(path.len())?.to_le_bytes())?;
+    stream.write_all(path.as_bytes())?;
+    let mut bytes = vec![0; SYNC_CHUNK];
+    loop {
+        let mut header = [0; 8];
+        stream.read_exact(&mut header).context("Phone transfer interrupted")?;
+        let len = u32::from_le_bytes(header[4..].try_into()?) as usize;
+        match &header[..4] {
+            b"DONE" => return Ok(()),
+            b"FAIL" => bail!("Phone denied file access"),
+            b"DATA" if (1..=SYNC_CHUNK).contains(&len) => {
+                stream.read_exact(&mut bytes[..len])?;
+                data(&bytes[..len])?;
+            }
+            _ => bail!("Invalid phone transfer"),
+        }
+    }
 }
 
 /// Start a long-running command on `serial` via `exec:` and return the live stream.

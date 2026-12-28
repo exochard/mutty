@@ -215,6 +215,7 @@ impl Edges {
             let saved: Vec<(Vec<u8>, u64, Edge)> = self
                 .known
                 .iter()
+                .filter(|(path, _)| path.is_absolute())
                 .filter_map(|(path, (size, edge))| Some((path.as_os_str().as_bytes().to_vec(), *size, (*edge)?)))
                 .collect();
             // A cache that cannot be written leaves playback unaffected.

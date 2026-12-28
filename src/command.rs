@@ -66,6 +66,8 @@ pub enum Command {
     /// Move the cursor by rows; negative is up.
     Rows(i32),
     Pages(i32),
+    Album(Step),
+    Artist(Step),
     Top,
     Bottom,
     Pane(PaneMove),
@@ -104,9 +106,16 @@ pub enum Command {
     Compare,
     Headphones(String),
     Playlist(String),
+    Append(String),
+    Unlist,
+    PlaylistName(String),
+    TrashPlaylist,
+    Favorite,
+    Collection(crate::listening::Collection),
     Save(String),
     /// Start/toggle wired Android live audio (`false`) or stop it (`true`).
     Phone(bool),
+    PhoneFiles,
     Shuffle,
     Repeat,
     Search,
@@ -148,9 +157,16 @@ impl Command {
             Command::Compare => "compare: raw, tuned".into(),
             Command::Headphones(name) => format!("headphones {name}"),
             Command::Playlist(name) => format!("playlist {name}"),
+            Command::Append(name) => format!("add to playlist {name}"),
+            Command::Unlist => "remove from playlist".into(),
+            Command::PlaylistName(name) => format!("name playlist {name}"),
+            Command::TrashPlaylist => "trash playlist".into(),
+            Command::Favorite => "toggle favorite".into(),
+            Command::Collection(kind) => kind.label().into(),
             Command::Save(name) => format!("save queue as {name}"),
             Command::Phone(false) => "phone live audio".into(),
             Command::Phone(true) => "stop phone audio".into(),
+            Command::PhoneFiles => "browse phone music".into(),
             Command::Shuffle => "shuffle".into(),
             Command::Repeat => "repeat all, one, off".into(),
             Command::Add(scope) => of("add to queue", scope),
@@ -171,6 +187,8 @@ impl Command {
             Command::Song => "song screen".into(),
             Command::Rescan => "rescan folders".into(),
             Command::Rows(_) => "up, down".into(),
+            Command::Album(_) => "previous, next album".into(),
+            Command::Artist(_) => "previous, next artist".into(),
             Command::Pages(_) => "half a page".into(),
             Command::Top | Command::Bottom => "first, last".into(),
             Command::Pane(PaneMove::Across(side)) => format!(
@@ -248,6 +266,9 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("phone", &["stop"], "stop wired phone live audio", |c| {
                 matches!(c, Command::Phone(true))
             }),
+            spec("phone", &["files"], "browse music on the phone", |c| {
+                matches!(c, Command::PhoneFiles)
+            }),
             spec("next", &[], "the next song", |c| matches!(c, Command::Skip(Step::Next))),
             spec("previous", &[], "start the song again, then the one before", |c| {
                 matches!(c, Command::Skip(Step::Previous))
@@ -317,12 +338,39 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("search", &[], "find songs by any word", |c| {
                 matches!(c, Command::Search)
             }),
+            spec("favorite", &[], "add to favorites or remove", |c| {
+                matches!(c, Command::Favorite)
+            }),
+            spec("favorites", &[], "favorite songs", |c| {
+                matches!(c, Command::Collection(crate::listening::Collection::Favorites))
+            }),
+            spec("recent", &[], "recently played songs", |c| {
+                matches!(c, Command::Collection(crate::listening::Collection::Recent))
+            }),
+            spec("added", &[], "recently added songs", |c| {
+                matches!(c, Command::Collection(crate::listening::Collection::Added))
+            }),
+            spec("history", &[], "playback history with repeats", |c| {
+                matches!(c, Command::Collection(crate::listening::Collection::History))
+            }),
             spec("show playing", &[], "go to the song that plays", |c| {
                 matches!(c, Command::Locate)
             }),
             spec("show", ALIKE, "go to its {}", |c| matches!(c, Command::Show(_))),
             spec("playlist", &["name"], "open playlist {}", |c| {
                 matches!(c, Command::Playlist(_))
+            }),
+            spec("append", &["name"], "add selection to playlist {}", |c| {
+                matches!(c, Command::Append(_))
+            }),
+            spec("unlist", &[], "remove this playlist entry", |c| {
+                matches!(c, Command::Unlist)
+            }),
+            spec("playlist-name", &["name"], "rename the open playlist", |c| {
+                matches!(c, Command::PlaylistName(_))
+            }),
+            spec("trash-playlist", &[], "move the playlist file to the trash", |c| {
+                matches!(c, Command::TrashPlaylist)
             }),
             spec("rescan", &[], "read the music folders again", |c| {
                 matches!(c, Command::Rescan)
@@ -335,6 +383,12 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("up", &[], "a row up", |c| matches!(c, Command::Rows(-1))),
             spec("down", &[], "a row down", |c| matches!(c, Command::Rows(1))),
             spec("page", SIDES, "half a page {}", |c| matches!(c, Command::Pages(_))),
+            spec("album", STEPS, "jump to the {} album", |c| {
+                matches!(c, Command::Album(_))
+            }),
+            spec("artist", STEPS, "jump to the {} artist", |c| {
+                matches!(c, Command::Artist(_))
+            }),
             spec("top", &[], "the first row", |c| matches!(c, Command::Top)),
             spec("bottom", &[], "the last row", |c| matches!(c, Command::Bottom)),
             spec("focus", &["library"], "go to {}", |c| matches!(c, Command::GoTo(_))),
@@ -410,7 +464,7 @@ impl Spec {
 
     /// It takes any number or free-form value, and the words listed are examples.
     pub fn takes_any(&self) -> bool {
-        matches!(self.name, "seek" | "volume" | "headphones" | "save")
+        matches!(self.name, "seek" | "volume" | "headphones" | "save" | "playlist-name")
     }
 
     /// The command with each word it takes, as it would be typed.
@@ -482,6 +536,7 @@ impl FromStr for Command {
     type Err = String;
 
     fn from_str(line: &str) -> Result<Self, String> {
+        use crate::listening::Collection;
         let words: Vec<&str> = line.split_whitespace().collect();
         let parsed = match words[..] {
             ["play", ref of @ ..] => scope(of).map(Command::Play),
@@ -496,9 +551,14 @@ impl FromStr for Command {
             ["compare" | "ab"] => Some(Command::Compare),
             ["headphones" | "hp", ref rest @ ..] if !rest.is_empty() => Some(Command::Headphones(rest.join(" "))),
             ["playlist" | "pl", ref rest @ ..] if !rest.is_empty() => Some(Command::Playlist(rest.join(" "))),
+            ["append", ref rest @ ..] => Some(Command::Append(rest.join(" "))),
+            ["unlist"] => Some(Command::Unlist),
+            ["playlist-name", ref rest @ ..] => Some(Command::PlaylistName(rest.join(" "))),
+            ["trash-playlist"] => Some(Command::TrashPlaylist),
             ["save", ref rest @ ..] if !rest.is_empty() => Some(Command::Save(rest.join(" "))),
             ["phone"] => Some(Command::Phone(false)),
             ["phone", "stop"] => Some(Command::Phone(true)),
+            ["phone", "files"] => Some(Command::PhoneFiles),
             ["shuffle"] => Some(Command::Shuffle),
             ["repeat"] => Some(Command::Repeat),
             ["add", "next", ref of @ ..] => scope(of).map(Command::AddNext),
@@ -516,10 +576,17 @@ impl FromStr for Command {
             ["clear"] => Some(Command::Clear),
             ["move", to] => up_or_down(to).map(Command::Move),
             ["search"] => Some(Command::Search),
+            ["favorite"] => Some(Command::Favorite),
+            ["favorites"] => Some(Command::Collection(Collection::Favorites)),
+            ["recent"] => Some(Command::Collection(Collection::Recent)),
+            ["added"] => Some(Command::Collection(Collection::Added)),
+            ["history"] => Some(Command::Collection(Collection::History)),
             ["song"] => Some(Command::Song),
             ["up"] => Some(Command::Rows(-1)),
             ["down"] => Some(Command::Rows(1)),
             ["page", to] => up_or_down(to).map(Command::Pages),
+            ["album", to] => step(to).map(Command::Album),
+            ["artist", to] => step(to).map(Command::Artist),
             ["top"] => Some(Command::Top),
             ["bottom"] => Some(Command::Bottom),
             ["pane", to] => side(to).map(|side| Command::Pane(PaneMove::Across(side))),

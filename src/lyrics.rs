@@ -107,7 +107,9 @@ impl Fetcher {
     /// Look up lyrics for `song`: sidecar `.lrc` first, then cache, then LRCLIB.
     /// Returns `(lyrics, is_local)`.
     pub fn fetch(&mut self, song: &Song, force_refresh: bool) -> Result<(Lyrics, bool)> {
-        if let Some(local) = read_sidecar(&song.path) {
+        if !song.on_phone()
+            && let Some(local) = read_sidecar(&song.path)
+        {
             return Ok((local, true));
         }
         let key = cache_key(song);

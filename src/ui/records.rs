@@ -15,7 +15,6 @@ use super::{Marks, asked, blend, bold, called, counted, letters, looked_for};
 use crate::app::{App, Hit, Typing};
 use crate::config::{Columns, Field, PaneStyle};
 use crate::layout::{Pane, Spot};
-use crate::playlist::Playlist;
 use crate::text::{self, clock, fit, width};
 
 /// Rows of a sleeve from which a record has room around it.
@@ -81,6 +80,9 @@ pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
         return room;
     }
     let shape = Shape::of(app, style);
+    if app.browser.list_name().is_some() {
+        return shape.height(app.browser.songs().len()).min(i32::from(room)) as u16;
+    }
     let room = i32::from(room);
     let mut rows = 0;
     for songs in app.browser.records().iter().skip(app.browser.open_record()) {
@@ -98,7 +100,7 @@ impl crate::browser::Scroll {
     pub(super) fn draw(&mut self, c: &mut Canvas, app: &App, style: &PaneStyle, spot: &Spot) {
         let place = app.browser.places().get(app.browser.open_place());
         let playlist = app.browser.open_playlist();
-        let count = if playlist.is_some() {
+        let count = if app.browser.list_name().is_some() {
             counted(app.browser.songs().len(), "song")
         } else {
             counted(app.browser.records().len(), "record")
@@ -112,10 +114,24 @@ impl crate::browser::Scroll {
         let area = c.heading(spot.area, heading, vec![Span::styled(count, c.colors.quiet)]);
         c.clip = area;
         let shape = Shape::of(app, style);
-        let records = app.browser.records();
+        let whole = 0..app.browser.songs().len();
+        let ordered = !whole.is_empty() && app.browser.list_name().is_some();
+        let records = if ordered {
+            std::slice::from_ref(&whole)
+        } else {
+            app.browser.records()
+        };
         if records.is_empty() {
             let state = match playlist {
+                _ if place.is_some_and(|p| p.place == crate::browser::Place::Phone) => {
+                    if app.phone.indexing {
+                        "Reading phone music…"
+                    } else {
+                        app.phone.music_error.as_deref().unwrap_or("No music on the phone")
+                    }
+                }
                 _ if !app.reading.is_empty() => "Reading songs…",
+                _ if app.browser.collection().is_some() => app.browser.collection().unwrap().empty(),
                 Some(list) if list.tracks.is_empty() => "Empty playlist",
                 Some(_) => "No playlist tracks found in this library",
                 None => "No songs in this folder",
@@ -128,7 +144,7 @@ impl crate::browser::Scroll {
             );
             return;
         }
-        let open = app.browser.open_record();
+        let open = if ordered { 0 } else { app.browser.open_record() };
         // Rows from the first record to each of them, with a line between them.
         let mut tops = vec![0];
         for songs in records {
@@ -168,7 +184,7 @@ impl crate::browser::Scroll {
                     songs: songs.clone(),
                     cursor: (i == open).then(|| app.browser.at()),
                     marks: &marks,
-                    playlist,
+                    playlist: app.browser.list_name(),
                 };
                 record.draw(c, Cells::of(area), y);
             }
@@ -203,7 +219,7 @@ struct Record<'a> {
     /// The song under the cursor, in the record that is open.
     cursor: Option<usize>,
     marks: &'a Marks<'a>,
-    playlist: Option<&'a Playlist>,
+    playlist: Option<&'a str>,
 }
 
 impl Record<'_> {
@@ -212,7 +228,7 @@ impl Record<'_> {
         if self.songs.len() >= 100 {
             for (field, size) in &mut cols {
                 if *field == Field::No {
-                    *size = Constraint::Length(3);
+                    *size = Constraint::Length(self.songs.len().ilog10() as u16 + 1);
                 }
             }
         }
@@ -258,7 +274,11 @@ impl Record<'_> {
         let scrolled = if is_open && held > 0 { (edge - y).max(0) } else { 0 };
         let head = top + scrolled;
         let name = if is_open { c.colors.bright } else { c.colors.text };
-        let heading = self.playlist.map_or(first.album_name(), |p| p.name.as_str());
+        let heading = if self.app.browser.collection().is_some() {
+            cover_song.album_name()
+        } else {
+            self.playlist.unwrap_or_else(|| first.album_name())
+        };
         c.standing(text, head, heading, shape.name, bold(name));
 
         let cols = if self.playlist.is_some() {
@@ -268,7 +288,9 @@ impl Record<'_> {
         };
         let columns = columns(&cols, text);
         let below = head + i32::from(shape.name);
-        let subtitle: String = if self.playlist.is_some() {
+        let subtitle: String = if self.app.browser.collection().is_some() {
+            cover_song.album_artist.clone()
+        } else if self.playlist.is_some() {
             let artists: HashSet<&str> = self
                 .songs
                 .clone()
@@ -408,6 +430,9 @@ impl Record<'_> {
                 // Marks are for what is done next, so they go before the rest.
                 Field::Mark if plays && !self.marks.is_marked(song) => self.app.sign().to_string(),
                 Field::Mark if show_suspect => "!".to_string(),
+                Field::Mark if note.is_none() && self.app.browser.listening.favorite(&song.path) => {
+                    self.app.settings.symbols.favorite.clone()
+                }
                 Field::Mark => note.clone().unwrap_or_default(),
                 Field::No if self.playlist.is_some() => (at - self.songs.start + 1).to_string(),
                 field => fact(*field, song),
@@ -518,7 +543,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             songs: songs.clone(),
             cursor: shown.is_empty().then_some(*song),
             marks: &marks,
-            playlist: app.browser.open_playlist(),
+            playlist: None,
         };
         record.draw(c, Cells::of(area), y + 1);
         shown.push(at);

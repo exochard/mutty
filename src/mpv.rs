@@ -8,6 +8,8 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};
 
+mod stream;
+
 mod ffi {
     use std::ffi::{c_char, c_int, c_ulong, c_void};
 
@@ -188,6 +190,7 @@ impl Mpv {
         }
         // SAFETY: the handle is live and not yet initialized.
         check(unsafe { ffi::mpv_initialize(mpv.raw()) }, || "mpv_initialize".into())?;
+        stream::register(&mpv)?;
         Ok(mpv)
     }
 

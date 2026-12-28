@@ -53,6 +53,10 @@ pub struct Song {
 }
 
 impl Song {
+    pub fn on_phone(&self) -> bool {
+        self.path.as_os_str().as_encoded_bytes().starts_with(b"mutty-phone://")
+    }
+
     pub fn year(&self) -> Option<u16> {
         self.date.map(|d| d.year)
     }

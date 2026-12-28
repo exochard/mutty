@@ -801,6 +801,8 @@ fn a_queue_of_broken_files_stops() {
     command.args(&files);
     let mut t = Term::run(home, command);
     t.see("b does not play");
+    t.keys(":history\r");
+    t.see("No plays in this library yet");
     t.keys("r");
     t.see("repeat");
     t.keys("q");
@@ -1457,12 +1459,13 @@ fn the_page_of_keys_shields_what_it_covers() {
 fn short_key_help_keeps_each_heading_with_its_first_command() {
     let mut t = Term::start("short-help", &[music()]);
     t.see("Orchard");
-    t.resize(90, 29);
+    t.resize(90, 28);
     t.keys("\r?");
     let page = t.see("pane below");
-    assert!(!page.contains("Queue"), "{page}");
+    assert!(!page.contains("Files"), "{page}");
     t.keys("j");
-    t.see("Queue");
+    let page = t.see("to the trash");
+    assert!(page.contains("Files"), "{page}");
 }
 
 #[test]
@@ -2790,6 +2793,185 @@ fn an_empty_playlist_never_verifies_the_configured_library() {
 }
 
 #[test]
+fn collections_survive_restart_and_keep_replays_separate() {
+    let dir = home("listening");
+    let lib = copies(&dir, ".music/songs");
+    fs::write(
+        dir.join("config/mutty/config.toml"),
+        format!("folders = [{lib:?}]\ntheme = \"terminal\"\n{TITLE}[audio]\noutput = \"null\"\n"),
+    )
+    .unwrap();
+    let mut t = Term::run(dir.clone(), Command::new(BIN));
+    t.see("Orchard");
+    t.keys("G*");
+    t.see("Added to favorites");
+    t.keys("\r");
+    t.see("0:01 / 1:00");
+    t.keys("  :seek 20\r");
+    t.see("0:21 / 1:00");
+    t.keys("\r");
+    t.see("0:01 / 1:00");
+    t.keys(" :history\r");
+    t.see("History");
+    t.see("2 songs");
+    t.keys(":recent\r");
+    t.see("Recently played");
+    t.see("1 song");
+    t.keys(":favorites\r");
+    t.see("Favorites");
+    t.keys("q");
+    assert!(t.ended().success());
+    fs::copy(lib.join("1.mp3"), lib.join("late.mp3")).unwrap();
+    let mut t = Term::run(dir, Command::new(BIN));
+    t.see("Favorites");
+    t.see("1 song");
+    t.keys("*");
+    t.see("No favorites yet");
+    t.keys(":added\r");
+    t.see("Recently added");
+    t.see("5 songs");
+    t.keys("ga");
+    t.see("Harbour added");
+    t.keys(" ");
+    t.see("0:02 / 1:00");
+    t.keys(":history\r");
+    t.see("2 songs");
+}
+
+#[test]
+fn favorites_follow_folders_out_of_the_library_and_back_in() {
+    let dir = home("favorite-folders");
+    // Keep the terminal's working directory out of the sources under test.
+    let lib = copies(&dir, ".music/library");
+    let other = dir.join(".music/other");
+    fs::create_dir_all(&other).unwrap();
+    fs::copy(lib.join("4.opus"), other.join("4.opus")).unwrap();
+    let folders = |path: &Path| {
+        let text = format!("folders = [{path:?}]\n{TITLE}[audio]\noutput = \"null\"\n");
+        fs::write(dir.join("new-config"), text).unwrap();
+        fs::rename(dir.join("new-config"), dir.join("config/mutty/config.toml")).unwrap();
+    };
+    folders(&lib);
+    let mut t = Term::run(dir.clone(), Command::new(BIN));
+    t.see("Orchard");
+    t.keys("g*F");
+    t.see("Favorites");
+    t.see("1 song");
+    folders(&other);
+    t.see("No favorites yet");
+    folders(&lib);
+    t.see("Harbour");
+    t.see("1 song");
+}
+
+#[test]
+fn unreadable_listening_data_survives_an_edit_and_playback_continues() {
+    let dir = home("listening-corrupt");
+    let file = dir.join("state/mutty/listening");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"unknown state").unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(music());
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.keys("G*");
+    t.see("Cannot update");
+    t.keys("\r");
+    t.see("0:01 / 1:00");
+    assert_eq!(fs::read(file).unwrap(), b"unknown state");
+}
+
+#[test]
+fn jumping_between_albums_artists_and_search_results() {
+    let mut t = Term::start("library-jumps", &[music()]);
+    t.see("Orchard");
+    t.keys("g}a");
+    t.see("Orchard added");
+    t.keys("(a");
+    t.see("Harbour added");
+    t.keys(")a");
+    t.see("Orchard added");
+    t.keys("/otto\x1b[1;5F\ra");
+    t.see("Way added");
+    t.keys("/otto\x1b[1;5H\ra");
+    t.see("Orchard added");
+}
+
+#[test]
+fn editing_a_playlist_preserves_hidden_rows_and_undo_restores_the_bytes() {
+    let dir = home("playlist-edit");
+    let lib = copies(&dir, "lib");
+    let file = lib.join("Set.m3u8");
+    let original = "#EXTM3U\n#EXTINF:1,First\n1.mp3\ngone.mp3\n3.m4a\n#EXTINF:1,Last\n1.mp3\n";
+    fs::write(&file, original).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.keys(":pl Set\rG:unlist\r");
+    t.see("Removed from Set");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        original.split("#EXTINF:1,Last").next().unwrap()
+    );
+    t.see("2 songs");
+    t.keys("u");
+    t.see("Undone: Removed from Set");
+    t.see("3 songs");
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    t.keys("GK");
+    t.see("Moved in Set");
+    t.keys("a");
+    t.see("Harbour added");
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .ends_with("gone.mp3\n#EXTINF:1,Last\n1.mp3\n3.m4a\n")
+    );
+    t.keys(":playlist-name Night Set\r");
+    t.see("Named Night Set");
+    t.see("Night Set");
+    t.keys(":focus places\r:focus library\rG:append Night Set\r");
+    t.see("Added to Night Set");
+    assert!(fs::read_to_string(&file).unwrap().ends_with("/4.opus\n"));
+    t.keys(":pl Night Set\r");
+    t.see("4 songs");
+    fs::write(&file, "external.mp3\n").unwrap();
+    t.keys(":unlist\r");
+    t.see("playlist changed");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "external.mp3\n");
+    t.keys(":trash-playlist\r");
+    t.see("Move to the trash");
+    t.keys("\r");
+    t.see("playlist changed");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "external.mp3\n");
+}
+
+#[test]
+fn trashing_a_playlist_and_undoing_it_updates_the_index() {
+    let dir = home("playlist-trash");
+    let lib = copies(&dir, "lib");
+    let file = lib.join("Set.m3u8");
+    fs::write(&file, "1.mp3\n").unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.keys(":pl Set\r:trash-playlist\r");
+    t.see("Move to the trash");
+    t.keys("\r");
+    t.see("Set moved to the trash");
+    assert!(!file.exists() && lib.join("1.mp3").exists());
+    t.keys(":pl Set\r");
+    t.see("No playlist matching");
+    t.keys("u");
+    t.see("Undone:");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "1.mp3\n");
+    t.keys(":pl Set\r");
+    t.see("Playlist: Set");
+}
+
+#[test]
 fn save_queue_as_a_new_playlist() {
     let dir = home("save-queue");
     let lib = copies(&dir, "music");
@@ -2925,6 +3107,7 @@ mod phone {
 
     fn serve(
         mut s: std::net::TcpStream,
+        which: &str,
         tx: Sender<String>,
         gate: Arc<AtomicBool>,
         swap: Arc<AtomicBool>,
@@ -2941,11 +3124,24 @@ mod phone {
         let id = request(&mut s)?;
         s.write_all(b"OKAY")?;
         if id == "host:track-devices" {
+            if matches!(which, "unauthorized" | "offline") {
+                let row = format!("A\t{which}\n");
+                write!(s, "{:04x}{row}", row.len())?;
+                return s.read(&mut [0u8]).map(|_| ());
+            }
             s.write_all(b"0009A\tdevice\n")?;
             while !stop.load(Ordering::Relaxed) && !swap.load(Ordering::SeqCst) {
                 sleep(Duration::from_millis(10));
             }
-            s.write_all(b"0009B\tdevice\n")?;
+            if which == "swap" {
+                s.write_all(b"0009B\tdevice\n")?;
+                return s.read(&mut [0u8]).map(|_| ());
+            }
+            s.write_all(b"0000")?;
+            while swap.load(Ordering::SeqCst) && !stop.load(Ordering::Relaxed) {
+                sleep(Duration::from_millis(10));
+            }
+            s.write_all(b"0009A\tdevice\n")?;
             let _ = s.read(&mut [0u8]);
             return Ok(());
         }
@@ -2968,7 +3164,63 @@ mod phone {
             return Ok(());
         }
         s.write_all(b"OKAY")?;
-        if cmd == "sync:" {
+        let file = match which {
+            "progressive" => Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("progressive-{}", std::process::id()))
+                .join("growing.wav"),
+            "tail-index" => music().join("3.m4a"),
+            "phone-cover" => Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("{which}-{}", std::process::id()))
+                .join("cover.mp3"),
+            _ => music().join("4.opus"),
+        };
+        if cmd.starts_with("exec:content query ") {
+            match which {
+                "denied" => return s.write_all(b"SecurityException\nmutty-done\n"),
+                "empty-phone" => return s.write_all(b"No result found.\nmutty-done\n"),
+                "interrupted" => return s.write_all(b"Row: 0 _id=42, _data=/storage/0/"),
+                _ => {}
+            }
+            let column = cmd
+                .split("--projection _id:")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            let size = fs::metadata(&file)?.len().to_string();
+            let value = match column {
+                "_data" => "/storage/emulated/0/Music/It's, $1.opus",
+                "title" if which == "stale-list" && !end.load(Ordering::Acquire) => "Old catalog",
+                "title" => "Cherry, artist=Red\u{1b}🍒",
+                "artist" => "The Trio",
+                "album" => "Midnight",
+                "_size" => &size,
+                "duration" => "60000",
+                "track" => "1",
+                _ => panic!("{column}"),
+            };
+            if which == "stale-list" && column == "track" && !end.swap(true, Ordering::SeqCst) {
+                let _ = tx.send("pending".into());
+                while !gate.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                    sleep(Duration::from_millis(10));
+                }
+                writeln!(s, "Row: 0 _id=42, {column}={value}\nmutty-done")?;
+                let _ = tx.send("released".into());
+                return Ok(());
+            }
+            writeln!(s, "Row: 0 _id=42, {column}={value}")?;
+            if which == "prefetch" {
+                let second = match column {
+                    "_data" => "/storage/emulated/0/Music/next.opus",
+                    "title" => "Second track",
+                    "track" => "2",
+                    _ => value,
+                };
+                writeln!(s, "Row: 1 _id=43, {column}={second}")?;
+            }
+            writeln!(s, "mutty-done")?;
+        } else if cmd == "sync:" {
             loop {
                 let mut h = [0; 8];
                 s.read_exact(&mut h)?;
@@ -2976,7 +3228,30 @@ mod phone {
                     break;
                 }
                 let n = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
-                s.read_exact(&mut vec![0; n])?;
+                let mut bytes = vec![0; n];
+                s.read_exact(&mut bytes)?;
+                if &h[..4] == b"RECV" {
+                    if which == "prefetch" && bytes == b"/storage/emulated/0/Music/next.opus" {
+                        let _ = tx.send("fetching next".into());
+                    } else {
+                        assert_eq!(bytes, b"/storage/emulated/0/Music/It's, $1.opus");
+                    }
+                    for (i, chunk) in fs::read(&file)?.chunks(65536).enumerate() {
+                        if which == "progressive" && i == 16 {
+                            let _ = tx.send("held".into());
+                            while !gate.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                                sleep(Duration::from_millis(10));
+                            }
+                        }
+                        if which == "short-copy" && i == 1 {
+                            return Ok(());
+                        }
+                        s.write_all(b"DATA")?;
+                        s.write_all(&(chunk.len() as u32).to_le_bytes())?;
+                        s.write_all(chunk)?;
+                    }
+                    return s.write_all(b"DONE\0\0\0\0");
+                }
             }
             s.write_all(b"OKAY\0\0\0\0")?;
         } else if cmd == "exec:getprop ro.product.model" {
@@ -2995,7 +3270,7 @@ mod phone {
         Ok(())
     }
 
-    fn exercise(which: &str) {
+    fn exercise(which: &'static str) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = channel();
@@ -3008,11 +3283,42 @@ mod phone {
                 }
                 let (t, g, w, d, e) = (tx.clone(), g.clone(), w.clone(), done.clone(), e.clone());
                 spawn(move || {
-                    let _ = serve(s, t, g, w, d, e);
+                    let _ = serve(s, which, t, g, w, d, e);
                 });
             }
         });
+        let finish = |mut t: Term| {
+            t.keys("q");
+            assert!(t.ended().success());
+            stop.store(true, Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+            server.join().unwrap();
+        };
         let dir = home(which);
+        if which == "phone-cover" {
+            cover(&dir.join("art.png"), [40, 90, 190]);
+            let made = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(music().join("4.opus"))
+                .arg("-i")
+                .arg(dir.join("art.png"))
+                .args(["-map", "0:a", "-map", "1:v", "-c:v", "copy", "-id3v2_version", "3"])
+                .arg(dir.join("cover.mp3"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        if which == "progressive" {
+            assert!(
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(music().join("4.opus"))
+                    .arg(dir.join("growing.wav"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         let lib = copies(&dir, "library");
         let scrcpy = dir.join("scrcpy");
         fs::write(&scrcpy, b"#!/bin/sh\necho scrcpy 5.2\n").unwrap();
@@ -3029,12 +3335,110 @@ mod phone {
         let mut t = Term::run(dir, cmd);
         t.see("Orchard");
         t.keys("h");
+        if matches!(which, "unauthorized" | "offline") {
+            let badge = if which == "offline" {
+                "offline"
+            } else {
+                "allow on phone"
+            };
+            t.see(badge);
+            t.keys("P");
+            t.see(&format!("Android phone · {badge}"));
+            return finish(t);
+        }
         t.see("DeviceAlpha");
         t.see("ready");
         t.keys("lG\r");
         t.see("4/4");
         t.keys(" :seek 51%\r");
         t.see("0:30 / 1:00");
+        if matches!(
+            which,
+            "denied" | "empty-phone" | "interrupted" | "progressive" | "tail-index" | "short-copy" | "phone-cover"
+        ) {
+            t.keys(":phone files\r");
+            match which {
+                "denied" => t.see("Check media access"),
+                "empty-phone" => t.see("No music on the phone"),
+                "interrupted" => t.see("Phone music list interrupted"),
+                _ => {
+                    t.see("Cherry, artist=Red");
+                    t.keys("e");
+                    t.see("Phone music is read-only");
+                    t.keys("\r");
+                    match which {
+                        "phone-cover" => {
+                            let frame = t.see("0:01 / 1:00");
+                            let picture = fs::read(t.home.join("art.png")).unwrap();
+                            let found = fs::read_dir(t.home.join("cache/mutty/covers"))
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .any(|entry| fs::read(entry.path()).is_ok_and(|bytes| bytes == picture));
+                            assert!(found, "the phone track's embedded cover was not read");
+                            frame
+                        }
+                        "tail-index" => t.see("0:00 / 0:01"),
+                        "short-copy" => t.see("Cherry, artist=Red🍒 does not play"),
+                        _ => {
+                            assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "held");
+                            t.see("0:01 / 1:00");
+                            gate.store(true, Ordering::Release);
+                            t.keys(":seek 75%\r");
+                            t.see("0:45 / 1:00")
+                        }
+                    }
+                }
+            };
+            return finish(t);
+        }
+        if which == "stale-list" {
+            assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "pending");
+            swap.store(true, Ordering::SeqCst);
+            t.see("Phone disconnected");
+            t.keys(":focus places\r");
+            swap.store(false, Ordering::SeqCst);
+            t.see("DeviceAlpha");
+            t.keys("P");
+            t.see("Cherry, artist=Red");
+            gate.store(true, Ordering::Release);
+            assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "released");
+            t.keys(" ");
+            let page = t.see("0:31 / 1:00");
+            assert!(
+                page.contains("Cherry, artist=Red") && !page.contains("Old catalog"),
+                "{page}"
+            );
+            return finish(t);
+        }
+        if which == "files" {
+            t.keys(":phone files\r");
+            t.see("Cherry, artist=Red");
+            t.keys("\r");
+            t.see("0:01 / 1:00");
+            swap.store(true, Ordering::SeqCst);
+            t.see("Phone disconnected");
+            t.keys(":seek 50%\r");
+            t.see("0:30 / 1:00");
+            swap.store(false, Ordering::SeqCst);
+            t.keys(":focus places\r");
+            t.see("DeviceAlpha");
+            t.keys(":phone files\r");
+            t.see("Midnight");
+            return finish(t);
+        }
+        if which == "prefetch" {
+            t.keys("P");
+            t.see("Second track");
+            t.keys("g\r");
+            t.see("1/2");
+            assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "fetching next");
+            t.keys("n");
+            t.see("2/2");
+            t.see("0:01 / 1:00");
+            assert!(rx.try_recv().is_err());
+            return finish(t);
+        }
         end.store(which == "failed", Ordering::Relaxed);
         if which == "stop-live" {
             t.keys(":focus phone\rkj:");
@@ -3078,6 +3482,20 @@ mod phone {
                     t.keys("h");
                     t.see("DeviceBeta");
                 }
+                "reconnect" => {
+                    swap.store(true, Ordering::SeqCst);
+                    t.see("Phone disconnected");
+                    t.see("0:30 / 1:00");
+                    assert!(rx.recv_timeout(LIMIT).unwrap().contains("exec:rm -f"));
+                    swap.store(false, Ordering::SeqCst);
+                    t.keys(":focus places\r");
+                    t.see("DeviceAlpha");
+                    t.keys(":phone\r");
+                    assert_eq!(rx.recv_timeout(LIMIT).unwrap(), "socket");
+                    t.see("RemoteFixture");
+                    t.keys(":phone stop\r");
+                    assert!(rx.recv_timeout(LIMIT).unwrap().ends_with("dispatch pause"));
+                }
                 "eof" => {
                     end.store(true, Ordering::SeqCst);
                     t.see("Phone audio ended");
@@ -3102,12 +3520,8 @@ mod phone {
             t.keys(" ");
             t.see("0:31 / 1:00");
         }
-        t.keys("q");
-        assert!(t.ended().success());
+        finish(t);
         assert!(rx.try_recv().is_err());
-        stop.store(true, Ordering::Relaxed);
-        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-        server.join().unwrap();
     }
     #[test]
     fn helper_start_failure() {
@@ -3132,5 +3546,41 @@ mod phone {
     #[test]
     fn another_device() {
         exercise("swap");
+    }
+    #[test]
+    fn reconnect_same_serial() {
+        exercise("reconnect");
+    }
+    #[test]
+    fn play_phone_file_after_unplug() {
+        exercise("files");
+    }
+    #[test]
+    fn the_upcoming_phone_track_is_fetched_once_in_advance() {
+        exercise("prefetch");
+    }
+    #[test]
+    fn reconnect_rejects_an_old_catalog_for_the_same_serial() {
+        exercise("stale-list");
+    }
+    #[test]
+    fn a_phone_track_brings_its_embedded_cover() {
+        exercise("phone-cover");
+    }
+    #[test]
+    fn inaccessible_phones_explain_why() {
+        exercise("unauthorized");
+        exercise("offline");
+    }
+    #[test]
+    fn phone_library_errors_and_empty_results() {
+        for case in ["denied", "empty-phone", "interrupted", "short-copy"] {
+            exercise(case);
+        }
+    }
+    #[test]
+    fn seekable_phone_music_starts_before_the_last_bytes() {
+        exercise("progressive");
+        exercise("tail-index");
     }
 }

@@ -1,8 +1,10 @@
 //! Wired Android phone support: passive USB/ADB detection, live audio capture,
-//! current track metadata, and remote media controls.
+//! current track metadata, remote media controls and read-only music files.
 
 pub mod adb;
+pub mod copy;
 pub mod live;
+mod songs;
 
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
@@ -59,6 +61,8 @@ impl PhoneState {
 /// Messages sent from phone background workers back to `App`.
 pub enum PhoneEvent {
     State(Option<PhoneState>),
+    Songs(Arc<AtomicBool>, Result<songs::Catalog, String>),
+    File(Arc<AtomicBool>, PathBuf, Result<crate::art::Art, String>),
     Track(Arc<AtomicBool>, PhoneTrack),
     LiveReady {
         stop: Arc<AtomicBool>,
@@ -75,6 +79,11 @@ pub struct Phone {
     stop: Arc<AtomicBool>,
     watcher: Option<JoinHandle<()>>,
     pub state: Option<PhoneState>,
+    pub catalog: songs::Catalog,
+    pub music_error: Option<String>,
+    pub indexing: bool,
+    connection: Arc<AtomicBool>,
+    attempt: u64,
     pub track: PhoneTrack,
     pub levels: Option<LiveLevels>,
     session: Option<LiveSession>,
@@ -101,6 +110,11 @@ impl Phone {
             stop,
             watcher,
             state: None,
+            catalog: songs::Catalog::default(),
+            music_error: None,
+            indexing: false,
+            connection: Arc::new(AtomicBool::new(false)),
+            attempt: 0,
             track: PhoneTrack::default(),
             levels: None,
             session: None,
@@ -108,6 +122,59 @@ impl Phone {
             workers: Vec::new(),
             entry: None,
         }
+    }
+
+    pub fn connected(&self, flag: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.connection, flag)
+    }
+
+    pub fn read_music<T: From<PhoneEvent> + Send + 'static>(&mut self, tx: Sender<T>) {
+        self.connection.store(true, Ordering::Release);
+        copy::disconnect();
+        self.connection = Arc::new(AtomicBool::new(false));
+        self.catalog = songs::Catalog::default();
+        self.music_error = None;
+        self.indexing = false;
+        let (Some(addr), Some(serial)) = (self.addr, self.state.as_ref().and_then(PhoneState::serial)) else {
+            return;
+        };
+        let serial = serial.to_owned();
+        let flag = self.connection.clone();
+        self.attempt += 1;
+        let attempt = self.attempt;
+        match thread::Builder::new().name("phone-music".into()).spawn(move || {
+            let result = songs::read(addr, &serial, attempt, &flag).map_err(|e| crate::text::clean(&format!("{e:#}")));
+            drop(tx.send(PhoneEvent::Songs(flag, result).into()));
+        }) {
+            Ok(_) => self.indexing = true,
+            Err(error) => self.music_error = Some(error.to_string()),
+        }
+    }
+
+    pub fn prepare<T: From<PhoneEvent> + Send + 'static>(
+        &self,
+        song: &crate::library::Song,
+        covers: &Arc<crate::art::Store>,
+        tx: Sender<T>,
+    ) -> Result<()> {
+        let Some(remote) = self.catalog.paths.get(&song.path) else {
+            if song.on_phone() && !copy::complete(&song.path) {
+                bail!("Phone disconnected");
+            }
+            return Ok(());
+        };
+        let (Some(addr), Some(serial)) = (self.addr, self.state.as_ref().and_then(PhoneState::serial)) else {
+            bail!("Phone disconnected");
+        };
+        let flag = self.connection.clone();
+        let file = song.path.clone();
+        let covers = covers.clone();
+        copy::start(song, addr, serial, remote, flag.clone(), move |result| {
+            let art = result
+                .map(|copy| covers.embedded(copy, &file))
+                .map_err(|why| crate::text::clean(&format!("{why:#}")));
+            drop(tx.send(PhoneEvent::File(flag, file, art).into()));
+        })
     }
 
     pub fn is_live(&self) -> bool {
@@ -249,6 +316,8 @@ impl Phone {
 
 impl Drop for Phone {
     fn drop(&mut self) {
+        self.connection.store(true, Ordering::Release);
+        copy::retain(None, None);
         self.stop_live(true);
         self.stop.store(true, Ordering::SeqCst);
         for worker in self.workers.drain(..) {

@@ -86,6 +86,7 @@ impl Focus {
             (Self::Queue, Add(Scope::Chosen)) => "move behind added songs",
             (Self::Queue, AddNext(Scope::Chosen)) => "move to the front of the queue",
             (Self::Queue, Move(_)) => "move in queue",
+            (Self::Library, Move(_)) => "move in playlist",
             (Self::Queue, Remove) => "remove from queue",
             (Self::Albums, Play(Scope::Chosen)) => "play from this record",
             (Self::Albums, Add(Scope::Chosen)) => "add this record to the queue",
@@ -105,6 +106,10 @@ impl Focus {
 }
 
 impl App {
+    pub fn editing_playlist(&self) -> bool {
+        self.focus == Pane::Records && self.browser.open_playlist().is_some() && self.browser.search.is_none()
+    }
+
     pub fn keys(&self) -> &crate::config::Keys {
         self.settings.keys_for(self.context())
     }
@@ -135,7 +140,28 @@ impl App {
         let source = matches!(area, Focus::Places | Focus::Playlists);
         let queue = area == Focus::Queue;
         let selection = music || source || queue;
+        let phone = || {
+            if self.marked.is_empty() {
+                self.here().is_some_and(|s| s.on_phone())
+            } else {
+                self.marked.iter().any(|s| s.on_phone())
+            }
+        };
         match command {
+            Rename(_) | Trash(_) | Favorite | Append(_) | Verify(false) if phone() => {
+                Unavailable("Phone music is read-only")
+            }
+            Album(_) | Artist(_) if matches!(area, Focus::Library | Focus::Albums) => Here,
+            Album(_) | Artist(_) => Unavailable("Choose a song in the library"),
+            Move(_) | Unlist if self.editing_playlist() => Here,
+            Unlist => Unavailable("Choose a song in a playlist"),
+            PlaylistName(_) | TrashPlaylist if self.editing_playlist() || area == Focus::Playlists => Here,
+            PlaylistName(_) | TrashPlaylist => Unavailable("Open a playlist first"),
+            Append(_) if !selection => Unavailable("Choose songs in the library or queue"),
+            Append(_) if music => Here,
+            Favorite if !music && !queue => Unavailable("Choose a song or a record"),
+            Favorite => Here,
+            Collection(_) if source => Here,
             Move(_) if !queue => Unavailable("Move songs in the queue"),
             Move(_) => Here,
             Rename(_) | Trash(_) | Verify(_) if !music => Unavailable("Choose a song or a record in the library"),
@@ -153,7 +179,7 @@ impl App {
             Rename(Scope::Chosen) | Verify(false) if music => Here,
             Search if music || source => Here,
             Playlist(_) | Rescan if source => Here,
-            Phone(_) if area == Focus::Phone => Here,
+            Phone(_) | PhoneFiles if area == Focus::Phone => Here,
             Lyrics(_) if area == Focus::Lyrics => Here,
             Back if area == Focus::Lyrics => Here,
             Tune | Compare | Headphones(_) if area == Focus::Tuning => Here,

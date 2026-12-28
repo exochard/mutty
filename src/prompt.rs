@@ -37,13 +37,15 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
     let takes = app.takes(spec);
     // Names there are many of show once it is this command that is typed.
     let is_long = takes.len() > 6 && !typed.starts_with(spec.name);
-    if (spec.takes_any() && !typed.starts_with(spec.name)) || is_long || matches!(spec.name, "seek" | "volume" | "save")
+    if (spec.takes_any() && !typed.starts_with(spec.name))
+        || is_long
+        || matches!(spec.name, "seek" | "volume" | "save" | "playlist-name")
     {
         let example = match spec.name {
             "volume" => Some(format!("{:.0}", app.volume)),
             "theme" => Some(app.theme_name().to_string()),
             "headphones" => Some(app.headphones_name().to_string()),
-            "playlist" => takes.first().cloned(),
+            "playlist" | "append" => takes.first().cloned(),
             _ => spec.takes.first().map(|s| (*s).to_string()),
         };
         let list = takes[..3.min(takes.len())].join(", ");
@@ -63,6 +65,7 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
             line,
             example: None,
             told: match (&wanted, app.context().description(&wanted)) {
+                (Command::Move(_), _) if app.editing_playlist() => format!("{word} in playlist"),
                 (Command::Move(_), _) => spec.told.replace("{}", word),
                 (_, Some(words)) => words.to_string(),
                 _ => spec.told.replace("{}", word),

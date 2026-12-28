@@ -152,7 +152,10 @@ impl Keeper {
         self.is_foreign = false;
         if all || !self.has(queue) {
             self.number = RandomState::new().hash_one(0);
-            write_whole(&self.folder.join("queue"), &pack(QUEUE_VERSION, &(self.number, queue))?)?;
+            write_whole(
+                &self.folder.join("queue"),
+                &pack(QUEUE_VERSION, &(self.number, queue.local()))?,
+            )?;
             self.queue = queue.clone();
         }
         write_whole(
