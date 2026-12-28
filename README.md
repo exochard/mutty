@@ -6,9 +6,9 @@ mutty is a music player for the Linux terminal. The whole screen takes its colou
 
 Records are listed on the left, with the songs of the one you choose beside them. The broken line above the songs has a piece for each, longer for a longer song. The wave under the title is drawn from the sound of the whole song. In a [wide terminal](docs/library.webp), you can see the tuning curve and the queue alongside the library.
 
-Press `f` to give the current song the whole screen:
+Press `f` to give the current song the whole screen.
 
-![One song on the whole screen: a painting by Van Gogh as its cover, the title, details of the file, the songs that come next and the wave across the full width](docs/song.webp)
+![The Ceremony by Komiku with a Van Gogh cover beside the song details, tuning curve and queue. The wave runs across the bottom.](docs/song.webp)
 
 ## Install
 
@@ -41,8 +41,9 @@ It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between
 | `←`&nbsp;`→` | seek 5 seconds, or 60 with `Shift` |
 | `j`&nbsp;`k` | move down or up within the focused pane |
 | `h`&nbsp;`l` | move to a neighbouring list |
+| `Alt-h`&nbsp;`Alt-j`&nbsp;`Alt-k`&nbsp;`Alt-l` | move to the pane on the left, below, above or on the right |
 | `Tab`&nbsp;`Shift-Tab` | cycle through the lists in either direction |
-| `/` | search as you type; `Enter` goes to the song |
+| `/` | search as you type. `Enter` goes to the song and `Esc` takes you back to the pane you came from |
 | `o` | go to the current song |
 | `f` | give the current song the whole screen |
 | `a`&nbsp;`A` | add to the queue, or play next |
@@ -67,7 +68,7 @@ It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between
 
 The highlighted heading tells you which pane has the keys. Press `:` to see its actions first. Type a few letters to narrow the list, use the arrows or `Ctrl-j` and `Ctrl-k` to choose a row, then press Enter. You can search the descriptions too. Typing `silence` finds `mute`.
 
-Use `:focus queue` to jump to Next, `:focus albums` for Records or `:focus library` to return to the songs. Type `:focus` to see the other destinations. Any command can go in `[keys]`, for example `Q = "focus queue"`. Playback keys such as Space and `n` work across panes.
+Use `:focus queue` to jump to Next, `:focus albums` for Records or `:focus library` to return to the songs. Type `:focus` to see the other destinations. To move by sight, use `:pane up`, `:pane down`, `:pane left` or `:pane right`. The Alt shortcuts follow the same directions, even in a layout you draw yourself.
 
 ![With Next focused, the command list starts with actions to play, move, remove or save queued songs](docs/commands.webp)
 
@@ -75,7 +76,9 @@ Use `:focus queue` to jump to Next, `:focus albums` for Records or `:focus libra
 
 **Playlists.** Open an M3U or M3U8 file from the shell, choose it under Playlists, or type `:pl Late Mix`. The library shows the songs it has found on disk. `:save Late Mix` writes the whole queue, including repeats, to `Playlists/Late Mix.m3u8` under the folder you opened or the first configured music folder. Choose a new name each time. Existing playlists stay intact.
 
-**Lyrics.** Press `L` or type `:focus lyrics`. For `song.flac`, mutty looks for `song.lrc` beside it. With no local lyrics or cached result, it sends the title, artist and available album and duration to LRCLIB. Lyrics are off by default. In synced lyrics, use `j` and `k` to pick a line, then Enter to jump there or Esc to follow playback again. `:lyrics reload` skips the cache.
+**Lyrics.** Press `L` or type `:focus lyrics`. For `song.flac`, mutty looks for `song.lrc` beside it. With no local lyrics or cached result, it sends the title, artist and available album and duration to LRCLIB. Lyrics are off by default. `:lyrics reload` skips the cache.
+
+In [this example with a sample LRC file](docs/lyrics.webp), the play marker follows the song while the highlighted row shows where Enter will jump. Use `j` and `k` to pick a line. Press `Esc` to follow playback again.
 
 **Check a record.** In the library, `:verify` compares the selected album's track lengths with published releases. `:verify all` checks the open collection. From the shell, try `mutty --verify "Late Mix.m3u8"`. Lookups use album and artist names on Deezer, iTunes and MusicBrainz. Differences are for you to review. The check leaves the files alone.
 
@@ -89,7 +92,7 @@ The default `audio_source = "output"` captures device audio and silences the pho
 
 **The mouse.** Click to choose, double-click to play, right-click for the menu. Click the wave to seek, or the cover to give the song the whole screen.
 
-**Where you left off.** mutty opens as you closed it: the same song, paused at the same second, with your queue and cursor in place. `resume = false` starts it empty.
+**Where you left off.** mutty reopens with your queue and the song paused at the same second. Each folder and playlist remembers the row you selected and how far you scrolled. The queue keeps its own cursor. If you picked a lyric line, you can return to it too. Set `resume = false` to start fresh.
 
 **The desktop.** Media keys work, and desktops that support MPRIS show the song and its cover in their panel. In `playerctl` it is called `mutty`. `desktop = false` switches that off.
 
@@ -114,7 +117,7 @@ cover queue
 """
 ```
 
-Every part has settings of its own, and `[keys]` binds commands:
+Every part has settings of its own. Bind a command in `[keys]` to use it across panes, or add a table for one of the destinations listed by `:focus`.
 
 ```toml
 [pane.title]
@@ -126,7 +129,16 @@ sleeve = 12
 
 [keys]
 i = "toggle queue"
+
+[keys.queue]
+z = "move down"
+d = ""
+
+[keys.lyrics]
+z = "bottom"
 ```
+
+Here `z` moves the selected song down in the queue. In Lyrics it jumps to the last line. The empty string switches off `d` in the queue alone. Save the file and press `?` in either pane to see the new bindings.
 
 `mutty --settings` prints the built-in settings with an explanation of each, to copy from. The built-in screens, the ones for small windows included, are drawn the same way, so you can change them too.
 

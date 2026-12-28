@@ -30,13 +30,13 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `config.rs`: `default.toml` with the user's file merged over it, then checked. Themes are in `themes.toml`.
 - `layout.rs`: views drawn as text, turned into rectangles. What is hidden gives its columns and rows to the rest. A row can be as high as the list in it needs, a column as wide as the title in it.
 - `template.rs`: lines of text with `{fields}` and marks for bold, quiet and accent.
-- `browser.rs`: the way through the songs: a place, its records one after the other, a search. `queue.rs`: what plays, in which order, what was added by hand, and what comes next as the screen shows it. `resume.rs` keeps both for the next time.
+- `browser.rs` keeps the selected song, row and scroll position for each folder and playlist. The row distinguishes repeats in a playlist. While a saved playlist is loading, the folder on screen keeps its own position. `queue.rs` owns the playing order and the songs added by hand. `resume.rs` saves both. Playback time, the queue cursor and the selected lyric line belong to the matching queue snapshot.
 - `library.rs`: songs, their sorting, the scan and its cache. `disk.rs`: who goes first on the disk with the music.
 - `files.rs`: changing the tags of songs, and the trash. `tags.rs`: the tags of a file as the bytes they are, taken out and put back. `form.rs`: the names, dates and numbers of songs while they are edited, and what has to be written then. `typed.rs`: a line of text with a cursor in it.
 - `art.rs`: which cover a song and its record have, and the copy of each cover on this machine. `cover.rs`: the colours in a cover, and the sleeve made from it in the size it is drawn in. `gallery.rs`: makes the sleeves in the background, the first on screen first, and keeps them while there is room.
 - `dots.rs`: cells as dots, eight or two to each. It knows the character for every pattern of dots, and leaves each cell of a cover the two colours that come closest to it.
 - `app.rs`: what each key, click and message does.
-- `focus.rs` identifies the target inside the current pane. Key bindings, typed commands and menus consult the same rules. The command list and key help put actions for that target first.
+- `focus.rs` identifies the target inside the current pane. Key input, menus and help use the same bindings, with the target's overrides applied to the global keys. Directional moves follow the rectangles of visible panes. List navigation can also open a drawer. Cancelling search restores the original view and focus.
 - `playlist.rs` reads local M3U entries and saves queues. The writer creates a temporary file beside the destination and renames it only if the destination is still free.
 - `verify.rs` looks up album releases and matches tracks. The shell and the player use the same matcher and cache.
 - `lyrics.rs` reads sidecars and fetches missing lyrics. `ui/lyrics.rs` follows the playback clock unless the listener has selected a line.
