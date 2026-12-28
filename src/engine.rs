@@ -21,6 +21,11 @@ pub enum EngineEvent {
     Ended(EntryId, Result<(), String>),
     /// The song could not be heard: the audio output does not work.
     NoSound(EntryId),
+    Update(EntryId, Update),
+}
+
+#[derive(Clone, Debug)]
+pub enum Update {
     /// Sound is running again, after a start or a seek.
     Running,
     Length(f64),
@@ -276,17 +281,30 @@ impl Drop for Engine {
 }
 
 fn listen<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>) {
+    // Property events have no entry number. Associate them here, in mpv's
+    // event order, before a queued seek or Undo can change the active song.
+    let mut current = None;
     while !stop.load(Ordering::SeqCst) {
-        let event = match mpv.wait_event(-1.0) {
+        let next = mpv.wait_event(-1.0);
+        if let mpv::Event::EndFile(entry, _) = &next {
+            current.take_if(|id| id == entry);
+        }
+        let event = match next {
             mpv::Event::Shutdown => return,
-            mpv::Event::StartFile(entry) => EngineEvent::Started(entry),
-            mpv::Event::Running => EngineEvent::Running,
+            mpv::Event::StartFile(entry) => {
+                current = Some(entry);
+                EngineEvent::Started(entry)
+            }
+            mpv::Event::Running => match current {
+                Some(id) => EngineEvent::Update(id, Update::Running),
+                None => continue,
+            },
             mpv::Event::EndFile(entry, EndReason::Eof) => EngineEvent::Ended(entry, Ok(())),
             mpv::Event::EndFile(entry, EndReason::NoSound) => EngineEvent::NoSound(entry),
             mpv::Event::EndFile(entry, EndReason::Error(why)) => EngineEvent::Ended(entry, Err(why)),
-            mpv::Event::Property { id, value } => match property(id, value) {
-                Some(event) => event,
-                None => continue,
+            mpv::Event::Property { id, value } => match (current, property(id, value)) {
+                (Some(entry), Some(change)) => EngineEvent::Update(entry, change),
+                _ => continue,
             },
             mpv::Event::EndFile(_, EndReason::Stopped) | mpv::Event::Other => continue,
         };
@@ -296,12 +314,12 @@ fn listen<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>) {
     }
 }
 
-fn property(id: u64, value: PropValue) -> Option<EngineEvent> {
+fn property(id: u64, value: PropValue) -> Option<Update> {
     let (watched, _, _) = WATCHED.get(id as usize)?;
     Some(match (watched, value) {
-        (Watched::Length, PropValue::Double(secs)) => EngineEvent::Length(secs),
-        (Watched::Codec, PropValue::Text(name)) => EngineEvent::Codec(name),
-        (Watched::SampleRate, PropValue::Double(rate)) => EngineEvent::SampleRate(rate),
+        (Watched::Length, PropValue::Double(secs)) => Update::Length(secs),
+        (Watched::Codec, PropValue::Text(name)) => Update::Codec(name),
+        (Watched::SampleRate, PropValue::Double(rate)) => Update::SampleRate(rate),
         // Between files the properties have no value.
         _ => return None,
     })

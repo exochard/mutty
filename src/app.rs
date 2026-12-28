@@ -21,7 +21,7 @@ use crate::config::{self, ReplayGain, Settings, Source};
 use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::disk::Disk;
 use crate::edges::{self, Edges};
-use crate::engine::{self, Engine, EngineEvent, Play};
+use crate::engine::{self, Engine, EngineEvent, Play, Update};
 use crate::files::{self, Change, Filed};
 use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
@@ -801,7 +801,7 @@ impl App {
             Msg::End => return Next::Quit,
             Msg::Term(event) => return self.input(event),
             Msg::Engine(event) => {
-                let is_running = matches!(event, EngineEvent::Running);
+                let is_running = matches!(event, EngineEvent::Update(id, Update::Running) if self.playback.entry == Some(id));
                 self.heard(event);
                 // Not of a song that was on before.
                 if is_running && self.playback.phase == Phase::Open {
@@ -1146,8 +1146,9 @@ impl App {
     fn heard(&mut self, event: EngineEvent) {
         match event {
             EngineEvent::Started(entry) => self.started(entry),
-            EngineEvent::Running if self.playback.phase == Phase::Asked => {}
-            EngineEvent::Running => {
+            EngineEvent::Update(entry, _) if self.playback.entry != Some(entry) => {}
+            EngineEvent::Update(_, Update::Running) if self.playback.phase == Phase::Asked => {}
+            EngineEvent::Update(_, Update::Running) => {
                 self.playback.phase = Phase::Open;
                 self.playback.failed = None;
                 match self.playback.wanted.take() {
@@ -1168,9 +1169,9 @@ impl App {
                 self.stay(self.playback.position());
                 self.complain(engine::no_sound(&self.settings.audio.output));
             }
-            EngineEvent::Length(secs) => self.playback.length = secs,
-            EngineEvent::Codec(name) => self.playback.codec = name,
-            EngineEvent::SampleRate(rate) => self.playback.sample_rate = rate,
+            EngineEvent::Update(_, Update::Length(secs)) => self.playback.length = secs,
+            EngineEvent::Update(_, Update::Codec(name)) => self.playback.codec = name,
+            EngineEvent::Update(_, Update::SampleRate(rate)) => self.playback.sample_rate = rate,
         }
     }
 
@@ -1237,6 +1238,8 @@ impl App {
 
     /// The queue points at a song that mpv has just opened.
     fn begin(&mut self) {
+        self.playback.codec.clear();
+        self.playback.sample_rate = 0.0;
         self.playback.phase = Phase::Asked;
         self.playback.position = 0.0;
         self.playback.read_at = None;
