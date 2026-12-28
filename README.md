@@ -1,14 +1,16 @@
 # mutty
 
-mutty is a music player for the Linux terminal. The whole screen takes its colours from the cover of the current song: play another record, and the background, lines, text and wave change with it. Even the covers and the large titles are drawn with characters.
+mutty plays local music and songs from a wired Android phone in a Linux terminal. Play a different record and the whole screen takes its colours from the new cover. Even the artwork and large titles are drawn with characters.
 
-![mutty in a terminal: a library of records, then four of them played in turn, each giving the whole screen its colour](docs/mutty.webp)
+![Focus moves from Library to Records and Playlists. Playing Walk in the forest turns the screen blue. Synced sample lyrics follow the song as two tracks trade places in Next.](docs/mutty.webp)
 
-Records are listed on the left, with the songs of the one you choose beside them. The broken line above the songs has a piece for each, longer for a longer song. The wave under the title is drawn from the sound of the whole song. In a [wide terminal](docs/library.webp), you can see the tuning curve and the queue alongside the library.
+Follow the highlighted heading. Hold `Alt` and press `h`, `j`, `k` or `l` to move left, down, up or right. In the layout above, `Alt+j` takes you from Library to Lyrics, then to Next. Use plain `j` and `k` to move within a pane. Places, Playlists and Records share the left pane.
+
+The wave under the title shows the whole song. Each segment above the track list stands for one song on the record. Longer songs get more space. [See the library in a wide terminal](docs/library.webp).
 
 Press `f` to give the current song the whole screen.
 
-![The Ceremony by Komiku with a Van Gogh cover beside the song details, tuning curve and queue. The wave runs across the bottom.](docs/song.webp)
+![The Ceremony by Komiku with a Van Gogh cover beside the song details, sample lyrics and queue. The wave runs across the bottom.](docs/song.webp)
 
 ## Install
 
@@ -71,9 +73,9 @@ It plays MP3, Opus, Vorbis, FLAC, AAC, WAV and a few more, without a gap between
 
 ![The menu, in three columns: what can be done with the song, with its record and with its artist](docs/menu.webp)
 
-The highlighted heading tells you which pane has the keys. Press `:` to see its actions first. Type a few letters to narrow the list, use the arrows or `Ctrl-j` and `Ctrl-k` to choose a row, then press Enter. You can search the descriptions too. Typing `silence` finds `mute`.
+Press `:` to see actions for the highlighted pane first. Type a few letters to narrow the list, use the arrows or `Ctrl-j` and `Ctrl-k` to choose a row, then press Enter. You can search the descriptions too. Typing `silence` finds `mute`.
 
-Use `:focus queue` to jump to Next, `:focus albums` for Records or `:focus library` to return to the songs. Type `:focus` to see the other destinations. To move by sight, use `:pane up`, `:pane down`, `:pane left` or `:pane right`. The Alt shortcuts follow the same directions, even in a layout you draw yourself.
+Use `:focus queue` to jump to Next or `:focus library` to return to the songs. Try `:focus playlists` to open the first playlist from the library. Type `:focus` to see the other destinations. To move by sight, use `:pane up`, `:pane down`, `:pane left` or `:pane right`. The Alt shortcuts follow the same directions, even in a layout you draw yourself.
 
 ![With Next focused, the command list starts with actions to play, move, remove or save queued songs](docs/commands.webp)
 
@@ -91,17 +93,34 @@ In [this example with a sample LRC file](docs/lyrics.webp), the play marker foll
 
 **Check a record.** In the library, `:verify` compares the selected album's track lengths with published releases. `:verify all` checks the open collection. From the shell, try `mutty --verify "Late Mix.m3u8"`. Lookups use album and artist names on Deezer, iTunes and MusicBrainz. Differences are for you to review. The check leaves the files alone.
 
-**Music on Android.** Install ADB, enable USB debugging on your phone and run `adb start-server`. Connect the cable and allow this computer on the phone. Press `P` or type `:phone files` to browse the songs Android lists as music in shared storage. They also appear in All songs. If access fails, check the permission on the phone and press `P` again.
+## Android over USB
 
-Play a song with Enter. mutty copies it into a temporary file as it plays and fetches the next song ahead of time. A finished copy keeps playing if you unplug the phone. Seeking beyond the part already copied waits for the transfer. Phone files are read-only and stay out of saved queues, playlists and listening history.
+Install ADB on the computer and turn on USB debugging on the phone. Connect a data cable, unlock the phone and run these commands before opening mutty.
 
-**Live Android audio.** To hear an app running on the phone, install scrcpy as well. Choose the phone model under Places and press Enter, or type `:phone`. If needed, set `scrcpy_server` in `[phone]` to the server file from your scrcpy installation.
+```sh
+adb start-server
+adb devices -l
+```
 
-The default `audio_source = "output"` captures device audio and silences the phone speakers. Use `"playback"` for apps that support duplicating playback on Android 13 or later. While live, Space, `n` and `p` control the phone. `:phone stop` pauses it and leaves your local song ready to resume with Space. Set `ANDROID_ADB_SERVER_PORT=0` to disable discovery.
+Allow the computer when Android asks. If the list says `unauthorized`, check the prompt and run `adb devices -l` again. Once the phone shows up as `device`, choose what to play.
+
+**Songs stored on the phone.** Press `P` or type `:phone files`. Android lists music in shared storage. These tracks also appear in All songs. If access fails, check the permission on the phone and press `P` again.
+
+Press Enter to play. mutty copies the song into a temporary file as it plays and fetches the next song ahead of time. A finished copy keeps playing if you unplug the phone. Seeking beyond the part already copied waits for the transfer. Phone files are read-only and stay out of saved queues, playlists and listening history.
+
+**Sound from an app.** For live audio, install scrcpy as well. If its server file lives outside `/usr/share/scrcpy/scrcpy-server`, set `scrcpy_server` in `[phone]` to the file that came with your installed version. Start playback on the phone, then choose its model under Places and press Enter, or type `:phone`.
+
+The default `audio_source = "output"` sends audio to the desktop and silences the phone speakers on Android 11 or later. On Android 13 or later, use `"playback"` to keep the phone audible too, where the app allows it.
+
+While live, Space, `n` and `p` control the phone. `:phone stop` pauses it and leaves your local song ready to resume with Space. Set `ANDROID_ADB_SERVER_PORT=0` to disable discovery.
+
+## Files and playback
 
 **Your files.** `e` and `D` act on the song or record under the cursor, or on everything you have marked. `:rename artist` renames an artist on all their records in the open folder. mutty writes the tags of Opus, Vorbis, FLAC and MP3 files and leaves the file names alone. Only the fields you edit change; covers, other tags and the sound stay byte for byte. It reads the new file back before it replaces the old one. `D` moves files to your desktop's trash, and `u` brings them back.
 
-**The sound.** mutty leaves it alone until you press `S`. Then it hears each song once in the background and runs a two-stage chain: first a headphone-agnostic musical refinement (intent-preserving spectral balance, zero-zipper dynamic unmasking, transient punch and peak-safe sustain contrast, delayed crossfeed and Mid/Side stereo space), then optional headphone calibration (`[tuning] headphones`). Quiet songs come up to the loudness of streaming while louder ones stay close to their level with closed-loop equal-loudness matching. `c` switches to the song as it is, at the same loudness, so your ears can judge. It cannot bring back what MP3 or Opus left out, and plays surround sound in stereo. `[tuning]` in the settings controls strength, bass, treble, and headphone profiles.
+**The sound.** Press `S` to switch tuning on. mutty measures each song in the background and adjusts its tonal balance, the attack of drum hits and the space between the channels. Quiet recordings get a larger volume boost than loud ones. Press `c` to hear the original at matched loudness.
+
+Under `[tuning]`, change `strength` or adjust `bass` and `treble` in decibels. Headphone correction comes after the song adjustments. Set `headphones` to `"cmf-buds-pro-2"` or the path to an AutoEq `ParametricEQ.txt` or `GraphicEQ.txt` file.
 
 **Compare by ear.** `mutty --compare 30..42 song.flac trial` writes two copies of the same twelve seconds at matched loudness to a new folder. One has your tuning. Play `A.wav` and `B.wav` with tuning off, then open `key.txt` to see which was which. See the [listening notes and measurements](docs/listening.md).
 
