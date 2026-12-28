@@ -443,12 +443,15 @@ impl Queue {
         let now = std::mem::take(self);
         (self.numbers, self.repeat) = (now.numbers, now.repeat);
         let since = now.began.get(before.began.len()..).unwrap_or_default();
+        let was_mixed = before.shuffled != now.shuffled;
         self.restore(before);
         let Some(on) = now.at.map(|at| &now.entries[at]) else {
             return;
         };
-        let from = self.ahead();
-        if let Some(place) = self.place(on.id).filter(|place| *place < from) {
+        let mut from = self.ahead();
+        // A shuffle can bring up a song from behind that was never heard.
+        let is_unheard = was_mixed && !self.began.contains(&on.id);
+        if let Some(place) = self.place(on.id).filter(|place| *place < from && !is_unheard) {
             self.at = Some(place);
         } else {
             let turn = self.at.map_or(0, |at| self.entries[at].turn);
@@ -457,6 +460,10 @@ impl Queue {
             for id in &since[..last.map_or(0, |last| last + 1)] {
                 let mut entry = match self.place(*id) {
                     Some(place) if place >= from => self.change().remove(place),
+                    Some(place) if was_mixed && !self.began.contains(id) => {
+                        from -= 1;
+                        self.change().remove(place)
+                    }
                     None if *id == on.id && plays => on.clone(),
                     _ => continue,
                 };
@@ -512,13 +519,27 @@ impl Queue {
         after.chain(wrapped).take(count).collect()
     }
 
-    /// Mix what is still to come of the list, or put it back in its order.
+    /// Mix all of the list that was not heard, or put it back in its order.
     pub fn toggle_shuffle(&mut self) {
         self.shuffled = !self.shuffled;
         let added = self.take_added();
         if self.shuffled {
             for (entry, turn) in self.entries.iter_mut().zip(1..) {
                 entry.turn = turn;
+            }
+            // Where one began in the list says nothing about what was heard,
+            // which stays behind the song that is on.
+            if let Some(on) = self.at.and_then(|at| self.id(at)) {
+                let heard: HashSet<u32> = self.began.iter().copied().collect();
+                // With nothing left unheard, all of it comes round again.
+                let is_left = self.entries.iter().any(|e| e.id != on && !heard.contains(&e.id));
+                let was_heard = |entry: &Entry| is_left && entry.id != on && heard.contains(&entry.id);
+                let entries = std::mem::take(self.change()).into_iter();
+                let (mut past, rest): (Vec<_>, Vec<_>) = entries.partition(was_heard);
+                self.at = Some(past.len());
+                past.extend(rest.iter().filter(|entry| entry.id == on).cloned());
+                past.extend(rest.into_iter().filter(|entry| entry.id != on));
+                *self.change() = past;
             }
             self.mix();
         } else {
@@ -604,14 +625,40 @@ mod tests {
     }
 
     #[test]
-    fn shuffling_keeps_the_past_and_can_be_undone() {
-        let mut q = queue(50, 3);
+    fn shuffle_mixes_all_that_was_not_heard_and_can_be_undone() {
+        // Started near the end: almost all of the list stands before it.
+        let mut q = queue(50, 47);
+        q.jump(48);
         q.toggle_shuffle();
         let mixed = order(&q);
-        assert_eq!(mixed[..4], [0, 1, 2, 3]);
-        assert_ne!(mixed, (0..50).collect::<Vec<_>>());
+        assert_eq!((q.at(), q.len(), &mixed[..2]), (Some(1), 50, &[47, 48][..]));
+        assert!(mixed[2..].iter().any(|no| *no < 47));
         q.toggle_shuffle();
-        assert_eq!(order(&q), (0..50).collect::<Vec<_>>());
+        assert_eq!((q.at(), order(&q)), (Some(48), (0..50).collect()));
+        // Back at the first of the two, the second does not come again.
+        q.jump(47);
+        q.toggle_shuffle();
+        assert_eq!((q.at(), &order(&q)[..2]), (Some(1), &[48, 47][..]));
+    }
+
+    #[test]
+    fn with_all_heard_shuffle_brings_it_all_round_again() {
+        let mut q = queue(5, 0);
+        (1..5).for_each(|to| q.jump(to));
+        q.jump(0);
+        q.toggle_shuffle();
+        assert_eq!((q.at(), q.current().unwrap().no), (Some(0), 0));
+    }
+
+    #[test]
+    fn an_undone_shuffle_leaves_what_was_not_heard_where_it_was() {
+        let before = queue(10, 8);
+        let mut q = before.clone();
+        q.toggle_shuffle();
+        let third = order(&q).iter().position(|no| *no == 3).unwrap();
+        q.jump(third);
+        q.restore_around(before, true);
+        assert_eq!((order(&q), q.at()), (vec![0, 1, 2, 4, 5, 6, 7, 8, 3, 9], Some(8)));
     }
 
     #[test]
@@ -691,7 +738,7 @@ mod tests {
         q.replace((20..23).map(song), 1);
         assert_eq!((order(&q), q.at()), (vec![20, 21, 9, 7, 8, 22], Some(1)));
         q.toggle_shuffle();
-        assert_eq!((added(&q), q.at()), (vec![9, 7, 8], Some(1)));
+        assert_eq!((added(&q), q.at()), (vec![9, 7, 8], Some(0)));
         q.toggle_shuffle();
         assert_eq!(order(&q), [20, 21, 9, 7, 8, 22]);
         // A jump past them and one to the last of them.
@@ -709,7 +756,7 @@ mod tests {
         let mut q = queue(20, 3);
         q.toggle_shuffle();
         q.add([song(90)], false, false);
-        q.jump(4);
+        q.jump(1);
         q.toggle_shuffle();
         assert_eq!(order(&q)[..6], [0, 1, 2, 3, 90, 4]);
         assert_eq!(q.at(), Some(4));
@@ -850,7 +897,9 @@ mod tests {
                         continue;
                     }
                 }
-                if q.at == before.at && !q.is_like(&before) {
+                // A jump is not a change that is taken back.
+                let on = |q: &Queue| q.at.and_then(|at| q.id(at));
+                if on(&q) == on(&before) && !q.is_like(&before) {
                     undo.push(before);
                 }
                 let ids: HashSet<u32> = q.entries.iter().map(|entry| entry.id).collect();
