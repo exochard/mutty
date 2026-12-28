@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -69,6 +70,20 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
+    /// One writer owns both the cache and the server's retry deadline.
+    pub fn worker(
+        mut self,
+        tell: impl Fn(PathBuf, Result<(Lyrics, bool)>) + Send + 'static,
+    ) -> std::io::Result<mpsc::Sender<(Arc<Song>, bool)>> {
+        let (send, requests) = mpsc::channel::<(Arc<Song>, bool)>();
+        std::thread::Builder::new().name("lyrics".into()).spawn(move || {
+            for (song, force) in requests {
+                tell(song.path.clone(), self.fetch(&song, force));
+            }
+        })?;
+        Ok(send)
+    }
+
     pub fn new(cache: PathBuf) -> Self {
         Self::with_url(cache, LRCLIB_URL.to_string())
     }
@@ -480,12 +495,18 @@ mod tests {
         let (cached, _) = fetcher2.fetch(&song, false).unwrap();
         assert_eq!(cached, lyrics);
 
-        // Forced refresh hits 429 and sets retry_until.
-        let err = fetcher.fetch(&song, true).unwrap_err();
-        assert!(err.to_string().contains("rate limited"));
-        assert!(fetcher.retry_until.is_some());
-
+        // A forced refresh gets 429. Another request on the same worker must
+        // honour the deadline even after the test server has gone away.
+        let (tx, rx) = mpsc::channel();
+        let worker = fetcher.worker(move |_, result| tx.send(result).unwrap()).unwrap();
+        let song = Arc::new(song);
+        worker.send((song.clone(), true)).unwrap();
+        assert!(rx.recv().unwrap().unwrap_err().to_string().contains("rate limited"));
         server.join().unwrap();
+        worker.send((song.clone(), true)).unwrap();
+        assert!(rx.recv().unwrap().unwrap_err().to_string().contains("retry in"));
+        worker.send((song, false)).unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap().0, lyrics);
         let _ = fs::remove_dir_all(dir);
     }
 }

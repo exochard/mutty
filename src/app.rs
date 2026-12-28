@@ -325,6 +325,7 @@ pub struct App {
     pub notes: Vec<Arc<Notes>>,
     /// Opt-in lyrics per song, populated only while the lyrics pane is shown.
     lyrics: HashMap<PathBuf, lyrics::State>,
+    lyric_requests: Option<Sender<(Arc<Song>, bool)>>,
     /// Wired Android phone live playback and passive USB/ADB watcher.
     pub phone: Phone,
     /// The songs the cursor is on, in the records and in the list that has the
@@ -469,6 +470,7 @@ impl App {
             analysis: None,
             notes: Vec::new(),
             lyrics: HashMap::new(),
+            lyric_requests: None,
             phone,
             resting: None,
             tab: 0,
@@ -1373,7 +1375,7 @@ impl App {
 
     /// Fetch lyrics for the current song only when the lyrics pane is visible.
     pub fn tend_lyrics(&mut self) {
-        if self.placed.area(Pane::Lyrics).is_none() {
+        if self.phone.is_live() || self.placed.area(Pane::Lyrics).is_none() {
             return;
         }
         let Some(song) = self.subject().cloned() else {
@@ -1387,14 +1389,30 @@ impl App {
 
     fn fetch_lyrics(&mut self, song: Arc<Song>, force: bool) {
         let path = song.path.clone();
-        self.lyrics.insert(path.clone(), lyrics::State::Loading);
-        let cache = cache_folder().join("lyrics");
-        let tx = self.tx.clone();
-        let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {
-            let mut fetcher = lyrics::Fetcher::new(cache);
-            let result = fetcher.fetch(&song, force).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Lyrics(path, result));
-        });
+        if self.lyric_requests.is_none() {
+            let tx = self.tx.clone();
+            let worker = lyrics::Fetcher::new(cache_folder().join("lyrics")).worker(move |path, result| {
+                let _ = tx.send(Msg::Lyrics(path, result.map_err(|e| format!("{e:#}"))));
+            });
+            match worker {
+                Ok(worker) => self.lyric_requests = Some(worker),
+                Err(e) => {
+                    self.lyrics.insert(path, lyrics::State::Error(e.to_string()));
+                    return;
+                }
+            }
+        }
+        let state = if self
+            .lyric_requests
+            .as_ref()
+            .is_some_and(|tx| tx.send((song, force)).is_ok())
+        {
+            lyrics::State::Loading
+        } else {
+            self.lyric_requests = None;
+            lyrics::State::Error("Lyrics worker stopped".into())
+        };
+        self.lyrics.insert(path, state);
     }
 
     fn toggle_lyrics(&mut self, reload: bool) {

@@ -12,7 +12,7 @@ use crate::lyrics::{Lyrics, State};
 use crate::text::fit;
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
-    let song = app.subject();
+    let song = app.subject().filter(|_| !app.phone.is_live());
     let state = song.and_then(|s| app.lyrics_for(s));
     let badge = match state {
         Some(State::Loading) => "fetching…",
@@ -42,7 +42,12 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         return;
     }
     let Some(song) = song else {
-        c.text(at, i32::from(area.y), "No song playing", c.colors.quiet);
+        let message = if app.phone.is_live() {
+            "Lyrics follow local songs"
+        } else {
+            "No song playing"
+        };
+        c.text(at, i32::from(area.y), message, c.colors.quiet);
         return;
     };
     match state {
@@ -69,11 +74,11 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             c.text(at, i32::from(area.y), "No lyrics found", c.colors.quiet);
         }
         Some(State::Ready {
-            data: Lyrics::Synced(lines),
+            data: data @ Lyrics::Synced(lines),
             ..
         }) => {
             let pos = if app.plays(song) { app.playback.position() } else { 0.0 };
-            let active = Lyrics::Synced(lines.clone()).active(pos);
+            let active = data.active(pos);
             let center = active.unwrap_or(0);
             let top = center
                 .saturating_sub(height / 2)
