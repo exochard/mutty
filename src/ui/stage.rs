@@ -165,11 +165,16 @@ fn gap(size: u16) -> u16 {
     2 * size.min(4)
 }
 
-/// Text from both sides, standing on one line. The left gives way when they do
-/// not fit.
+/// A large clock gives way before it forces the title into small type.
 fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, right): (Filled, Filled)) {
     let (told, ending) = (all(&left), all(&right));
-    let of_right = c.size_of(&ending, sizes[1], at.width);
+    let mut of_right = c.size_of(&ending, sizes[1], at.width);
+    if of_right > 1 && sizes[0] > 1 && !told.is_empty() {
+        let free = at.width.saturating_sub(cells(&ending, of_right) + gap(sizes[0]));
+        if c.size_of(&told, sizes[0], free) == 1 {
+            of_right = 1;
+        }
+    }
     let taken = cells(&ending, of_right);
     let mut place = Cells {
         x: at.end().saturating_sub(taken).max(at.x),
@@ -179,7 +184,7 @@ fn words(c: &mut Canvas, app: &App, at: Cells, y: i32, sizes: [u16; 2], (left, r
         // It ends with its last dot.
         place.x += letters::bearings(&ending, of_right)[1];
     }
-    let gap = if taken > 0 { gap(sizes[0]) } else { 0 };
+    let gap = if taken > 0 { gap(sizes[0].min(of_right)) } else { 0 };
     let mut rest = at.within(0, taken.saturating_add(gap));
     let most = sizes[0].max(sizes[1]);
     let ground = y + i32::from(most - letters::below(most));

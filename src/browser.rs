@@ -6,8 +6,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::command::Scope;
-use crate::library::{Library, Listed, Song};
+use crate::library::{Library, Listed, Song, raw_path};
 use crate::playlist::Playlist;
 use crate::text::{clean, fold};
 
@@ -17,11 +19,11 @@ pub fn step(at: usize, by: i32, len: usize) -> usize {
 }
 
 /// Somewhere songs come from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Place {
     Everywhere,
-    Folder(PathBuf),
-    Playlist(PathBuf),
+    Folder(#[serde(with = "raw_path")] PathBuf),
+    Playlist(#[serde(with = "raw_path")] PathBuf),
 }
 
 impl Place {
@@ -121,6 +123,29 @@ impl Search {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scroll {
+    pub top: i32,
+    pub open: Option<usize>,
+    pub height: u16,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Bookmark {
+    #[serde(with = "raw_path")]
+    song: PathBuf,
+    row: usize,
+    scroll: Scroll,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Browsing {
+    /// Also distinguishes repeated entries in a playlist.
+    row: usize,
+    pub scroll: Scroll,
+    others: Arc<HashMap<Place, Bookmark>>,
+}
+
 #[derive(Default)]
 pub struct Browser {
     library: Library,
@@ -131,10 +156,9 @@ pub struct Browser {
     shown: Vec<usize>,
     /// Stretches of `shown`, one per record. There is none without a song.
     records: Vec<Range<usize>>,
-    /// The song under the cursor. Its record is the open one.
-    at: usize,
+    pub browsing: Browsing,
     /// The song the cursor goes to as soon as it has been read.
-    awaited: Option<PathBuf>,
+    awaited: Option<Bookmark>,
     pub search: Option<Search>,
 }
 
@@ -212,7 +236,7 @@ impl Browser {
     pub fn set_library(&mut self, library: Library) {
         let there: HashSet<&Path> = library.0.iter().map(|l| l.song.path.as_path()).collect();
         let is_there = |song: &&Arc<Song>| there.contains(song.path.as_path());
-        let near = (self.at..self.shown.len()).chain((0..self.at).rev());
+        let near = (self.browsing.row..self.shown.len()).chain((0..self.browsing.row).rev());
         let near = near.filter_map(|at| self.song(at)).find(is_there);
         let kept = [near.map(|song| song.path.clone()), self.kept()[1].take()];
         self.library = library;
@@ -238,30 +262,74 @@ impl Browser {
         }
     }
 
-    /// Open a place. The cursor stays on its song if that is there too.
+    /// A first visit follows the current song if present. A return visit
+    /// restores this place's own row and the part of the list around it.
     pub fn go_to_place(&mut self, place: usize) {
+        let place = place.min(self.places.len().saturating_sub(1));
+        if self.open == place {
+            return;
+        }
         let kept = self.kept();
-        self.open = place.min(self.places.len().saturating_sub(1));
+        if let (Some(row), Some(song)) = (self.places.get(self.open), self.cursor().map(Path::to_owned)) {
+            let bookmark = self.awaited.take().unwrap_or_else(|| Bookmark {
+                song,
+                row: self.at(),
+                scroll: self.browsing.scroll,
+            });
+            Arc::make_mut(&mut self.browsing.others).insert(row.place.clone(), bookmark);
+        }
+        self.open = place;
+        self.browsing.scroll = Scroll::default();
+        self.awaited = self.take_bookmark();
         self.list(&kept);
     }
 
-    /// Put the cursor on a song that may not have been read yet, unless it is
-    /// moved before.
-    pub fn wait_for(&mut self, song: PathBuf) {
-        self.awaited = Some(song);
+    fn take_bookmark(&mut self) -> Option<Bookmark> {
+        let target = &self.places.get(self.open)?.place;
+        Arc::make_mut(&mut self.browsing.others).remove(target)
+    }
+
+    /// A playlist may be discovered after the first batch of songs.
+    pub fn resume(&mut self, browsing: Browsing, song: PathBuf, pending: Option<&Path>) {
+        self.browsing.others = browsing.others;
+        if !song.as_os_str().is_empty() {
+            let bookmark = Bookmark {
+                song,
+                row: browsing.row,
+                scroll: browsing.scroll,
+            };
+            if let Some(path) = pending {
+                Arc::make_mut(&mut self.browsing.others).insert(Place::Playlist(path.to_owned()), bookmark);
+                // The folder on screen until then still has its own cursor.
+                self.awaited = self.take_bookmark();
+            } else {
+                self.awaited = Some(bookmark);
+            }
+        } else {
+            self.awaited = self.take_bookmark();
+        }
+    }
+
+    pub fn positions(&self) -> Browsing {
+        let mut positions = self.browsing.clone();
+        if let Some(bookmark) = &self.awaited {
+            positions.row = bookmark.row;
+            positions.scroll = bookmark.scroll;
+        }
+        positions
     }
 
     /// The song that the cursor of the records is on, or will be.
     pub fn cursor(&self) -> Option<&Path> {
-        let here = || Some(self.song(self.at)?.path.as_path());
-        self.awaited.as_deref().or_else(here)
+        let here = || Some(self.song(self.browsing.row)?.path.as_path());
+        self.awaited.as_ref().map(|b| b.song.as_path()).or_else(here)
     }
 
     /// The songs that the two cursors are on: that of the records and that of
     /// the search.
     fn kept(&self) -> [Option<PathBuf>; 2] {
         let found = self.search.as_ref().and_then(Search::hit);
-        [Some(self.at), found].map(|at| Some(self.song(at?)?.path.clone()))
+        [Some(self.browsing.row), found].map(|at| Some(self.song(at?)?.path.clone()))
     }
 
     fn list(&mut self, [kept, found]: &[Option<PathBuf>; 2]) {
@@ -301,10 +369,20 @@ impl Browser {
             };
             self.records = self.shown.chunk_by(alike).map(stretch).collect();
         }
-        let place_of = |song: &PathBuf| self.place_of(song);
-        let awaited = self.awaited.as_ref().and_then(place_of);
-        self.at = awaited.or(kept.as_ref().and_then(place_of)).unwrap_or(0);
-        self.awaited.take_if(|_| awaited.is_some());
+        let place_of = |song: &PathBuf, row: usize| {
+            if self.song(row).is_some_and(|s| s.path == *song) {
+                Some(row)
+            } else {
+                self.place_of(song)
+            }
+        };
+        let awaited = self.awaited.as_ref().and_then(|b| place_of(&b.song, b.row));
+        self.browsing.row = awaited
+            .or_else(|| kept.as_ref().and_then(|song| place_of(song, self.at())))
+            .unwrap_or(0);
+        if let Some(bookmark) = self.awaited.take_if(|_| awaited.is_some()) {
+            self.browsing.scroll = bookmark.scroll;
+        }
         if let Some(before) = self.search.take() {
             let mut search = self.search_for(&before.text);
             let is_kept = |at: &usize| self.song(*at).map(|song| &song.path) == found.as_ref();
@@ -334,7 +412,7 @@ impl Browser {
 
     /// Which record the cursor is on.
     pub fn open_record(&self) -> usize {
-        self.record_of(self.at)
+        self.record_of(self.browsing.row)
     }
 
     pub fn record_of(&self, song: usize) -> usize {
@@ -347,16 +425,16 @@ impl Browser {
     }
 
     pub fn at(&self) -> usize {
-        self.at
+        self.browsing.row
     }
 
     pub fn go_to(&mut self, song: usize) {
         self.awaited = None;
-        self.at = song.min(self.shown.len().saturating_sub(1));
+        self.browsing.row = song.min(self.shown.len().saturating_sub(1));
     }
 
     pub fn selected(&self) -> Option<&Arc<Song>> {
-        self.song(self.at)
+        self.song(self.browsing.row)
     }
 
     fn place_of(&self, path: &Path) -> Option<usize> {
@@ -520,6 +598,13 @@ mod tests {
         assert_eq!(titles, ["t2", "t0", "t2"]);
         assert_eq!(b.records(), std::slice::from_ref(&(0..3)));
         assert_eq!(b.open_playlist().map(|p| p.name.as_str()), Some("Late Mix"));
+        b.go_to(2);
+        b.go_to_place(0);
+        b.go_to(1);
+        b.go_to_place(2);
+        assert_eq!(b.at(), 2, "return to the second occurrence of the track");
+        b.go_to_place(0);
+        assert_eq!(b.at(), 1);
     }
 
     #[test]

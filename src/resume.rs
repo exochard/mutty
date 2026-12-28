@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::browser::Browsing;
 use crate::config;
 use crate::layout::Hidden;
 use crate::library::{self, pack, raw_path, read_kept, write_whole};
@@ -18,7 +19,8 @@ use crate::queue::Queue;
 /// What was kept in another form is not read. A queue holds songs, so theirs
 /// counts too.
 const QUEUE_VERSION: u32 = library::SONG_VERSION * 1000 + 1;
-const STAND_VERSION: u32 = library::SONG_VERSION * 1000 + 2;
+const PREVIOUS_STAND: u32 = library::SONG_VERSION * 1000 + 2;
+const STAND_VERSION: u32 = PREVIOUS_STAND + 1;
 /// Between two writings while something changes, for the day the power goes.
 const PACE: Duration = Duration::from_secs(10);
 
@@ -64,6 +66,14 @@ pub struct Stand {
     pub tab: Option<Chosen<String>>,
 }
 
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub stand: Stand,
+    pub browsing: Browsing,
+    pub queue_at: u32,
+    pub lyric_row: Option<usize>,
+}
+
 /// Keeps them in two files: the queue, which may be long, only when it has
 /// changed. Both begin with a number that tells whether they belong together, for
 /// another player may have written one of them.
@@ -71,7 +81,7 @@ pub struct Keeper {
     folder: PathBuf,
     number: u64,
     queue: Queue,
-    stand: Stand,
+    stand: Saved,
     at: Instant,
     /// There is a queue in a form that is not read, as from a newer mutty.
     is_foreign: bool,
@@ -83,27 +93,43 @@ impl Keeper {
             folder: config::base_dir("XDG_STATE_HOME", ".local/state").join("mutty"),
             number: 0,
             queue: Queue::default(),
-            stand: Stand::default(),
+            stand: Saved::default(),
             at: Instant::now(),
             is_foreign: false,
         }
     }
 
-    pub fn read(&mut self) -> (Queue, Stand) {
+    pub fn read(&mut self) -> (Queue, Saved) {
         let file = self.folder.join("queue");
         let kept: Option<(u64, Queue)> = read_kept(&file, QUEUE_VERSION);
         self.is_foreign = kept.is_none() && file.exists();
         let (number, queue) = kept.unwrap_or_default();
-        let (of, mut stand): (u64, Stand) = read_kept(&self.folder.join("stand"), STAND_VERSION).unwrap_or_default();
-        stand.secs.take_if(|_| of != number);
+        let (of, mut stand) = self.read_stand();
+        if of != number {
+            stand.stand.secs = None;
+            stand.queue_at = 0;
+            stand.lyric_row = None;
+        }
         (self.number, self.queue, self.stand) = (number, queue.resumed(), stand);
         (self.queue.clone(), self.stand.clone())
     }
 
-    /// Only what was kept beside the queue, without touching it.
-    pub fn read_stand(&self) -> Stand {
-        let (_, stand): (u64, Stand) = read_kept(&self.folder.join("stand"), STAND_VERSION).unwrap_or_default();
-        stand
+    pub fn choices(&self) -> Stand {
+        self.read_stand().1.stand
+    }
+
+    fn read_stand(&self) -> (u64, Saved) {
+        let path = self.folder.join("stand");
+        read_kept(&path, STAND_VERSION).unwrap_or_else(|| {
+            let (number, stand) = read_kept(&path, PREVIOUS_STAND).unwrap_or_default();
+            (
+                number,
+                Saved {
+                    stand,
+                    ..Saved::default()
+                },
+            )
+        })
     }
 
     fn has(&self, queue: &Queue) -> bool {
@@ -111,13 +137,13 @@ impl Keeper {
     }
 
     /// How long until this has to be written, if it has to be.
-    pub fn wait(&self, queue: &Queue, stand: &Stand) -> Option<Duration> {
+    pub fn wait(&self, queue: &Queue, stand: &Saved) -> Option<Duration> {
         let is_kept = self.stand == *stand && self.has(queue);
         (!is_kept).then(|| PACE.saturating_sub(self.at.elapsed()))
     }
 
     /// Write what has changed, or `all` of it.
-    pub fn write(&mut self, queue: &Queue, stand: Stand, all: bool) -> Result<()> {
+    pub fn write(&mut self, queue: &Queue, stand: Saved, all: bool) -> Result<()> {
         self.at = Instant::now();
         // It stays for whom it is from, until there is one to put in its place.
         if self.is_foreign && queue.len() == 0 {
@@ -141,6 +167,26 @@ impl Keeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_previous_stand_opens_with_its_song_and_switches() {
+        let mut keeper = Keeper::new();
+        keeper.folder = std::env::temp_dir().join(format!("mutty-stand-{}", std::process::id()));
+        let stand = Stand {
+            secs: Some(19.0),
+            song: "/a/record.flac".into(),
+            muted: true,
+            ..Stand::default()
+        };
+        let path = keeper.folder.join("stand");
+        write_whole(&path, &pack(PREVIOUS_STAND, &(7_u64, &stand)).unwrap()).unwrap();
+        let (number, saved) = keeper.read_stand();
+        assert_eq!(number, 7);
+        assert!(saved.stand == stand);
+        assert_eq!(keeper.read().1.stand.secs, None);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&keeper.folder).unwrap();
+    }
 
     #[test]
     fn a_choice_holds_until_the_settings_file_asks_for_another() {

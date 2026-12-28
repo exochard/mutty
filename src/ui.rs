@@ -302,7 +302,6 @@ fn which_added(which: usize) -> String {
 /// What stays between drawings.
 pub struct Screen {
     gallery: Gallery,
-    records: records::Page,
     now: Tint,
     /// When the cursor will have rested long enough on a song to hear it out.
     rest: Option<Duration>,
@@ -312,7 +311,6 @@ impl Screen {
     pub fn new(gallery: Gallery) -> Self {
         Screen {
             gallery,
-            records: records::Page::default(),
             now: Tint::LAMP,
             rest: None,
         }
@@ -405,9 +403,24 @@ impl Screen {
         let instead = keys.as_ref().map(|page| page.area);
         let instead = instead.or(commands.as_ref().map(|(area, _)| *area));
         let mut keys = keys;
-        // Without any song there is one thing to say, and nothing to list.
-        let nothing =
-            app.browser.is_empty() && app.queue.len() == 0 && app.reading.is_empty() && app.phone.state.is_none();
+        if app.browser.is_empty()
+            && app.queue.len() == 0
+            && app.phone.state.is_none()
+            && app.typing.is_none()
+            && app.help.is_none()
+            && app.form.is_none()
+            && app.menu.is_none()
+            && app
+                .browser
+                .places()
+                .iter()
+                .all(|row| row.songs == 0 && !row.place.is_playlist())
+        {
+            no_music(&mut canvas, app, area);
+            app.row = None;
+            app.hits.clear();
+            return;
+        }
         let search = app.browser.search.is_some();
         // How the cover of what plays is painted.
         let mut cut = None;
@@ -426,8 +439,6 @@ impl Screen {
             match spot.pane {
                 Pane::Tabs => tabs(&mut canvas, app, spot.area),
                 Pane::Line => line(&mut canvas, app, spot.area),
-                Pane::Records if nothing => no_music(&mut canvas, app, spot.area),
-                _ if nothing => {}
                 Pane::Cover => {
                     if let Some(song) = &subject {
                         cut = canvas.own_cover(song, stage::cover(&canvas, spot.area));
@@ -442,7 +453,11 @@ impl Screen {
                 Pane::Tuning => tuning::draw(&mut canvas, app, &style, spot.area),
                 Pane::Index => index::draw(&mut canvas, app, &style, spot.area),
                 Pane::Records if search => records::found(&mut canvas, app, &style, spot.area),
-                Pane::Records => self.records.draw(&mut canvas, app, &style, spot),
+                Pane::Records => {
+                    let mut page = app.browser.browsing.scroll;
+                    page.draw(&mut canvas, app, &style, spot);
+                    app.browser.browsing.scroll = page;
+                }
                 Pane::Queue => next::draw(&mut canvas, app, &style, spot.area),
             }
         }
@@ -592,20 +607,41 @@ fn typing(c: &mut Canvas, kind: Typing, typed: &Typed, area: Rect) {
 
 /// What stands in place of the lists while there is no song at all.
 fn no_music(c: &mut Canvas, app: &App, area: Rect) {
-    let area = area.inner(Margin::new(1.min(area.width / 4), 1.min(area.height / 8)));
+    if area.is_empty() {
+        return;
+    }
     let folders: Vec<String> = app.browser.open_folders().map(config::short).collect();
     let settings = config::short(&config::path());
-    let lines = [
-        (format!("No songs in {}", folders.join(", ")), bold(c.colors.text)),
-        (String::new(), Style::new()),
-        (format!("Name your music folder in {settings}:"), c.colors.quiet),
-        ("folders = [\"~/Songs\"]".to_string(), c.colors.text.into()),
-        (String::new(), Style::new()),
-        ("Or open one from the shell:".to_string(), c.colors.quiet),
-        ("mutty FOLDER".to_string(), c.colors.text.into()),
-    ];
-    for (y, (text, style)) in (i32::from(area.y)..).zip(lines) {
-        c.text(Cells::of(area), y, &text, style);
+    let status = match (app.reading.is_empty(), folders.is_empty()) {
+        (true, false) => format!("No songs in {}", folders.join(", ")),
+        (true, true) => "No songs in the library".into(),
+        (false, _) => format!("Reading {}", folders.join(", ")),
+    };
+    let width = width(&status).clamp(46, 80) as u16;
+    let pad = (area.width.saturating_sub(width) / 2).max(2.min(area.width / 8));
+    let at = Cells::of(area).within(pad, pad);
+    let accent = c.colors.accent(c.colors.now);
+    let logo = if area.height >= 14 {
+        c.size_of("mutty", 4, at.width)
+    } else {
+        0
+    };
+    let top = i32::from(area.y + area.height.saturating_sub(logo + 9) / 2);
+    if logo > 0 {
+        c.standing(at, top, "mutty", logo, bold(accent));
+    }
+    let y = top + i32::from(logo) + i32::from(logo > 0);
+    c.text(at, y, &status, bold(c.colors.bright));
+    if app.reading.is_empty() {
+        c.text(at, y + 2, "Open a folder", c.colors.quiet);
+        c.text(at, y + 3, "mutty ~/Music", accent);
+        c.text(at, y + 5, &settings, c.colors.quiet);
+        c.text(at, y + 6, "folders = [\"~/Music\"]", accent);
+    }
+    if app.message.is_some() {
+        let last = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        c.f.render_widget(Clear, last);
+        line(c, app, last);
     }
 }
 

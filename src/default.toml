@@ -227,7 +227,7 @@ draw = "cover song-side"
 
 [view.song-side]
 lines = true
-rows = "8 13 12 1fr 2fr 2fr"
+rows = "8 9 10 1fr 2fr 2fr"
 draw = """
 song-name
 about
@@ -249,9 +249,12 @@ small = "song-small"
 
 [view.song-high]
 lines = true
-rows = "square 1fr"
+rows = "square 1fr 7 2fr 2fr"
 draw = """
 song-top
+notes
+wave
+lyrics
 queue
 """
 
@@ -262,14 +265,11 @@ draw = "cover song-text"
 
 [view.song-text]
 lines = true
-rows = "13 13 12 1fr 1fr 1fr"
+rows = "13 7 1fr"
 draw = """
 song-head
 about
 tuning
-notes
-lyrics
-wave
 """
 
 [view.song-head]
@@ -292,6 +292,8 @@ draw = """
 song-low song-low song-low
 .        line     .
 """
+small_under = "86x57"
+small = "song-compact"
 
 [view.song-low]
 lines = true
@@ -305,19 +307,40 @@ queue
 
 [view.song-beside]
 lines = true
-columns = "35% 1fr"
+columns = "33% 1fr"
 draw = "cover song-facts"
 
 [view.song-facts]
 lines = true
-rows = "8 1fr 12"
+rows = "8 1fr 9"
 draw = """
 song-name
 about
 tuning
 """
-small_under = "50x33"
-small = "song-facts-low"
+
+[view.song-compact]
+rows = "1fr 1"
+columns = "3 1fr 3"
+draw = """
+song-short song-short song-short
+.          line       .
+"""
+
+[view.song-short]
+lines = true
+rows = "square 7 1fr 1fr"
+draw = """
+song-pair
+wave
+lyrics
+queue
+"""
+
+[view.song-pair]
+lines = true
+columns = "33% 1fr"
+draw = "cover song-facts-low"
 
 [view.song-facts-low]
 lines = true
@@ -383,7 +406,7 @@ text = "*^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*  ~{leng
 
 # In the line above the wave, or in one row without lines at both of its ends.
 [pane.wave]
-text = "| ~{length}~"
+text = "~{left} left~ | ~{length}~"
 
 [pane.wave-bare]
 text = ""
@@ -490,6 +513,8 @@ scrcpy_server = "/usr/share/scrcpy/scrcpy-server"
 # An empty command switches a key off.
 # For a direct jump, bind a key to "focus queue" or "focus library".
 # Type :focus for the list. The highlighted heading owns the current keys.
+# Override a key in one pane with a table such as [keys.queue] after [keys].
+# Pane names are the same as the destinations of :focus.
 
 [keys]
 j = "down"
@@ -498,6 +523,10 @@ down = "down"
 up = "up"
 h = "list left"
 l = "list right"
+alt-h = "pane left"
+alt-j = "pane down"
+alt-k = "pane up"
+alt-l = "pane right"
 tab = "list next"
 shift-tab = "list previous"
 g = "top"

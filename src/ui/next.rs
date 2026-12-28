@@ -104,7 +104,15 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let at = ground.within(PAD, PAD);
     let y = i32::from(area.y);
     let names = c.sleeve_width(RECORD) + GAP;
-    let Some(last) = parts.len().checked_sub(1) else { return };
+    let Some(last) = parts.len().checked_sub(1) else {
+        let label = if app.queue.current().is_some() {
+            "Nothing queued next"
+        } else {
+            "Queue empty"
+        };
+        c.text(at, y + i32::from(area.height > 2), label, c.colors.quiet);
+        return;
+    };
 
     let focused = app.focus == Pane::Queue;
     let at_part = app.coming_at();
@@ -152,8 +160,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     if room < 1 {
         return;
     }
-    // Left to itself it shows what is heard first.
-    let here = if focused { here.min(last) } else { 0 };
+    let here = here.min(last);
     let bottom = places.parts[here] + i32::from(if parts[here].is_record { RECORD } else { 1 });
     // With room for no more than a part of its row, that begins with its name.
     let top = (bottom + 1 - room)

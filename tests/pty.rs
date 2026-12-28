@@ -902,6 +902,8 @@ fn new_settings_show_at_once_and_mistakes_do_no_harm() {
 fn a_new_music_folder_is_read_without_a_restart() {
     let t = Term::start("folders", &[]);
     t.see("No songs in");
+    t.see("Open a folder");
+    t.see("mutty ~/Music");
     let text = format!("folders = [{:?}]\n[audio]\noutput = \"null\"\n", music());
     fs::write(t.home.join("config/mutty/config.toml"), text).unwrap();
     t.see("Orchard");
@@ -1394,6 +1396,79 @@ fn the_page_of_keys_shields_what_it_covers() {
 }
 
 #[test]
+fn short_key_help_keeps_each_heading_with_its_first_command() {
+    let mut t = Term::start("short-help", &[music()]);
+    t.see("Orchard");
+    t.resize(90, 29);
+    t.keys("\r?");
+    let page = t.see("pane below");
+    assert!(!page.contains("Queue"), "{page}");
+    t.keys("j");
+    t.see("Queue");
+}
+
+#[test]
+fn pane_keys_override_global_keys_only_in_their_pane() {
+    let home = home("pane-keys");
+    settings(
+        &home,
+        "[keys]\nz = \"add\"\n[keys.queue]\nz = \"move down\"\nJ = \"\"\nd = \"\"",
+    );
+    let mut cmd = Command::new(BIN);
+    cmd.arg(music());
+    let mut t = Term::run(home, cmd);
+    t.see("Orchard");
+    t.keys("G\r gzz:focus queue\rgdz:");
+    let screen = t.see("Queue ·");
+    assert!(
+        screen
+            .lines()
+            .any(|s| s.contains("move down") && s.trim_end().ends_with('z')),
+        "{screen}"
+    );
+    t.keys("\x1b");
+    t.until("queue binding", |s| {
+        !s.contains("commands") && next(s).first().is_some_and(|s| s.starts_with("+1 Lantern"))
+    });
+    settings(&t.home, "[keys.queue]\nz = \"remove\"");
+    t.see("Settings");
+    t.keys("z");
+    t.see("Harbour removed");
+}
+
+#[test]
+fn cancelling_search_returns_to_the_queue_or_song() {
+    let mut t = Term::start("cancel-search", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r gaaa:focus queue\rgj/orch");
+    t.see("/orch");
+    t.keys("\x1b");
+    t.until("search closed", |s| !s.contains("/orch"));
+    t.keys("d");
+    t.see("Lantern removed");
+    t.keys("f");
+    t.see("format   Opus");
+    t.keys("/orch");
+    t.see("/orch");
+    t.keys("\x1b");
+    t.until("back to song", |s| {
+        !s.contains("/orch") && s.contains("format   Opus") && !s.contains("Library")
+    });
+}
+
+#[test]
+fn directions_reach_the_player_and_return_to_the_list_below() {
+    let mut t = Term::start("move-by-layout", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r \x1bk:");
+    t.see("Player ·");
+    t.keys("\x1b");
+    t.until("player", |s| !s.contains("commands"));
+    t.keys("\x1bj:");
+    t.see("Library ·");
+}
+
+#[test]
 fn commands_follow_the_focused_pane() {
     let mut t = Term::start("scoped", &[music()]);
     t.see("Orchard");
@@ -1451,6 +1526,9 @@ fn navigate_lyrics_and_seek_without_moving_the_library_cursor() {
     t.see("paused");
     t.keys(":focus lyrics\r");
     t.see("Second verse");
+    t.until("each synced line has its seek time", |s| {
+        s.lines().any(|r| r.contains("0:30") && r.contains("Second verse"))
+    });
     t.keys("j:");
     t.see("Lyrics ·");
     t.see("seek to this line");
@@ -1460,6 +1538,36 @@ fn navigate_lyrics_and_seek_without_moving_the_library_cursor() {
     t.see("0:30 / 1:00");
     t.keys(":focus library\ra");
     t.see("Long[31m Way added");
+    t.resize(162, 66);
+    t.keys("Sf:focus lyrics\r");
+    t.until("lyrics alongside song details", |s| {
+        s.contains("Second verse") && s.contains("format   Opus") && s.contains("Tuning")
+    });
+}
+
+#[test]
+fn a_shorter_lyric_file_seeks_to_the_line_shown_after_restart() {
+    let dir = home("lyrics-restart");
+    let folder = copies(&dir.join(".music"), "songs");
+    let lrc = folder.join("4.lrc");
+    fs::write(&lrc, "[00:00.00]Start\n[00:20.00]Middle\n[00:40.00]End\n").unwrap();
+    fs::write(
+        dir.join("config/mutty/config.toml"),
+        format!("folders = [{folder:?}]\ntheme = \"terminal\"\n{TITLE}[audio]\noutput = \"null\"\n"),
+    )
+    .unwrap();
+    let mut t = Term::run(dir, Command::new(BIN));
+    t.see("Orchard");
+    t.keys("G\r :focus lyrics\r");
+    t.see("0:40");
+    t.see("paused");
+    t.keys("jjq");
+    t.ended();
+    fs::write(lrc, "[00:00.00]Start\n[00:20.00]Middle\n").unwrap();
+    let mut t = t.again(&[]);
+    t.see("Middle");
+    t.keys(":focus lyrics\r\r");
+    t.see("0:20 / 1:00");
 }
 
 #[test]
@@ -1968,6 +2076,82 @@ fn only_a_folder_goes_on_and_only_where_that_is_wanted() {
 }
 
 #[test]
+fn queue_cursor_survives_a_restart_and_an_unfocused_queue_keeps_its_page() {
+    let mut t = Term::start("queue-page", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r g");
+    t.keys(&"ag".repeat(24));
+    t.keys("ja:focus queue\rG");
+    t.see("+25");
+    t.keys(":focus library\r:volume 43\r");
+    t.see("Volume 43%");
+    t.see("+25");
+    let mut t = t.again(&[music()]);
+    t.see("+25");
+    t.keys(":focus queue\rd");
+    t.see("Lantern removed");
+}
+
+#[test]
+fn empty_results_name_the_place_and_leave_the_song_alone() {
+    let mut t = Term::start("no-results", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r g/unlisted");
+    t.see("No matches in music");
+    t.keys("\r");
+    t.until("no matches", |s| !s.contains("/unlisted") && s.contains("paused"));
+    t.keys("a");
+    t.see("Harbour added");
+}
+
+#[test]
+fn the_index_keeps_the_selected_folder_and_its_records_on_screen() {
+    let home = home("many-folders");
+    let dirs: Vec<_> = (0..35)
+        .map(|i| copies(&home.join(".music"), &format!("record-{i:02}")))
+        .collect();
+    fs::write(
+        home.join("config/mutty/config.toml"),
+        format!("folders = {dirs:?}\n[audio]\noutput = \"null\"\n"),
+    )
+    .unwrap();
+    let mut t = Term::run(home, Command::new(BIN));
+    t.see("70 songs");
+    t.resize(105, 28);
+    t.keys(":focus places\rg");
+    t.see("All songs");
+    t.keys(&"j".repeat(dirs.len()));
+    t.until("last folder visible in index", |s| {
+        s.lines().any(|l| l.trim_start().starts_with("record-34"))
+    });
+    t.keys("j");
+    t.until("its record", |s| s.contains("Records") && s.contains("1 / 2"));
+}
+
+#[test]
+fn a_playlist_loaded_after_startup_keeps_both_library_positions() {
+    let dir = home("playlist-pages");
+    let folder = copies(&dir.join(".music"), "songs");
+    fs::write(folder.join("Walk.m3u8"), "1.mp3\n2.flac\n1.mp3\n4.opus\n").unwrap();
+    fs::write(
+        dir.join("config/mutty/config.toml"),
+        format!("folders = [{folder:?}]\ntheme = \"terminal\"\n{TITLE}[audio]\noutput = \"null\"\n"),
+    )
+    .unwrap();
+    let mut t = Term::run(dir, Command::new(BIN));
+    t.see("Orchard");
+    t.keys("G:pl Walk\r");
+    t.see("Playlist: Walk");
+    t.keys("gjj");
+    let mut t = t.again(&[]);
+    t.see("Walk");
+    t.keys("\r ");
+    t.see("3/4");
+    t.keys(":focus places\r:focus library\ra");
+    t.see("Long[31m Way added");
+}
+
+#[test]
 fn the_open_place_is_open_the_next_time() {
     let home = home("resume-place");
     let folders = [("one", "1.mp3"), ("two", "3.m4a")].map(|(folder, name)| {
@@ -2439,6 +2623,23 @@ fn no_window_is_too_small() {
     t.see("Orchard");
     t.keys("q");
     assert!(t.ended().success());
+}
+
+#[test]
+fn a_small_song_screen_keeps_audio_facts_beside_the_record() {
+    let mut t = Term::start("song-columns", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r f");
+    t.see("Song");
+    t.resize(90, 29);
+    t.until("two columns of facts", |s| {
+        s.lines().any(|r| r.contains("album") && r.contains("Opus"))
+    });
+    t.resize(142, 61);
+    t.keys("S");
+    t.see("Tuning");
+    t.see("kHz");
+    t.see("dB");
 }
 
 #[test]

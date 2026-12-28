@@ -14,6 +14,7 @@ use toml::{Table, Value};
 
 use crate::command::Command;
 use crate::dots::Way;
+use crate::focus::Focus;
 use crate::layout::{self, Drawing, Hidden, Pane, Views, form_of};
 use crate::phone::AudioSource;
 use crate::template::Template;
@@ -254,12 +255,17 @@ pub struct Settings {
     pub audio: Audio,
     pub tuning: Tune,
     pub phone: PhoneConfig,
-    pub keys: Keys,
+    keys: Keys,
+    local_keys: HashMap<Focus, Keys>,
     /// By the name in the drawing: a pane, or one of its forms.
     panes: BTreeMap<String, PaneStyle>,
 }
 
 impl Settings {
+    pub fn keys_for(&self, focus: Focus) -> &Keys {
+        self.local_keys.get(&focus).unwrap_or(&self.keys)
+    }
+
     pub fn pane(&self, name: &str) -> &PaneStyle {
         &self.panes[name]
     }
@@ -285,7 +291,14 @@ struct File {
     audio: Audio,
     tuning: Tune,
     phone: PhoneFile,
-    keys: BTreeMap<String, String>,
+    keys: BTreeMap<String, Binding>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Binding {
+    Command(String),
+    Pane(BTreeMap<String, String>),
 }
 
 #[derive(Deserialize)]
@@ -525,7 +538,7 @@ fn pane_styles(tables: &BTreeMap<String, Table>) -> Result<BTreeMap<String, Pane
 }
 
 /// Which key runs which command.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Keys(HashMap<Key, Command>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -584,18 +597,26 @@ impl Key {
 }
 
 impl Keys {
-    fn parse(bindings: &BTreeMap<String, String>) -> Result<Self> {
-        let mut keys = HashMap::new();
-        for (name, line) in bindings.iter().filter(|(_, line)| !line.trim().is_empty()) {
-            let key = Key::parse(name).with_context(|| format!("keys: {name:?} is not a key"))?;
-            let command = line.parse().map_err(|e| anyhow!("keys.{name}: {e}"))?;
-            keys.insert(key, command);
+    fn bind(&mut self, group: &str, name: &str, line: &str, is_drawn: impl Fn(&str) -> bool) -> Result<()> {
+        let key = Key::parse(name).with_context(|| format!("{group}: {name:?} is not a key"))?;
+        if line.trim().is_empty() {
+            self.0.remove(&key);
+        } else {
+            let command = line.parse().map_err(|e| anyhow!("{group}.{name}: {e}"))?;
+            if let Command::Toggle(view) = &command {
+                ensure!(is_drawn(view), "{group}.{name}: {view:?} is neither a pane nor a view");
+            }
+            self.0.insert(key, command);
         }
+        Ok(())
+    }
+
+    fn check(&self, group: &str) -> Result<()> {
         ensure!(
-            keys.values().any(|c| *c == Command::Quit),
-            "keys: no key is left for quit"
+            self.0.values().any(|c| *c == Command::Quit),
+            "{group}: no key is left for quit"
         );
-        Ok(Keys(keys))
+        Ok(())
     }
 
     pub fn command(&self, key: KeyEvent) -> Option<&Command> {
@@ -733,10 +754,24 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
     let hidden = file.hide.into_iter().chain(extras);
     let hide = hidden.filter(|name| !file.show.contains(name)).collect();
     let is_drawn = |name: &str| views.contains(name) || parts.contains(name) || Pane::named(name).is_some();
-    let keys = Keys::parse(&file.keys)?;
-    for (key, command) in &keys.0 {
-        if let Command::Toggle(name) = command {
-            ensure!(is_drawn(name), "keys.{key}: {name:?} is neither a pane nor a view");
+    let mut keys = Keys::default();
+    for (name, binding) in &file.keys {
+        if let Binding::Command(line) = binding {
+            keys.bind("keys", name, line, is_drawn)?;
+        }
+    }
+    keys.check("keys")?;
+    let mut local_keys = HashMap::new();
+    for (name, binding) in &file.keys {
+        if let Binding::Pane(overrides) = binding {
+            let group = format!("keys.{name}");
+            let focus = Focus::named(name).with_context(|| format!("{group}: no such pane"))?;
+            let mut local = keys.clone();
+            for (key, line) in overrides {
+                local.bind(&group, key, line, is_drawn)?;
+            }
+            local.check(&group)?;
+            ensure!(local_keys.insert(focus, local).is_none(), "{group}: duplicate pane");
         }
     }
     ensure!(
@@ -784,6 +819,7 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         tuning,
         phone,
         keys,
+        local_keys,
         panes,
     })
 }
@@ -943,6 +979,14 @@ mod tests {
     }
 
     #[test]
+    fn pane_key_errors_identify_the_binding() {
+        assert!(error("[keys.quee]\nz = \"play\"").contains("keys.quee"));
+        assert!(error("[keys.lyrics]\nz = \"dance\"").contains("keys.lyrics.z"));
+        assert!(error("[keys.queue]\nz = \"toggle indxe\"").contains("keys.queue.z"));
+        assert!(error("[keys.queue]\nq = \"\"\nctrl-c = \"\"").contains("no key is left for quit"));
+    }
+
+    #[test]
     fn shifted_keys_match_however_the_terminal_reports_them() {
         let s = parse("config.toml", "[keys]\nshift-x = \"mute\"", None).unwrap();
         let typed = |code| s.keys.command(KeyEvent::new(code, KeyModifiers::SHIFT)).cloned();
@@ -973,9 +1017,38 @@ mod tests {
     }
 
     #[test]
+    fn the_tall_song_view_has_room_for_its_title_and_clock() {
+        let s = parse("default", "", None).unwrap();
+        for (width, height) in [(150, 64), (162, 66), (183, 90)] {
+            let room = Room {
+                area: Rect::new(0, 0, width, height),
+                cell: Size::new(10, 22),
+                hidden: &s.hide,
+                cursor: Some(Pane::About),
+                is_framed: false,
+                rows: &|_, _, _, _| 0,
+                columns: &|_, _| 0,
+            };
+            let placed = s.views.place(SONG, &room);
+            for name in ["title", "title-moment"] {
+                let spot = placed.spots.iter().find(|s| s.name == name).unwrap();
+                assert_eq!(spot.area.height, 4, "{width}x{height} {name}");
+            }
+        }
+    }
+
+    #[test]
     fn switching_a_part_off_costs_the_others_nothing() {
         let s = parse("default", "", None).unwrap();
-        let sizes = [(361, 90), (183, 90), (140, 56), (128, 42), (80, 24)];
+        let sizes = [
+            (361, 90),
+            (183, 90),
+            (162, 66),
+            (140, 57),
+            (140, 56),
+            (128, 42),
+            (80, 24),
+        ];
         for ((width, height), view) in sizes.into_iter().flat_map(|size| [(size, "player"), (size, SONG)]) {
             for part in s.views.parts() {
                 let place = |hidden: Hidden| {

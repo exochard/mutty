@@ -41,16 +41,33 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         None if app.is_listening() => notes.push("listening".into()),
         None => {}
     }
-    let told = notes.join("  ");
     let title = super::called(c, app, crate::layout::Pane::Tuning, style.title.clone());
-    let area = c.heading(area, vec![title], vec![Span::styled(told, c.colors.quiet)]);
+    let told = notes.join("  ");
+    let room = usize::from(area.width).saturating_sub(title.width() + 7);
+    let note = if width(&told) <= room {
+        told.as_str()
+    } else if app.tuning.is_raw {
+        "raw"
+    } else {
+        notes.last().map(String::as_str).unwrap_or("")
+    };
+    let tone = if app.tuning.is_raw {
+        super::bold(c.colors.bright)
+    } else {
+        c.colors.quiet
+    };
+    let area = c.heading(
+        area,
+        vec![title],
+        vec![Span::styled(crate::text::fit(note, room), tone)],
+    );
     let place = area.inner(Margin::new(PAD, 1));
     // The frequency ticks have the last row, and an empty one above them.
     let rows = place.height.saturating_sub(2);
     if rows == 0 || place.width == 0 {
         return;
     }
-    let axis = if place.width >= 44 && rows >= 3 { 5u16 } else { 0u16 };
+    let axis = if place.width >= 32 && rows >= 3 { 5u16 } else { 0u16 };
     let chart = Rect {
         x: place.x + axis,
         width: place.width.saturating_sub(axis),
@@ -85,7 +102,9 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         c.at_right(col, i32::from(chart.y), &top_lbl, c.colors.quiet);
         c.at_right(col, i32::from(chart.y + rows / 2), "0", c.colors.quiet);
         c.at_right(col, i32::from(chart.y + rows - 1), &bot_lbl, c.colors.quiet);
+        c.at_right(col, i32::from(place.bottom()) - 1, "Hz", c.colors.quiet);
     }
+    let below = blend(lit, c.colors.line, 0.32);
     for (x, gain) in (0..chart.width).zip(gains) {
         let long = (gain.abs().min(reach) / reach * f64::from(middle)).round() as u32;
         let bar = match gain > 0.0 {
@@ -97,13 +116,23 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             let on = dots::which(c.dots, is_on);
             let cell = c.f.buffer_mut().cell_mut((chart.x + x, chart.y + y));
             if let Some(cell) = cell.filter(|_| on != 0) {
-                let color = if long == 0 { c.colors.line } else { lit };
+                let color = if long == 0 {
+                    c.colors.line
+                } else if gain < 0.0 {
+                    below
+                } else {
+                    lit
+                };
                 cell.set_char(dots::character(on)).set_fg(color);
             }
         }
     }
     let row = i32::from(place.bottom()) - 1;
-    let ticks: &[(f64, &str)] = if chart.width >= 38 { &TICKS_WIDE } else { &TICKS_NARROW };
+    let ticks: &[(f64, &str)] = match chart.width {
+        38.. => &TICKS_WIDE,
+        14.. => &TICKS_NARROW,
+        _ => &[],
+    };
     for &(at, name) in ticks {
         let x = ((at / LOWEST).log2() / octaves * f64::from(chart.width)) as u16;
         let half = width(name) as u16 / 2;

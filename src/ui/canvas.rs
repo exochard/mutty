@@ -127,8 +127,20 @@ impl Canvas<'_, '_> {
 
     pub fn draw_headings(&mut self) {
         for heading in std::mem::take(self.headings) {
-            let ending = heading.right.width() as u16;
+            // Keep the pane name legible when the full status won't fit.
+            let first = heading
+                .left
+                .spans
+                .iter()
+                .find(|s| !s.content.trim().is_empty())
+                .map_or(0, Span::width);
+            let ending = heading.right.width();
             let y = heading.y.into();
+            if first + ending + 2 > usize::from(heading.at.width) {
+                self.line(heading.at, y, heading.left);
+                continue;
+            }
+            let ending = ending as u16;
             self.line(heading.at.within(0, ending), y, heading.left);
             self.line(
                 heading.at.within(heading.at.width.saturating_sub(ending), 0),

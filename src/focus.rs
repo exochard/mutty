@@ -13,7 +13,7 @@ pub enum IndexRow {
     Album,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Focus {
     Places,
     Playlists,
@@ -105,6 +105,10 @@ impl Focus {
 }
 
 impl App {
+    pub fn keys(&self) -> &crate::config::Keys {
+        self.settings.keys_for(self.context())
+    }
+
     pub fn context(&self) -> Focus {
         match self.focus {
             Pane::Index => match self.index_row {

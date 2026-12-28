@@ -35,7 +35,10 @@ pub enum Side {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaneMove {
+    /// Follow the lists, including drawers and lists stacked vertically.
     To(Side),
+    /// Move only across a shared direction in the visible layout.
+    Across(Side),
     Cycle(Step),
 }
 
@@ -170,7 +173,16 @@ impl Command {
             Command::Rows(_) => "up, down".into(),
             Command::Pages(_) => "half a page".into(),
             Command::Top | Command::Bottom => "first, last".into(),
-            Command::Pane(_) => "other pane".into(),
+            Command::Pane(PaneMove::Across(side)) => format!(
+                "pane {}",
+                match side {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                    Side::Up => "above",
+                    Side::Down => "below",
+                }
+            ),
+            Command::Pane(_) => "other list".into(),
             Command::GoTo(to) => format!("go to {}", to.label()),
             Command::View(ViewChoice::Cycle(_)) => "previous, next tab".into(),
             Command::View(_) => "tab".into(),
@@ -326,6 +338,9 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             spec("top", &[], "the first row", |c| matches!(c, Command::Top)),
             spec("bottom", &[], "the last row", |c| matches!(c, Command::Bottom)),
             spec("focus", &["library"], "go to {}", |c| matches!(c, Command::GoTo(_))),
+            spec("pane", AROUND, "move focus {}", |c| {
+                matches!(c, Command::Pane(PaneMove::Across(_)))
+            }),
             spec("list", AROUND, "go {} to another pane", |c| {
                 matches!(c, Command::Pane(PaneMove::To(_)))
             }),
@@ -507,6 +522,7 @@ impl FromStr for Command {
             ["page", to] => up_or_down(to).map(Command::Pages),
             ["top"] => Some(Command::Top),
             ["bottom"] => Some(Command::Bottom),
+            ["pane", to] => side(to).map(|side| Command::Pane(PaneMove::Across(side))),
             ["list", to] => step(to)
                 .map(PaneMove::Cycle)
                 .or(side(to).map(PaneMove::To))

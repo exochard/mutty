@@ -36,6 +36,14 @@ pub enum Lyrics {
 }
 
 impl Lyrics {
+    pub fn line_count(&self) -> usize {
+        match self {
+            Self::Synced(lines) => lines.len(),
+            Self::Plain(lines) => lines.len(),
+            Self::Instrumental | Self::NotFound => 0,
+        }
+    }
+
     /// Index of the active line at `secs` for synced lyrics.
     pub fn active(&self, secs: f64) -> Option<usize> {
         let Lyrics::Synced(lines) = self else { return None };

@@ -34,7 +34,7 @@ use crate::phone::{MediaKey, Phone, PhoneEvent};
 use crate::playlist::Playlist;
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
-use crate::resume::{Chosen, Keeper, Stand};
+use crate::resume::{Chosen, Keeper, Saved, Stand};
 use crate::text::clean;
 use crate::tuning::{self, Recipe, Tuning};
 use crate::typed::Typed;
@@ -341,6 +341,8 @@ pub struct App {
     pub hidden: Hidden,
     pub focus: Pane,
     pub typing: Option<(Typing, Typed)>,
+    /// Escape from a search restores the pane and the song screen it covered.
+    search_origin: Option<(usize, Pane, Option<Pane>)>,
     /// The row of the list of commands while one is typed.
     pub choice: usize,
     pub message: Option<Message>,
@@ -484,6 +486,7 @@ impl App {
             hidden,
             focus: Pane::Records,
             typing: None,
+            search_origin: None,
             choice: 0,
             message: None,
             help: None,
@@ -522,8 +525,11 @@ impl App {
         if !self.settings.resume {
             return;
         }
-        let (queue, stand) = keeper.read();
+        let (queue, saved) = keeper.read();
+        let stand = saved.stand;
         self.queue = queue;
+        self.queue_at = saved.queue_at;
+        self.lyric_row = saved.lyric_row;
         if let Some(secs) = stand.secs.filter(|_| self.queue.at().is_some()) {
             self.wait_at(secs);
         }
@@ -538,9 +544,8 @@ impl App {
                 self.awaited_place = Some(stand.place.clone());
             }
         }
-        if stand.song != Path::new("") {
-            self.browser.wait_for(stand.song.clone());
-        }
+        self.browser
+            .resume(saved.browsing, stand.song.clone(), self.awaited_place.as_deref());
         self.apply_choices(stand);
     }
 
@@ -548,7 +553,7 @@ impl App {
     /// what was kept for the library.
     pub fn resume_choices(&mut self) {
         if self.settings.resume {
-            self.apply_choices(Keeper::new().read_stand());
+            self.apply_choices(Keeper::new().choices());
         }
     }
 
@@ -595,13 +600,13 @@ impl App {
         }
     }
 
-    fn stand(&self) -> Stand {
+    fn stand(&self) -> Saved {
         let place = self.browser.places().get(self.browser.open_place());
         let theme = self
             .chosen_theme
             .as_ref()
             .and_then(|name| Chosen::new(self.settings.theme_name.clone(), name.clone()));
-        Stand {
+        let stand = Stand {
             secs: Self::standing(&self.queue, &self.playback).1,
             place: match place.map(|row| &row.place) {
                 Some(Place::Folder(path) | Place::Playlist(path)) => path.clone(),
@@ -619,6 +624,12 @@ impl App {
                 .first()
                 .zip(self.settings.tabs.get(self.tab))
                 .and_then(|(first, now)| Chosen::new(first.clone(), now.clone())),
+        };
+        Saved {
+            stand,
+            browsing: self.browser.positions(),
+            queue_at: self.queue_at,
+            lyric_row: self.queue.current().and(self.lyric_row),
         }
     }
 
@@ -870,7 +881,14 @@ impl App {
             }
             Msg::Lyrics(path, result) => {
                 let state = match result {
-                    Ok((data, local)) => lyrics::State::Ready { data, local },
+                    Ok((data, local)) => {
+                        // The file may have fewer lines than when the cursor was saved.
+                        if self.queue.current().is_some_and(|song| song.path == path) {
+                            let last = data.line_count().checked_sub(1);
+                            self.lyric_row = self.lyric_row.zip(last).map(|(row, last)| row.min(last));
+                        }
+                        lyrics::State::Ready { data, local }
+                    }
                     Err(why) => lyrics::State::Error(why),
                 };
                 self.lyrics.insert(path, state);
@@ -1437,8 +1455,8 @@ impl App {
     }
 
     fn toggle_lyrics(&mut self, reload: bool) {
-        self.lyric_row = None;
         if reload {
+            self.lyric_row = None;
             if self.phone.is_live() {
                 return self.say("Lyrics follow local songs");
             }
@@ -2401,8 +2419,14 @@ impl App {
             Command::Rows(by) | Command::Pages(by) => menu.at = browser::step(menu.at, *by, count),
             Command::Top => menu.at = 0,
             Command::Bottom => menu.at = count - 1,
-            Command::Pane(PaneMove::To(Side::Left) | PaneMove::Cycle(Step::Previous)) => menu.go_beside(false),
-            Command::Pane(PaneMove::To(Side::Right) | PaneMove::Cycle(Step::Next)) => menu.go_beside(true),
+            Command::Pane(
+                PaneMove::To(Side::Left) | PaneMove::Across(Side::Left) | PaneMove::Cycle(Step::Previous),
+            ) => menu.go_beside(false),
+            Command::Pane(PaneMove::To(Side::Right) | PaneMove::Across(Side::Right) | PaneMove::Cycle(Step::Next)) => {
+                menu.go_beside(true)
+            }
+            Command::Pane(PaneMove::Across(Side::Down)) => menu.at = browser::step(menu.at, 1, count),
+            Command::Pane(PaneMove::Across(Side::Up)) => menu.at = browser::step(menu.at, -1, count),
             Command::Play(Scope::Chosen) => {
                 let row = menu.at;
                 return self.choose(row);
@@ -2801,11 +2825,10 @@ impl App {
         let Some(lyrics::State::Ready { data, .. }) = self.subject().and_then(|song| self.lyrics_for(song)) else {
             return;
         };
-        let count = match data {
-            Lyrics::Synced(lines) => lines.len(),
-            Lyrics::Plain(lines) => lines.len(),
-            _ => return,
-        };
+        let count = data.line_count();
+        if count == 0 {
+            return;
+        }
         let row = self
             .lyric_row
             .or_else(|| data.active(self.playback.position()))
@@ -2850,9 +2873,9 @@ impl App {
         i32::from(height / 2).max(1)
     }
 
-    /// The lists of the screen that the cursor can go to, those in drawers too.
-    fn lists(&self) -> Vec<(Pane, Rect)> {
-        let placed = self.place(self.tab, &self.hidden, None);
+    /// With no cursor the layout includes closed drawers for list navigation.
+    fn lists(&self, cursor: Option<Pane>) -> Vec<(Pane, Rect)> {
+        let placed = self.place(self.tab, &self.hidden, cursor);
         let lists = placed.focusable().filter(|spot| self.has_rows(spot.pane));
         lists.map(|spot| (spot.pane, spot.area)).collect()
     }
@@ -2908,7 +2931,8 @@ impl App {
     }
 
     fn move_focus(&mut self, to: PaneMove) {
-        let mut lists = self.lists();
+        let visible = matches!(to, PaneMove::Across(_)).then_some(self.focus);
+        let mut lists = self.lists(visible);
         // Keep Tab and horizontal browsing among lists. In particular, h at
         // a closed index must not jump to the playback controls above it.
         if matches!(to, PaneMove::Cycle(_) | PaneMove::To(Side::Left | Side::Right))
@@ -2921,6 +2945,10 @@ impl App {
         };
         let from = lists[here].1;
         let found = match to {
+            PaneMove::Across(side) => lists
+                .iter()
+                .filter(|(_, area)| lies(*area, side, from))
+                .min_by_key(|(_, area)| distance(*area, side, from)),
             PaneMove::Cycle(Step::Next) => lists.get((here + 1) % lists.len()),
             PaneMove::Cycle(Step::Previous) => lists.get((here + lists.len() - 1) % lists.len()),
             PaneMove::To(side) => {
@@ -3087,7 +3115,7 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> Next {
-        let command = self.settings.keys.command(key).cloned();
+        let command = self.keys().command(key).cloned();
         if self.menu.is_some() {
             self.catch_up();
             self.settle_menu();
@@ -3134,16 +3162,16 @@ impl App {
                 };
             }
             KeyCode::Esc => {
-                self.end_search(false);
+                self.cancel_search();
                 return Next::Go;
             }
             // An empty line closes, as in vi.
             KeyCode::Backspace if text.text().is_empty() => {
-                self.end_search(false);
+                self.cancel_search();
                 return Next::Go;
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.end_search(false);
+                self.cancel_search();
                 return Next::Go;
             }
             KeyCode::Tab if kind == Typing::Command => {
@@ -3208,7 +3236,7 @@ impl App {
 
     /// The first key that runs a command.
     pub fn key_of(&self, command: &Command) -> Option<String> {
-        let bound = self.settings.keys.bound(|bound| bound == command);
+        let bound = self.keys().bound(|bound| bound == command);
         bound.into_iter().next().map(|(key, _)| key)
     }
 
@@ -3270,11 +3298,21 @@ impl App {
 
     /// Go back to the records, on the song that was found or where they were.
     fn end_search(&mut self, go: bool) {
+        self.search_origin = None;
         self.typing = None;
         let search = self.browser.search.take();
         if let Some(song) = search.and_then(|search| search.hit()).filter(|_| go) {
             self.browser.go_to(song);
         }
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some((tab, focus, song)) = self.search_origin.take() {
+            self.tab = tab.min(self.settings.tabs.len() - 1);
+            self.focus = focus;
+            self.song = song.filter(|_| self.queue.current().is_some());
+        }
+        self.end_search(false);
     }
 
     fn mouse(&mut self, mouse: MouseEvent) -> Next {
@@ -3453,8 +3491,12 @@ impl App {
         self.help = match command {
             Command::Rows(by) => line(*by),
             Command::Pages(by) => line(by * 10),
-            Command::Pane(PaneMove::To(Side::Right) | PaneMove::Cycle(Step::Next)) => line(10),
-            Command::Pane(PaneMove::To(Side::Left) | PaneMove::Cycle(Step::Previous)) => line(-10),
+            Command::Pane(
+                PaneMove::To(Side::Right) | PaneMove::Across(Side::Right | Side::Down) | PaneMove::Cycle(Step::Next),
+            ) => line(10),
+            Command::Pane(
+                PaneMove::To(Side::Left) | PaneMove::Across(Side::Left | Side::Up) | PaneMove::Cycle(Step::Previous),
+            ) => line(-10),
             Command::Top => Some(0),
             Command::Bottom => Some(usize::MAX),
             Command::Help | Command::Back => None,
@@ -3511,7 +3553,7 @@ impl App {
         // When the last song that waited begins by itself, the cursor stays, so
         // that a key pressed just then does not play something else.
         if !self.has_rows(self.focus) {
-            let lists = self.lists();
+            let lists = self.lists(None);
             let records = lists.iter().find(|(pane, _)| *pane == Pane::Records);
             self.focus = records.or(lists.first()).map_or(self.focus, |(pane, _)| *pane);
         }
@@ -3587,6 +3629,7 @@ impl App {
             }
             Command::Repeat => self.reorder(|queue| queue.repeat = queue.repeat.cycle()),
             Command::Search => {
+                self.search_origin = Some((self.tab, self.focus, self.song));
                 self.show_pane(Pane::Records);
                 self.browser.look_for("");
                 self.typing = Some((Typing::Search, Typed::default()));
@@ -3687,6 +3730,21 @@ fn places(folders: &[PathBuf], here: Option<&PathBuf>) -> Vec<Place> {
         places.insert(0, Place::Everywhere);
     }
     places
+}
+
+/// Prefer the nearest edge, then the pane sharing most of that edge.
+fn distance(r: Rect, side: Side, from: Rect) -> (u16, std::cmp::Reverse<u16>, u32) {
+    let (gap, a, b, c, d) = match side {
+        Side::Left => (from.x - r.right(), r.y, r.bottom(), from.y, from.bottom()),
+        Side::Right => (r.x - from.right(), r.y, r.bottom(), from.y, from.bottom()),
+        Side::Up => (from.y - r.bottom(), r.x, r.right(), from.x, from.right()),
+        Side::Down => (r.y - from.bottom(), r.x, r.right(), from.x, from.right()),
+    };
+    (
+        gap,
+        std::cmp::Reverse(b.min(d) - a.max(c)),
+        (u32::from(a) + u32::from(b)).abs_diff(u32::from(c) + u32::from(d)),
+    )
 }
 
 /// Whether `r` lies on that side of `from`, next to it rather than across a corner.

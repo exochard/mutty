@@ -9,7 +9,7 @@ use crate::app::{App, Hit};
 use crate::config::PaneStyle;
 use crate::layout::Pane;
 use crate::lyrics::{Lyrics, State};
-use crate::text::fit;
+use crate::text::{clock, width};
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let song = app.subject().filter(|_| !app.phone.is_live());
@@ -30,7 +30,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         vec![called(c, app, Pane::Lyrics, style.title.clone())],
         vec![Span::styled(badge, c.colors.quiet)],
     );
-    let top_pad = u16::from(area.height >= 3);
+    let top_pad = u16::from(area.height >= 7);
     let area = Rect {
         y: area.y + top_pad,
         height: area.height.saturating_sub(top_pad),
@@ -84,19 +84,31 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                 .saturating_sub(height / 2)
                 .min(lines.len().saturating_sub(height));
             let accent = c.accent(song);
+            let stamp = lines.last().map_or(0, |l| width(&clock(l.at)) as u16);
+            let timed = at.width >= stamp + 20;
+            let text_area = if timed { at.within(stamp + 4, 0) } else { at };
             for (row, (idx, line)) in lines.iter().enumerate().skip(top).take(height).enumerate() {
                 let y = i32::from(area.y) + row as i32;
+                let selected = app.focus == Pane::Lyrics && idx == center;
                 let style = match active {
-                    _ if app.focus == Pane::Lyrics && idx == center => {
-                        c.cursor(at, y, 1, at.x);
+                    _ if selected => {
+                        c.cursor(at, y, 1, text_area.x);
                         bold(c.colors.cursor())
                     }
                     Some(now) if idx == now => bold(accent),
                     Some(now) if idx < now => c.colors.quiet,
                     _ => c.colors.text.into(),
                 };
+                if timed {
+                    let now = active == Some(idx) && app.plays(song);
+                    let ink = if selected || now { style } else { c.colors.quiet };
+                    c.at_right(Cells { x: at.x, width: stamp }, y, &clock(line.at), ink);
+                    if now {
+                        c.text(at.within(stamp + 1, 0), y, app.sign(), ink);
+                    }
+                }
                 let text = if line.text.is_empty() { "·" } else { line.text.as_str() };
-                c.text(at, y, &fit(text, at.width.into()), style);
+                c.text(text_area, y, text, style);
                 if app.plays(song) {
                     let ms = (line.at * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32;
                     c.hit(at, y, 1, Hit::Lyric(ms));
@@ -124,7 +136,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                 } else {
                     c.colors.text.into()
                 };
-                c.text(at, y, &fit(line, at.width.into()), style);
+                c.text(at, y, line, style);
             }
         }
     }

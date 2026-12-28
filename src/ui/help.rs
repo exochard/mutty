@@ -38,10 +38,21 @@ pub fn draw_over(c: &mut Canvas, app: &App, window: Rect) -> usize {
         ..window
     };
     let mut page = Page::new(whole, whole.inner(FREE), groups(app), &c.colors);
+    page.body.x = whole.x + whole.width.saturating_sub(page.body.width) / 2;
+    page.body.y = whole.y + whole.height.saturating_sub(page.body.height) / 2;
     page.area = page.body.outer(FREE).intersection(whole);
     let top = app.help.unwrap_or(0).min(page.hidden());
     c.step_back(&app.placed, None, None);
-    c.open_box(page.area, NAME);
+    let title = match page.hidden() {
+        0 => NAME.into(),
+        hidden => format!(
+            "{NAME}  ·  {}–{} / {}",
+            top + 1,
+            top + usize::from(page.body.height),
+            hidden + usize::from(page.body.height)
+        ),
+    };
+    c.open_box(page.area, &title);
     page.text(c, top);
     top
 }
@@ -78,7 +89,9 @@ impl Page {
         let wide = if two { (body.width - BETWEEN) / 2 } else { body.width };
         let tall = |groups: &[Group]| groups.iter().map(|(_, entries)| entries.len() + 2).sum::<usize>();
         let half = tall(&groups) / 2;
-        let split = (0..groups.len()).find(|i| two && tall(&groups[..*i]) >= half);
+        let split = (1..groups.len())
+            .filter(|_| two)
+            .min_by_key(|i| tall(&groups[..*i]).abs_diff(half));
         let second = groups.split_off(split.unwrap_or(groups.len()));
         let columns = [groups, second].into_iter().filter(|groups| !groups.is_empty());
         let columns: Vec<_> = columns.map(|g| lines(g, wide.min(WIDE).into(), colors)).collect();
@@ -111,6 +124,10 @@ impl Page {
             let next = widest(&lines) + BETWEEN;
             let rows = i32::from(self.body.y)..self.body.bottom().into();
             for (y, line) in rows.zip(lines.into_iter().skip(top)) {
+                // Only a heading has one span. Keep it with the first binding below it.
+                if self.body.height > 1 && y + 1 == i32::from(self.body.bottom()) && line.spans.len() == 1 {
+                    break;
+                }
                 c.line(column, y, line);
             }
             column = column.within(next, 0);
@@ -157,7 +174,7 @@ fn keys(app: &App, specs: &[&Spec]) -> Vec<(String, String)> {
     };
     let mut entries: Vec<(String, String)> = Vec::new();
     for spec in specs {
-        for (key, command) in app.settings.keys.bound(|c| (spec.is)(c) && !leads_nowhere(c)) {
+        for (key, command) in app.keys().bound(|c| (spec.is)(c) && !leads_nowhere(c)) {
             let words = app
                 .context()
                 .description(command)

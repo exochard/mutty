@@ -94,16 +94,8 @@ pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
     rows as u16
 }
 
-/// How far the page of records has been scrolled.
-#[derive(Default)]
-pub struct Page {
-    top: i32,
-    open: Option<usize>,
-    height: u16,
-}
-
-impl Page {
-    pub fn draw(&mut self, c: &mut Canvas, app: &App, style: &PaneStyle, spot: &Spot) {
+impl crate::browser::Scroll {
+    pub(super) fn draw(&mut self, c: &mut Canvas, app: &App, style: &PaneStyle, spot: &Spot) {
         let place = app.browser.places().get(app.browser.open_place());
         let playlist = app.browser.open_playlist();
         let count = if playlist.is_some() {
@@ -122,6 +114,18 @@ impl Page {
         let shape = Shape::of(app, style);
         let records = app.browser.records();
         if records.is_empty() {
+            let state = match playlist {
+                _ if !app.reading.is_empty() => "Reading songs…",
+                Some(list) if list.tracks.is_empty() => "Empty playlist",
+                Some(_) => "No playlist tracks found in this library",
+                None => "No songs in this folder",
+            };
+            c.text(
+                Cells::of(area).within(PAD, PAD),
+                i32::from(area.y) + i32::from(area.height > 2),
+                state,
+                c.colors.quiet,
+            );
             return;
         }
         let open = app.browser.open_record();
@@ -428,13 +432,35 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         x: text.x.saturating_sub(1),
         width: text.width + 2,
     };
-    let count = counted(search.found.len(), "song");
+    let starting = search.text().trim().is_empty();
+    let count = if starting {
+        String::new()
+    } else {
+        counted(search.found.len(), "song")
+    };
     let list = match &app.typing {
         Some((Typing::Search, typed)) => asked(c, area, "/", typed, count),
         _ => looked_for(c, area, "/", search.text(), count),
     };
 
     let room = usize::from(list.height);
+    if search.found.is_empty() {
+        let label = app
+            .browser
+            .places()
+            .get(app.browser.open_place())
+            .map(|row| row.label.as_str())
+            .unwrap_or("library");
+        let message = if starting {
+            format!("Search {label}  ·  {}", counted(app.browser.songs().len(), "song"))
+        } else if app.reading.is_empty() {
+            format!("No matches in {label}")
+        } else {
+            format!("Searching {label}…")
+        };
+        c.text(text, i32::from(list.y) + i32::from(room > 2), &message, c.colors.quiet);
+        return;
+    }
     let first = (search.at + 1 + AROUND as usize).saturating_sub(room);
     let first = first.min(search.found.len().saturating_sub(room));
     let columns = columns(&style.found, text);

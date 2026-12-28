@@ -28,38 +28,53 @@ enum Row {
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let active = |which| app.context() == which && app.help.is_none();
-    let area = c.heading(
-        area,
-        vec![heading_name(
-            c,
-            active(Focus::Places) || active(Focus::Phone),
-            style.places.clone(),
-        )],
-        Vec::new(),
-    );
-    let at = Cells::of(area);
     let focused = app.focus == Pane::Index;
     let open_place = app.browser.open_place();
     let places = app.browser.places();
+    let split = places.partition_point(|row| !row.place.is_playlist());
+    let (folders, playlists) = places.split_at(split);
+    let phone_rows = usize::from(app.phone.state.is_some() && (area.height > 1 || active(Focus::Phone)));
+    let playlist_rows = usize::from(!playlists.is_empty()) * 3;
+    let height = usize::from(area.height.saturating_sub(if c.is_framed { 0 } else { 2 }));
+    // At the smallest sizes give the active section the whole drawer.
+    let single = height < 5 + phone_rows + playlist_rows;
+    let section = if focused { app.context() } else { Focus::Albums };
+    let sources = !single || matches!(section, Focus::Places | Focus::Phone);
+    let budget = if single {
+        height.saturating_sub(phone_rows)
+    } else {
+        (height - phone_rows - playlist_rows - 3).min((height / 3).max(1))
+    };
+    let selected = match app.index_row {
+        IndexRow::Phone => folders.len(),
+        _ => open_place,
+    };
+    let start = selected
+        .saturating_sub(budget / 2)
+        .min(folders.len().saturating_sub(budget));
+    let mut area = area;
+    if sources {
+        let title = heading_name(c, active(Focus::Places) || active(Focus::Phone), style.places.clone());
+        let count = if folders.len() > budget && open_place < split {
+            vec![Span::styled(format!("{} / {split}", open_place + 1), c.colors.quiet)]
+        } else {
+            Vec::new()
+        };
+        area = c.heading(area, vec![title], count);
+    }
+    let at = Cells::of(area);
     let mut y = i32::from(area.y);
-
-    let folders: Vec<(usize, _)> = places
+    for (i, place) in folders
         .iter()
         .enumerate()
-        .filter(|(_, row)| !row.place.is_playlist())
-        .collect();
-    let playlists: Vec<(usize, _)> = places
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.place.is_playlist())
-        .collect();
-
-    for &(i, place) in &folders {
+        .skip(start)
+        .take(if sources { budget } else { 0 })
+    {
         draw_place_row(c, app, at, y, i, place, open_place, focused, places.len() > 1);
         y += 1;
     }
 
-    if let Some(phone) = &app.phone.state {
+    if let Some(phone) = app.phone.state.as_ref().filter(|_| sources && phone_rows > 0) {
         let live = app.phone.is_live();
         let badge = if app.phone.connecting() {
             "connecting…"
@@ -87,29 +102,41 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         y += 1;
     }
 
-    if !playlists.is_empty() {
-        let open_pl_idx = playlists.iter().position(|(i, _)| *i == open_place);
+    if single && sources {
+        return;
+    }
+    if !playlists.is_empty() && (!single || section == Focus::Playlists) {
+        let open_pl_idx = open_place.checked_sub(split);
         let pl_count = match open_pl_idx {
             Some(at) => format!("{} / {}", at + 1, playlists.len()),
             None => playlists.len().to_string(),
         };
         let pl_title = heading_name(c, active(Focus::Playlists), "Playlists".into());
-        y += 1;
-        c.rule(area, y, vec![pl_title], vec![Span::styled(pl_count, c.colors.quiet)]);
-        y += 1;
-        let avail = usize::try_from(i32::from(area.bottom()) - y).unwrap_or(0);
-        let budget = if open_pl_idx.is_some() {
-            playlists.len().min(avail.saturating_sub(5).max(1))
+        let count = vec![Span::styled(pl_count, c.colors.quiet)];
+        if single {
+            y = c.heading(area, vec![pl_title], count).y.into();
         } else {
-            playlists.len().min((avail / 3).clamp(4, 8))
+            c.rule(area, y + 1, vec![pl_title], count);
+            y += 2;
+        }
+        let avail = usize::try_from(i32::from(area.bottom()) - y).unwrap_or(0);
+        let budget = if single {
+            avail
+        } else if open_pl_idx.is_some() {
+            avail.saturating_sub(5).max(1)
+        } else {
+            (avail / 3).clamp(4, 8).min(avail.saturating_sub(3))
         };
         let center = open_pl_idx.unwrap_or(0);
         let start = center
             .saturating_sub(budget / 2)
             .min(playlists.len().saturating_sub(budget));
-        for &(i, place) in playlists.iter().skip(start).take(budget) {
-            draw_place_row(c, app, at, y, i, place, open_place, focused, true);
+        for (i, place) in playlists.iter().enumerate().skip(start).take(budget) {
+            draw_place_row(c, app, at, y, split + i, place, open_place, focused, true);
             y += 1;
+        }
+        if single {
+            return;
         }
     }
 
@@ -123,17 +150,22 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     };
     let title = heading_name(c, active(Focus::Albums), style.title.clone());
     // A free row, or the last place would run into the line.
-    y += 1;
-    c.rule(area, y, vec![title], vec![Span::styled(count, c.colors.quiet)]);
+    let count = vec![Span::styled(count, c.colors.quiet)];
+    if single {
+        y = i32::from(c.heading(area, vec![title], count).y) - 1;
+    } else {
+        y += 1;
+        c.rule(area, y, vec![title], count);
+    }
     let height = usize::try_from(i32::from(area.bottom()) - y - 1).unwrap_or(0);
     if let Some(playlist) = app.browser.open_playlist() {
         if !records.is_empty() && height > 0 {
             y += 1;
-            c.text(at.within(PAD, PAD), y, "Playlist", c.colors.quiet);
             if height > 1 {
+                c.text(at.within(PAD, PAD), y, "Playlist", c.colors.quiet);
                 y += 1;
-                record_named(c, app, 0, true, at, y, &playlist.name);
             }
+            record_named(c, app, 0, true, at, y, &playlist.name);
         }
         return;
     }
