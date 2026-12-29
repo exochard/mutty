@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{BuildHasher, RandomState};
+use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 
 use anyhow::{Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
+use rustix::io::Errno;
 
 use super::adb;
 use crate::library::Song;
@@ -39,6 +42,15 @@ pub fn complete(path: &Path) -> bool {
         .unwrap_or_else(PoisonError::into_inner)
         .get(path)
         .is_some_and(|copy| *copy.written.lock().unwrap_or_else(PoisonError::into_inner) == Ok(copy.size))
+}
+
+/// A decoder can open this track now, even while the transfer is in progress.
+pub fn retained(path: &Path) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .is_some_and(|copy| copy.written.lock().unwrap_or_else(PoisonError::into_inner).is_ok())
 }
 
 pub fn retain(current: Option<&Song>, next: Option<&Song>) {
@@ -104,12 +116,15 @@ impl Copy {
     fn fetch(&self, addr: SocketAddr, serial: &str, remote: &str, stop: &AtomicBool) -> Result<&File> {
         let dir = crate::app::cache_folder();
         std::fs::create_dir_all(&dir)?;
-        let file = open(
+        let file = copy_file(
             &dir,
-            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
+            open(
+                &dir,
+                OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ),
         )?;
-        let file = self.file.get_or_init(|| File::from(file));
+        let file = self.file.get_or_init(|| file);
         let mut offset = 0;
         let wanted = || !stop.load(Ordering::Acquire) && !self.abandoned.load(Ordering::Acquire);
         ensure!(wanted(), "Phone disconnected");
@@ -136,6 +151,24 @@ impl Copy {
     }
 }
 
+fn copy_file(dir: &Path, opened: rustix::io::Result<std::os::fd::OwnedFd>) -> Result<File> {
+    match opened {
+        Ok(fd) => return Ok(File::from(fd)),
+        Err(Errno::OPNOTSUPP | Errno::INVAL | Errno::NOSYS | Errno::ISDIR | Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Older kernels and some mounted filesystems reject O_TMPFILE. Claim a
+    // private name exclusively and unlink it before any song bytes arrive.
+    let path = dir.join(format!(".phone-{:016x}", RandomState::new().hash_one(0)));
+    let fd = open(
+        &path,
+        OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    std::fs::remove_file(path)?;
+    Ok(File::from(fd))
+}
+
 pub struct Reader {
     copy: Arc<Copy>,
     offset: AtomicU64,
@@ -143,6 +176,21 @@ pub struct Reader {
 }
 
 impl Reader {
+    #[cfg(test)]
+    pub(crate) fn fixture(file: File, size: u64) -> Self {
+        Self {
+            copy: Arc::new(Copy {
+                size,
+                file: std::sync::OnceLock::from(file),
+                written: Mutex::new(Ok(size)),
+                changed: Condvar::new(),
+                abandoned: AtomicBool::new(false),
+            }),
+            offset: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
     pub fn open(path: &Path) -> Option<Self> {
         let copy = ACTIVE.lock().ok()?.get(path)?.clone();
         Some(Self {
@@ -171,7 +219,7 @@ impl Reader {
         self.copy.changed.notify_all();
     }
 
-    pub fn read(&self, out: &mut [u8]) -> Option<i64> {
+    pub fn read(&self, out: &mut [MaybeUninit<u8>]) -> Option<i64> {
         let pos = self.offset.load(Ordering::Acquire);
         if pos == self.copy.size || out.is_empty() {
             return Some(0);
@@ -189,8 +237,44 @@ impl Reader {
         }
         let len = out.len().min(((*written).ok()? - pos) as usize);
         drop(written);
-        let n = self.copy.file.get()?.read_at(&mut out[..len], pos).ok()?;
+        let (bytes, _) = rustix::io::pread(self.copy.file.get()?, &mut out[..len], pos).ok()?;
+        let n = bytes.len();
         self.offset.store(pos + n as u64, Ordering::Release);
         Some(n as i64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, Write};
+
+    #[test]
+    fn only_a_retained_transfer_can_be_measured() {
+        let path = Path::new("mutty-phone://42/99");
+        let reader = Reader::fixture(File::open("Cargo.toml").unwrap(), 10);
+        *reader.copy.written.lock().unwrap() = Ok(1);
+        assert!(!retained(path));
+        ACTIVE.lock().unwrap().insert(path.into(), reader.copy.clone());
+        assert!(retained(path));
+        assert!(!complete(path));
+        reader.copy.fail();
+        assert!(!retained(path));
+        ACTIVE.lock().unwrap().remove(path);
+    }
+
+    #[test]
+    fn a_filesystem_without_tmpfile_still_supplies_an_anonymous_copy() {
+        let dir = std::env::temp_dir().join(format!("mutty-copy-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = copy_file(&dir, Err(Errno::OPNOTSUPP));
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir(&dir).unwrap();
+        let mut file = result.unwrap();
+        file.write_all(b"phone").unwrap();
+        file.rewind().unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "phone");
     }
 }

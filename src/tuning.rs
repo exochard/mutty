@@ -55,6 +55,10 @@ pub struct Tuning {
     count: Cell<u32>,
 }
 
+fn available(file: &Path) -> bool {
+    !crate::library::phone_path(file) || crate::phone::copy::retained(file)
+}
+
 impl Tuning {
     /// With what earlier runs have kept in a file.
     pub fn new(kept: PathBuf) -> Self {
@@ -120,14 +124,14 @@ impl Tuning {
         tell: impl Fn() + Send + 'static,
     ) {
         let key = taste.key();
-        let is_unknown = |song: &&Song| self.is_on && self.known.find(song, key).is_none();
+        let is_unknown = |song: &&Song| self.is_on && self.known.find(song, key).is_none() && available(&song.path);
         let now: Vec<&Song> = now.into_iter().filter(is_unknown).collect();
         if let Some(old) = &self.at_work {
             // Any of them goes on: short songs would else throw each other out, one
             // at every change, and none would ever be heard.
             let is_old = |song: &&Song| old.file == song.path && old.entry == Entry::new(song, key);
             let goes_on = match now.is_empty() {
-                true => self.is_on && old.entry.taste == key,
+                true => self.is_on && old.entry.taste == key && available(&old.file),
                 false => now.iter().any(is_old),
             };
             if goes_on {
@@ -139,7 +143,7 @@ impl Tuning {
         // both in turn would never end.
         let is_new = |song: &&Song| {
             let known = self.known.songs.get(&song.path);
-            self.is_on && known.is_none_or(|(entry, _)| entry.taste != key)
+            self.is_on && known.is_none_or(|(entry, _)| entry.taste != key) && available(&song.path)
         };
         let song = now.first().copied().or_else(|| later.into_iter().find(is_new));
         // Without a thread for it the song plays as it is.
@@ -149,7 +153,9 @@ impl Tuning {
     /// Take in the song that has been heard, once one is, and tell which.
     pub fn heard(&mut self) -> Option<PathBuf> {
         let done = self.at_work.take_if(|work| work.found.get().is_some())?;
-        self.known.keep(&done);
+        if available(&done.file) {
+            self.known.keep(&done);
+        }
         Some(done.file.clone())
     }
 
@@ -479,6 +485,17 @@ mod tests {
         listen(&mut tuning);
         assert!(tuning.is_listening(&song));
         let _ = std::fs::remove_file(kept);
+    }
+
+    #[test]
+    fn unretained_phone_lookahead_never_starts_a_decoder() {
+        let mut tuning = Tuning::new(PathBuf::from("/nowhere/tuning"));
+        tuning.is_on = true;
+        let song = by_place(Path::new("mutty-phone://88/42"), Path::new("/"));
+        tuning.listen([], [&song], &even(), || {});
+        assert!(tuning.at_work.is_none());
+        tuning.listen([&song], [], &even(), || {});
+        assert!(tuning.at_work.is_none());
     }
 
     #[test]

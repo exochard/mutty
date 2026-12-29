@@ -61,11 +61,13 @@ unsafe extern "C" fn read(cookie: *mut Reader, buf: *mut u8, count: u64) -> i64 
         return -1;
     }
     catch_unwind(|| {
-        // SAFETY: mpv loans count writable bytes for this call. Initialize
-        // them before borrowing a Rust slice. The cookie lives until close.
+        // SAFETY: mpv loans count writable bytes for this call, possibly
+        // uninitialized. The cookie lives until close.
         let (reader, out) = unsafe {
-            buf.write_bytes(0, count as usize);
-            (&*cookie, std::slice::from_raw_parts_mut(buf, count as usize))
+            (
+                &*cookie,
+                std::slice::from_raw_parts_mut(buf.cast::<std::mem::MaybeUninit<u8>>(), count as usize),
+            )
         };
         reader.read(out).unwrap_or(-1)
     })
@@ -79,7 +81,7 @@ unsafe extern "C" fn seek(cookie: *mut Reader, offset: i64) -> i64 {
 
 unsafe extern "C" fn size(cookie: *mut Reader) -> i64 {
     // SAFETY: mpv calls size only between open and close.
-    unsafe { &*cookie }.size()
+    catch_unwind(|| unsafe { &*cookie }.size()).unwrap_or(-1)
 }
 
 unsafe extern "C" fn cancel(cookie: *mut Reader) {
@@ -90,4 +92,23 @@ unsafe extern "C" fn cancel(cookie: *mut Reader) {
 unsafe extern "C" fn close(cookie: *mut Reader) {
     // SAFETY: mpv calls close once after the last callback on a successful open.
     drop(catch_unwind(|| drop(unsafe { Box::from_raw(cookie) })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_reads_touch_only_the_returned_bytes() {
+        let file = std::fs::File::open("Cargo.toml").unwrap();
+        let mut reader = Reader::fixture(file, 1);
+        let mut bytes = [0xffu8; 64];
+        // SAFETY: the reader and output live through both callbacks.
+        unsafe {
+            assert_eq!(size(&mut reader), 1);
+            assert_eq!(read(&mut reader, bytes.as_mut_ptr(), bytes.len() as u64), 1);
+        }
+        assert_ne!(bytes[0], 0xff);
+        assert_eq!(&bytes[1..], &[0xff; 63]);
+    }
 }

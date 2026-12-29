@@ -294,6 +294,7 @@ pub struct LiveSession {
     pub(super) serial: String,
     jar: String,
     stop: Arc<AtomicBool>,
+    pause: bool,
     server_thread: Option<JoinHandle<()>>,
     pump_thread: Option<JoinHandle<()>>,
 }
@@ -321,6 +322,7 @@ impl LiveSession {
             serial: serial.to_string(),
             jar: remote.clone(),
             stop: stop.clone(),
+            pause: false,
             server_thread: None,
             pump_thread: None,
         };
@@ -361,21 +363,33 @@ impl LiveSession {
         Ok((session, read_fd, levels))
     }
 
-    pub fn stop_and_pause(self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = dispatch(self.addr, &self.serial, MediaKey::Pause);
+    pub fn stop_and_pause(mut self) {
+        self.pause = true;
     }
 }
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = adb::exec(self.addr, &self.serial, &format!("rm -f {}", self.jar));
-        if let Some(t) = self.pump_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.server_thread.take() {
-            let _ = t.join();
+        let addr = self.addr;
+        let serial = std::mem::take(&mut self.serial);
+        let jar = std::mem::take(&mut self.jar);
+        let pause = self.pause;
+        let workers = [self.pump_thread.take(), self.server_thread.take()];
+        let cleanup = move || {
+            // A disconnected phone may reject either request. Still release
+            // both local workers and try to remove this session's helper.
+            if pause {
+                let _ = dispatch(addr, &serial, MediaKey::Pause);
+            }
+            let _ = adb::exec(addr, &serial, &format!("rm -f {jar}"));
+            for worker in workers.into_iter().flatten() {
+                // A worker that panicked has already reported through the panic hook.
+                let _ = worker.join();
+            }
+        };
+        if let Ok(worker) = thread::Builder::new().name("phone-cleanup".into()).spawn(cleanup) {
+            super::finish_later(worker);
         }
     }
 }
@@ -404,16 +418,23 @@ fn drain_until_stop(mut stream: TcpStream, stop: &AtomicBool) {
     }
 }
 
-fn pump_pcm(mut sock: TcpStream, write_fd: OwnedFd, levels: LiveLevels, stop: &AtomicBool) {
+fn pump_pcm(mut sock: impl Read, write_fd: OwnedFd, levels: LiveLevels, stop: &AtomicBool) {
     let mut writer = fs::File::from(write_fd);
     if writer.write_all(&wav_header_48k_stereo_s16le()).is_err() {
         return;
     }
-    let mut buf = vec![0u8; CHUNK_BYTES];
+    let mut buf = [0u8; CHUNK_BYTES];
+    let mut carry = 0;
     while !stop.load(Ordering::Relaxed) {
-        match sock.read(&mut buf) {
+        match sock.read(&mut buf[carry..]) {
             Ok(0) => break,
             Ok(n) => {
+                let filled = carry + n;
+                let n = filled - filled % 2;
+                carry = filled - n;
+                if n == 0 {
+                    continue;
+                }
                 let rms = pcm_rms(&buf[..n]);
                 if let Ok(mut guard) = levels.lock() {
                     if guard.len() >= LEVEL_BARS {
@@ -432,6 +453,9 @@ fn pump_pcm(mut sock: TcpStream, write_fd: OwnedFd, levels: LiveLevels, stop: &A
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
                         Err(_) => return,
                     }
+                }
+                if carry != 0 {
+                    buf[0] = buf[n];
                 }
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
@@ -503,6 +527,80 @@ Sessions Stack - have 2 sessions:
         assert_eq!(&h[0..4], b"RIFF");
         assert_eq!(&h[8..12], b"WAVE");
         assert_eq!(u32::from_le_bytes(h[24..28].try_into().unwrap()), 48_000);
+    }
+
+    #[test]
+    fn odd_tcp_reads_keep_sample_boundaries_for_audio_and_meter() {
+        let samples = [0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20];
+        let input = samples[..1].chain(&samples[1..3]).chain(&samples[3..]);
+        let (reader, writer) = pipe().unwrap();
+        let levels: LiveLevels = Arc::default();
+        pump_pcm(input, writer, levels.clone(), &AtomicBool::new(false));
+        let mut wav = Vec::new();
+        fs::File::from(reader).read_to_end(&mut wav).unwrap();
+        assert_eq!(&wav[44..], &samples);
+        assert_eq!(*levels.lock().unwrap(), VecDeque::from([pcm_rms(&samples); 2]));
+    }
+
+    #[test]
+    fn stop_and_drop_return_while_adb_and_the_pump_are_blocked() {
+        for pause in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (started, request) = std::sync::mpsc::channel();
+            let adb = thread::spawn(move || {
+                for _ in 0..(1 + usize::from(pause)) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    assert_eq!(read_req(&mut socket), "host:transport:FAKE1");
+                    socket.write_all(b"OKAY").unwrap();
+                    let command = read_req(&mut socket);
+                    started.send(command).unwrap();
+                    socket.write_all(b"OKAY").unwrap();
+                    if pause {
+                        blocked.recv().unwrap();
+                    }
+                }
+            });
+            let (finish, pump) = std::sync::mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let session = LiveSession {
+                addr,
+                serial: "FAKE1".into(),
+                jar: "/data/local/tmp/mutty-test.jar".into(),
+                stop: stop.clone(),
+                pause: false,
+                server_thread: None,
+                pump_thread: Some(thread::spawn(move || pump.recv().unwrap())),
+            };
+            let (done, returned) = std::sync::mpsc::channel();
+            let ui = thread::spawn(move || {
+                if pause {
+                    session.stop_and_pause();
+                } else {
+                    drop(session);
+                }
+                done.send(()).unwrap();
+            });
+            let first = request.recv_timeout(Duration::from_secs(2)).unwrap();
+            let result = returned.recv_timeout(Duration::from_millis(500));
+            finish.send(()).unwrap();
+            if pause {
+                release.send(()).unwrap();
+                assert_eq!(first, "exec:cmd media_session dispatch pause");
+                assert_eq!(
+                    request.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    "exec:rm -f /data/local/tmp/mutty-test.jar"
+                );
+                release.send(()).unwrap();
+            } else {
+                assert_eq!(first, "exec:rm -f /data/local/tmp/mutty-test.jar");
+            }
+            ui.join().unwrap();
+            adb.join().unwrap();
+            assert!(stop.load(Ordering::Acquire));
+            result.unwrap();
+        }
     }
 
     #[test]

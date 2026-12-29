@@ -147,16 +147,19 @@ struct Shared {
 impl Shared {
     fn metadata(&self) -> HashMap<&'static str, Value<'static>> {
         if let Some(phone) = &self.facts.phone {
-            return HashMap::from([
+            let mut data = HashMap::from([
                 (
                     "mpris:trackid",
                     Value::from(ObjectPath::from_static_str_unchecked("/mutty/phone")),
                 ),
                 ("mpris:length", micros(phone.duration_secs).into()),
                 ("xesam:title", phone.title.clone().into()),
-                ("xesam:artist", vec![phone.artist.clone()].into()),
                 ("xesam:album", phone.album.clone().into()),
             ]);
+            if !phone.artist.is_empty() {
+                data.insert("xesam:artist", vec![phone.artist.clone()].into());
+            }
+            return data;
         }
         let Some((entry, song)) = &self.facts.song else {
             return HashMap::new();
@@ -165,7 +168,15 @@ impl Shared {
             ("mpris:trackid", Value::from(track(Some(*entry)))),
             ("mpris:length", micros(self.facts.length).into()),
             ("xesam:title", song.title.clone().into()),
-            ("xesam:url", address(&song.path).into()),
+            (
+                "xesam:url",
+                if song.on_phone() {
+                    song.path.to_string_lossy().into_owned()
+                } else {
+                    address(&song.path)
+                }
+                .into(),
+            ),
         ]);
         let mut put = |name, text: &str| {
             if !text.is_empty() {
@@ -531,6 +542,27 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_metadata_uses_the_stream_uri_and_omits_unknown_artists() {
+        let uri = "mutty-phone://7/42";
+        let mut shared = Shared {
+            facts: Facts {
+                song: Some((1, Arc::new(crate::library::by_place(Path::new(uri), Path::new("/"))))),
+                ..Facts::default()
+            },
+            clock: Clock {
+                secs: 0.0,
+                at: Instant::now(),
+                runs: false,
+            },
+        };
+        assert_eq!(shared.metadata()["xesam:url"], Value::from(uri));
+        shared.facts.phone = Some(PhoneTrack::default());
+        assert!(!shared.metadata().contains_key("xesam:artist"));
+        shared.facts.phone.as_mut().unwrap().artist = "Band".into();
+        assert_eq!(shared.metadata()["xesam:artist"], Value::from(vec!["Band".to_owned()]));
+    }
 
     #[test]
     fn a_file_name_is_written_out_as_an_address() {

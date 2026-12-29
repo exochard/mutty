@@ -9,9 +9,9 @@ mod songs;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -20,6 +20,29 @@ use anyhow::{Result, bail};
 use crate::mpv::EntryId;
 use adb::{AdbDevice, DeviceState};
 pub use live::{AudioSource, LiveLevels, LiveSession, MediaKey, PhoneTrack};
+
+static CLEANUP: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn finish_later(worker: JoinHandle<()>) {
+    let mut pending = CLEANUP.lock().unwrap_or_else(PoisonError::into_inner);
+    pending.retain(|t| !t.is_finished());
+    pending.push(worker);
+}
+
+/// Called once the terminal is restored. A cancelled start may still create
+/// a session whose drop schedules another round of cleanup.
+pub fn finish_cleanup() {
+    loop {
+        let workers = std::mem::take(&mut *CLEANUP.lock().unwrap_or_else(PoisonError::into_inner));
+        if workers.is_empty() {
+            break;
+        }
+        for worker in workers {
+            // A worker that panicked has already reported through the panic hook.
+            let _ = worker.join();
+        }
+    }
+}
 
 /// Status of the wired Android phone, if one is attached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,8 +268,10 @@ impl Phone {
         self.entry = Some(entry);
         self.session = Some(session);
         self.levels = Some(levels);
-        if let (Some(addr), Some(stop_ref)) = (self.addr, self.capture.clone())
-            && let Ok(worker) = thread::Builder::new().name("phone-meta".into()).spawn(move || {
+        if let (Some(addr), Some(stop_ref)) = (self.addr, self.capture.clone()) {
+            // Metadata only serves this capture. Its stop flag and the receiver
+            // ending both let it exit without holding up shutdown.
+            let _ = thread::Builder::new().name("phone-meta".into()).spawn(move || {
                 while !stop_ref.load(Ordering::Relaxed) {
                     if let Some(track) = live::query_track(addr, &serial)
                         && tx.send(PhoneEvent::Track(stop_ref.clone(), track).into()).is_err()
@@ -260,9 +285,7 @@ impl Phone {
                         thread::sleep(Duration::from_millis(200));
                     }
                 }
-            })
-        {
-            self.workers.push(worker);
+            });
         }
     }
 
@@ -321,7 +344,7 @@ impl Drop for Phone {
         self.stop_live(true);
         self.stop.store(true, Ordering::SeqCst);
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            finish_later(worker);
         }
         // Passive watcher thread checks `stop` and exits cleanly without delaying quit.
         let _ = self.watcher.take();

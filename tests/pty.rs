@@ -109,7 +109,7 @@ fn settings(home: &Path, more: &str) {
 }
 
 fn bus(home: &Path) -> String {
-    format!("unix:path={}", home.join("bus").display())
+    fs::read_to_string(home.join("bus-address")).unwrap_or_else(|_| format!("unix:path={}", home.join("bus").display()))
 }
 
 struct Term {
@@ -1722,12 +1722,41 @@ struct Bus {
 impl Bus {
     fn start(home: &Path) -> Bus {
         let mut daemon = Command::new("dbus-daemon");
-        daemon.args(["--session", "--nofork", "--print-address"]);
-        daemon.arg(format!("--address={}", bus(home))).stdout(Stdio::piped());
+        // A sandbox may allow loopback but deny Unix sockets. Keep the
+        // bus private with a nonce file and run the same MPRIS assertions.
+        let restricted = std::os::unix::net::UnixStream::connect(home.join("bus"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        if restricted {
+            let config = home.join("bus.conf");
+            fs::write(
+                &config,
+                r#"<busconfig>
+                <type>session</type>
+                <listen>nonce-tcp:host=127.0.0.1,port=0,family=ipv4</listen>
+                <auth>ANONYMOUS</auth><allow_anonymous/>
+                <policy context="default">
+                    <allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/>
+                </policy>
+            </busconfig>"#,
+            )
+            .unwrap();
+            daemon
+                .arg(format!("--config-file={}", config.display()))
+                .env("TMPDIR", home);
+        } else {
+            daemon.arg("--session").arg(format!("--address={}", bus(home)));
+        }
+        daemon.args(["--nofork", "--print-address"]).stdout(Stdio::piped());
         let mut daemon = daemon.spawn().expect("dbus-daemon is the bus for this test");
-        // It tells its address once it can be reached.
-        let _ = daemon.stdout.as_mut().unwrap().read(&mut [0; 9]).unwrap();
-        let address = bus(home);
+        let mut address = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(daemon.stdout.take().unwrap()),
+            &mut address,
+        )
+        .unwrap();
+        let address = address.trim().to_owned();
+        assert!(!address.is_empty(), "private bus failed to start");
+        fs::write(home.join("bus-address"), &address).unwrap();
         let connect = || zbus::blocking::connection::Builder::address(address.as_str())?.build();
         let connection: zbus::Result<_> = connect();
         let connection = connection.unwrap();

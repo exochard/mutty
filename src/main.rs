@@ -305,8 +305,13 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
         app.play_songs(start.files.iter().map(|f| library::read_alone(f).into()).collect(), 0);
     }
     let shown = show(&mut app, screen, &session, &rx);
+    drop(session);
     app.finish();
-    shown.and(app.keep_stand(true))
+    let result = shown.and(app.keep_stand(true));
+    drop(rx);
+    drop(app);
+    phone::finish_cleanup();
+    result
 }
 
 /// Draw, wait for something to happen, repeat.
