@@ -673,6 +673,17 @@ fn live_replaygain_follows_the_tuning_switch() {
             .unwrap_or_default()
     };
     sound.until("tag gain", &|_| peak() > 0. && peak() < 0.06);
+    let config = t.home.join("config/mutty/config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let reload = |text: &str| {
+        let next = t.home.join("next");
+        fs::write(&next, text).unwrap();
+        fs::rename(next, &config).unwrap();
+    };
+    reload(&original.replace("replaygain = \"track\"", "replaygain = \"no\""));
+    sound.until("tag gain disabled by settings", &|_| peak() > 0.10);
+    reload(&original);
+    sound.until("tag gain restored by settings", &|_| peak() > 0. && peak() < 0.06);
     t.keys("S");
     t.see("Tuned");
     sound.until("live gain removed", &|_| peak() > 0.10);
