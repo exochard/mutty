@@ -696,13 +696,14 @@ impl Room {
         let air = self.memories[5].pass(&self.side_air, [apart, 0.0])[0];
 
         let widen = room.max(0.);
-        let mut change = high * widen - sub * (widen * 0.5).min(0.6);
+        // Widening and staging target the same side signal. Adding the
+        // cuts can take it through zero and reverse bass polarity.
+        let sub_cut = (widen * 0.5).max(stage * 0.60).min(0.72);
+        let mut change = high * widen - sub * sub_cut;
         if stage > 0.0 {
             // Lock sub-bass (< 105 Hz) cleanly to center, keep a light touch on
             // side mud, and open broadband stereo space (> 380 Hz) + top air
             // (> 5.5 kHz) so instruments bloom outward while center stays solid.
-            let sub_cut = (stage * 0.60).min(0.72);
-            change -= sub * sub_cut;
             change -= mud * (stage * 0.09).min(0.12);
             change += space * (stage * 0.32).min(0.42);
             change += air * (stage * 0.28).min(0.38);
@@ -1112,6 +1113,22 @@ mod tests {
             assert!(gain >= previous && gain <= 1., "{at} {gain}");
             previous = gain;
         }
+    }
+
+    #[test]
+    fn widening_preserves_sub_bass_polarity_at_full_strength() {
+        // At -19 dB width, 200% strength gives room 0.9 and stage 1.4.
+        let mut room = Room::new(RATE);
+        let mut projection = 0.;
+        let mut power = 0.;
+        for (i, v) in tone(20., 1., 0.5).enumerate() {
+            let [l, r] = room.pass([v, -v], 0.9, 1.4);
+            if i >= 4800 {
+                projection += v * (l - r) / 2.;
+                power += v * v;
+            }
+        }
+        assert!(projection / power > 0., "side gain {}", projection / power);
     }
 
     #[test]
