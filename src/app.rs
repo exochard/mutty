@@ -123,6 +123,8 @@ pub enum Hit {
     Choice(usize),
     /// The cover of the song that plays.
     Cover,
+    /// The playing title header (tapping opens the menu in touch mode).
+    Title,
     /// What is told of it.
     About,
     /// Anywhere along it is a moment of the song.
@@ -138,7 +140,14 @@ impl Hit {
     fn is_row(self) -> bool {
         !matches!(
             self,
-            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_) | Hit::Phone
+            Hit::Tab(_)
+                | Hit::Item(_)
+                | Hit::Choice(_)
+                | Hit::Cover
+                | Hit::Title
+                | Hit::Timeline
+                | Hit::Lyric(_)
+                | Hit::Phone
         )
     }
 }
@@ -506,6 +515,14 @@ impl App {
             Ok(data) => app.browser.listening = data,
             Err(error) => app.complain(format!("Cannot read listening history · {error}")),
         }
+        if let Some(dir) = app.settings.sync.clone() {
+            let (favs, plays) = crate::sync::load_listening(&dir, &app.settings.folders);
+            let _ = app.browser.listening.merge_synced(&favs, &plays);
+            let imported = crate::sync::import_tuning(&dir, &app.settings.folders);
+            app.tuning.import_shared(imported);
+            let entries = app.tuning.export_entries();
+            let _ = crate::sync::export_tuning(&dir, &app.settings.folders, &entries);
+        }
         app.scan();
         if app.settings.tuning.on {
             app.set_tuning(true);
@@ -771,6 +788,7 @@ impl App {
             Wish::Shuffle(on) if on == self.queue.shuffled => {}
             Wish::Shuffle(_) => return self.run(&Command::Shuffle),
             Wish::Repeat(repeat) => self.reorder(|queue| queue.repeat = repeat),
+            Wish::Tune => self.tune(),
             Wish::Quit => return self.leave(),
         }
         Next::Go
@@ -1297,7 +1315,12 @@ impl App {
                     && let Some(song) = self.queue.current().filter(|s| !s.on_phone())
                 {
                     match self.browser.listening.played(&song.path) {
-                        Ok(()) => self.browser.refresh_collections(),
+                        Ok(()) => {
+                            if let Some(dir) = &self.settings.sync {
+                                let _ = crate::sync::record_play(dir, &self.settings.folders, &song.path);
+                            }
+                            self.browser.refresh_collections();
+                        }
                         Err(why) => self.complain(format!("{why:#}")),
                     }
                 }
@@ -1607,6 +1630,9 @@ impl App {
         let paths: Vec<_> = songs.iter().map(|s| s.path.as_path()).collect();
         match self.browser.listening.toggle(&paths) {
             Ok(added) => {
+                if let Some(dir) = &self.settings.sync {
+                    let _ = crate::sync::record_favorites(dir, &self.settings.folders, &paths, added);
+                }
                 self.marked.clear();
                 self.browser.refresh_collections();
                 self.say(if added {
@@ -2009,6 +2035,10 @@ impl App {
         let Some(heard) = self.tuning.heard() else {
             return;
         };
+        if let Some(dir) = &self.settings.sync {
+            let entries = self.tuning.export_entries();
+            let _ = crate::sync::export_tuning(dir, &self.settings.folders, &entries);
+        }
         self.catch_up();
         if self.queue.current().is_some_and(|song| song.path == heard) {
             self.adjust();
@@ -2062,7 +2092,11 @@ impl App {
     fn tune(&mut self) {
         if self.set_tuning(!self.tuning.is_on) {
             self.say(if self.tuning.is_on {
-                "Tuned"
+                if tuning::is_fallback_eq() {
+                    "Tuned (EQ fallback, no LADSPA)"
+                } else {
+                    "Tuned"
+                }
             } else {
                 "The song as it is"
             });
@@ -3687,13 +3721,27 @@ impl App {
                 }
                 Some((_, Hit::Tab(tab))) => self.open_view(&ViewChoice::Number(tab + 1)),
                 Some((_, Hit::Cover)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => self.turn_song(),
+                Some((_, Hit::Title))
+                    if !matches!(mouse.kind, MouseEventKind::Drag(_))
+                        && self.settings.touch.is_on()
+                        && self.subject().is_some() =>
+                {
+                    self.focus = Pane::About;
+                    self.open_menu();
+                }
                 Some((_, hit)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
                     // The first click may have moved the page. The second is
-                    // meant for the row that the first one chose.
+                    // meant for the row that the first one chose. In touch mode
+                    // tapping an already-selected row activates it without a
+                    // double-click timing window.
+                    let touch_again = self.settings.touch.is_on() && self.is_selected(hit);
                     let before = self.clicked.replace((at, Instant::now(), hit));
-                    let again = before.filter(|(place, when, _)| *place == at && when.elapsed() < DOUBLE);
+                    let again = before
+                        .filter(|(place, when, _)| *place == at && when.elapsed() < DOUBLE)
+                        .map(|(_, _, row)| row)
+                        .or_else(|| touch_again.then_some(hit));
                     match again {
-                        Some((_, _, row)) => {
+                        Some(row) => {
                             self.clicked = None;
                             if matches!(row, Hit::Found(_)) {
                                 self.go_to_row(row);
@@ -3741,6 +3789,27 @@ impl App {
         Next::Go
     }
 
+    fn is_selected(&self, hit: Hit) -> bool {
+        match hit {
+            Hit::Found(row) => self.browser.search.as_ref().is_some_and(|s| s.at == row),
+            Hit::Place(row) => {
+                self.focus == Pane::Index && self.index_row == IndexRow::Place && self.browser.open_place() == row
+            }
+            Hit::Record(row) => {
+                self.focus == Pane::Index
+                    && self.index_row == IndexRow::Album
+                    && self
+                        .browser
+                        .records()
+                        .get(row)
+                        .is_some_and(|r| r.contains(&self.browser.at()))
+            }
+            Hit::Song(song) => self.focus == Pane::Records && self.browser.at() == song,
+            Hit::Queued(id) => self.focus == Pane::Queue && self.queue_at == id,
+            _ => false,
+        }
+    }
+
     /// Put the cursor on a row. One outside of what a search has found ends the
     /// search, except for a place, which is searched next.
     fn go_to_row(&mut self, hit: Hit) {
@@ -3775,7 +3844,14 @@ impl App {
                 Pane::Queue
             }
             Hit::About => Pane::About,
-            Hit::Tab(_) | Hit::Item(_) | Hit::Choice(_) | Hit::Cover | Hit::Timeline | Hit::Lyric(_) | Hit::Phone => {
+            Hit::Tab(_)
+            | Hit::Item(_)
+            | Hit::Choice(_)
+            | Hit::Cover
+            | Hit::Title
+            | Hit::Timeline
+            | Hit::Lyric(_)
+            | Hit::Phone => {
                 return;
             }
         };

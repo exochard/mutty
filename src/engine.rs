@@ -74,10 +74,26 @@ pub fn core(extra: &[(&str, &str)]) -> Result<Mpv, mpv::Error> {
     Mpv::new(&options(extra))
 }
 
+/// Default audio output when the user leaves `audio.output` empty.
+pub fn default_output(configured: &str) -> &str {
+    if !configured.is_empty() {
+        return configured;
+    }
+    #[cfg(target_os = "android")]
+    {
+        "aaudio,opensles"
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        ""
+    }
+}
+
 /// Play a moment of silence through one of mpv's outputs, or through the one it
 /// chooses when the name is empty.
 pub fn check_output(name: &str) -> Result<()> {
-    let core = core(&[("ao", name)])?;
+    let resolved = default_output(name);
+    let core = core(&[("ao", resolved)])?;
     core.load(Path::new("av://lavfi:anullsrc=d=0.05"), Load::Now, &[])?;
     loop {
         match core.wait_event(-1.0) {
@@ -137,8 +153,9 @@ impl Engine {
             ("volume", &volume),
             ("replaygain", audio.replaygain.name()),
         ];
-        if !audio.output.is_empty() {
-            extra.push(("ao", &audio.output));
+        let output = default_output(&audio.output);
+        if !output.is_empty() {
+            extra.push(("ao", output));
         }
         let mpv = Arc::new(Mpv::new(&options(&extra)).context("mpv did not start")?);
         for (id, (_, name, kind)) in WATCHED.iter().enumerate() {

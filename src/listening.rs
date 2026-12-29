@@ -164,6 +164,32 @@ impl Listening {
         })
     }
 
+    /// Merge favorites and plays imported from peer devices' sync logs.
+    pub fn merge_synced(&mut self, favs: &[(PathBuf, bool)], plays: &[PathBuf]) -> Result<()> {
+        if favs.is_empty() && plays.is_empty() {
+            return Ok(());
+        }
+        self.change(|data| {
+            for (path, starred) in favs {
+                let id = data.id(path);
+                if *starred {
+                    if data.starred.insert(id) {
+                        data.favorites.push(id);
+                    }
+                } else if data.starred.remove(&id) {
+                    data.favorites.retain(|&cur| cur != id);
+                }
+            }
+            let existing: HashSet<usize> = data.plays.iter().copied().collect();
+            for path in plays {
+                let id = data.id(path);
+                if !existing.contains(&id) {
+                    data.plays.push(id);
+                }
+            }
+        })
+    }
+
     pub fn rows(&self, kind: Collection, library: &HashMap<PathBuf, usize>) -> Vec<usize> {
         let row = |id: usize| library.get(&self.tracks[id].0).copied();
         match kind {

@@ -3155,7 +3155,7 @@ fn editing_a_playlist_preserves_hidden_rows_and_undo_restores_the_bytes() {
     t.see("Night Set");
     t.keys(":focus places\r:focus library\rG:append Night Set\r");
     t.see("Added to Night Set");
-    assert!(fs::read_to_string(&file).unwrap().ends_with("/4.opus\n"));
+    assert!(fs::read_to_string(&file).unwrap().ends_with("\n4.opus\n"));
     t.keys(":pl Night Set\r");
     t.see("4 songs");
     fs::write(&file, "external.mp3\n").unwrap();
@@ -3212,10 +3212,14 @@ fn save_queue_as_a_new_playlist() {
     let saved = fs::read_to_string(&file).unwrap();
     let tracks: Vec<_> = saved
         .lines()
-        .filter_map(|line| line.strip_prefix("file://"))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| line.rsplit('/').next().unwrap())
         .collect();
     assert_eq!(tracks, ["1.mp3", "2.flac", "3.m4a", "4.opus", "1.mp3"]);
+    assert!(
+        saved.lines().any(|line| line == "../1.mp3"),
+        "expected portable relative path in saved playlist:\n{saved}"
+    );
     t.keys("C:save Late Mix\r");
     t.see("already exists");
     assert_eq!(fs::read_to_string(file).unwrap(), saved);
@@ -3810,4 +3814,60 @@ mod phone {
         exercise("progressive");
         exercise("tail-index");
     }
+}
+
+#[test]
+fn portrait_phone_layout_renders_library_and_song_views() {
+    let dir = home("portrait-phone");
+    let lib = copies(&dir, "music");
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Harbour");
+    // Portrait phone dimensions trigger [view.phone] (< 76 cols).
+    t.resize(48, 36);
+    t.keys("\r");
+    t.see("Harbour");
+    t.see("Mina");
+    // Full-screen portrait song view ([view.song-phone]).
+    t.keys("f");
+    t.see("Harbour");
+    t.see("Next");
+    // Soft-keyboard-open height stays readable.
+    t.resize(48, 20);
+    t.see("Harbour");
+    t.keys("fq");
+    assert!(t.ended().success());
+}
+
+#[test]
+fn touch_mode_plays_selected_row_on_second_tap_and_opens_menu_on_title_tap() {
+    let dir = home("touch-mode");
+    let lib = copies(&dir, "music");
+    fs::create_dir_all(dir.join("config/mutty")).unwrap();
+    fs::write(
+        dir.join("config/mutty/config.toml"),
+        "touch = \"on\"\n[audio]\noutput = \"null\"\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    let orchard = t.find("Orchard");
+    // First tap selects Orchard without playing it.
+    t.click(orchard);
+    std::thread::sleep(Duration::from_millis(550));
+    assert!(!t.text().contains('▶'), "first tap should only select:\n{}", t.text());
+    // Second tap after the desktop double-click window still plays in touch mode.
+    t.click(orchard);
+    t.see("▶");
+    // Tapping the playing title opens the context menu in touch mode.
+    let title = t.find("Orchard");
+    t.click(title);
+    t.see("Add to queue");
+    t.keys("\x1b");
+    t.until("menu closed", |text| !text.contains("Add to queue"));
+    t.keys("q");
+    assert!(t.ended().success());
 }

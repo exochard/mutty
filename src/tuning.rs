@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
+#[cfg(not(target_os = "android"))]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -14,8 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail, ensure};
-use mutty_filter::chain::{Filter, NUMBERS, heard};
+use mutty_filter::chain::{CENTRES, Filter, NUMBERS, Shape, heard};
 use mutty_filter::{CONTROLS, JOINED, SENT, SONG};
+#[cfg(not(target_os = "android"))]
 use rustix::fs::{MemfdFlags, memfd_create};
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +100,9 @@ impl Tuning {
             glide: if before.is_some() { EASE } else { 0.0 },
             ..self.recipe(song, taste).unwrap_or(Recipe::PLAIN)
         };
+        if matches!(MODE.get(), Some(Mode::LavfiEq)) {
+            return Some(written_eq(recipe));
+        }
         // Without memory for it the song plays as it is.
         written(controls(recipe, self.next_number(), 0.0, before.is_some())).ok()
     }
@@ -105,6 +110,9 @@ impl Tuning {
     /// What the filter of a song that plays is sent, so that it goes over to the
     /// recipe that holds by now.
     pub fn sent(&self, song: &Song, taste: &Taste) -> Option<f32> {
+        if !matches!(MODE.get(), Some(Mode::Ladspa)) {
+            return None;
+        }
         let recipe = self.recipe(song, taste).filter(|_| self.is_on)?;
         let serial = self.next_number();
         let publish = PUBLISH.get()?;
@@ -176,6 +184,16 @@ impl Tuning {
     pub fn prune_folder(&mut self, folder: &Path, keep: &HashSet<&Path>) {
         self.known.prune_folder(folder, keep);
     }
+
+    /// Import recipes keyed relative to `folders` from a shared sync folder.
+    pub fn import_shared(&mut self, entries: impl IntoIterator<Item = (PathBuf, u64, TasteKey, [f32; NUMBERS])>) {
+        self.known.import_shared(entries);
+    }
+
+    /// Snapshot of known valid recipes for cross-device sync export.
+    pub fn export_entries(&self) -> Vec<(PathBuf, u64, TasteKey, [f32; NUMBERS])> {
+        self.known.export_entries()
+    }
 }
 
 /// Recipes by song. One that could not be heard has none, and is not tried again
@@ -233,6 +251,31 @@ impl Known {
         if self.songs.len() < before {
             self.save();
         }
+    }
+
+    fn import_shared(&mut self, entries: impl IntoIterator<Item = (PathBuf, u64, TasteKey, [f32; NUMBERS])>) {
+        let mut added = false;
+        for (path, size, taste, numbers) in entries {
+            let entry = Entry { size, taste };
+            let exists = self
+                .songs
+                .get(&path)
+                .is_some_and(|(cur, nums)| *cur == entry && nums.is_some());
+            if !exists {
+                self.songs.insert(path, (entry, Some(numbers)));
+                added = true;
+            }
+        }
+        if added {
+            self.save();
+        }
+    }
+
+    fn export_entries(&self) -> Vec<(PathBuf, u64, TasteKey, [f32; NUMBERS])> {
+        self.songs
+            .iter()
+            .filter_map(|(path, (entry, numbers))| Some((path.clone(), entry.size, entry.taste, (*numbers)?)))
+            .collect()
     }
 
     fn save(&self) {
@@ -314,33 +357,139 @@ pub fn tone_at(recipe: &Recipe, at: f64) -> f64 {
     stage1 + stage2
 }
 
-/// The library with the filter has no file: mpv finds it where the system shows
-/// what a program has open.
-fn library() -> io::Result<&'static OwnedFd> {
-    static LIBRARY: OnceLock<OwnedFd> = OnceLock::new();
-    if let Some(library) = LIBRARY.get() {
-        return Ok(library);
+const FILTER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/filter.so"));
+
+/// Path to the embedded filter library. On desktop Linux it stays in memory via
+/// `memfd_create`; on Android Bionic's linker cannot `dlopen` `/proc/self/fd`,
+/// so it is cached once in the private cache folder.
+#[cfg(not(target_os = "android"))]
+fn library() -> io::Result<&'static str> {
+    static LIBRARY: OnceLock<(OwnedFd, String)> = OnceLock::new();
+    if let Some((_, path)) = LIBRARY.get() {
+        return Ok(path.as_str());
     }
     let mut made = File::from(memfd_create("mutty-filter", MemfdFlags::CLOEXEC)?);
-    made.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/filter.so")))?;
-    Ok(LIBRARY.get_or_init(|| made.into()))
+    made.write_all(FILTER_BYTES)?;
+    let fd: OwnedFd = made.into();
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    Ok(LIBRARY.get_or_init(|| (fd, path)).1.as_str())
+}
+
+#[cfg(target_os = "android")]
+fn library() -> io::Result<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    static LIBRARY: OnceLock<String> = OnceLock::new();
+    if let Some(path) = LIBRARY.get() {
+        return Ok(path.as_str());
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in FILTER_BYTES {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let dir = crate::app::cache_folder();
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join(format!("filter-{hash:016x}.so"));
+    let ready = std::fs::metadata(&target).is_ok_and(|m| m.len() == FILTER_BYTES.len() as u64);
+    if !ready {
+        let part = dir.join(format!(".filter-{hash:016x}-{}.part", std::process::id()));
+        let mut file = File::create(&part)?;
+        file.write_all(FILTER_BYTES)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&part, &target)?;
+    }
+    let path = target.to_string_lossy().into_owned();
+    Ok(LIBRARY.get_or_init(|| path).as_str())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Ladspa,
+    /// Fallback when mpv's ffmpeg was compiled without LADSPA: applies Stage 1
+    /// tonal curve + Stage 2 headphone EQ via FFmpeg's built-in biquads.
+    LavfiEq,
+}
+
+static MODE: OnceLock<Mode> = OnceLock::new();
+
+pub fn is_fallback_eq() -> bool {
+    matches!(MODE.get(), Some(Mode::LavfiEq))
 }
 
 fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
     let numbers = controls.iter().enumerate();
     let numbers: Vec<String> = numbers.map(|(at, number)| format!("c{at}={number}")).collect();
     Ok(format!(
-        "@{LABEL}:lavfi=[aformat=channel_layouts=stereo,ladspa=file=/proc/self/fd/{}:plugin=mutty:controls={}]",
-        library()?.as_raw_fd(),
+        "@{LABEL}:lavfi=[aformat=channel_layouts=stereo,ladspa=file={}:plugin=mutty:controls={}]",
+        library()?,
         numbers.join("|"),
     ))
+}
+
+/// FFmpeg-native biquad approximation of Stage 1 tone + Stage 2 headphone EQ
+/// for mpv builds whose ffmpeg lacks LADSPA.
+fn written_eq(recipe: Recipe) -> String {
+    let mut parts = vec!["aformat=channel_layouts=stereo".to_string()];
+    let gain_db = f64::from(recipe.level) + f64::from(recipe.preamp * recipe.mix);
+    if gain_db.abs() > 0.05 {
+        parts.push(format!("volume={gain_db:.2}dB"));
+    }
+    if recipe.mix > 0.01 {
+        for (i, &g) in recipe.tone.iter().enumerate() {
+            let db = f64::from(g * recipe.mix);
+            if db.abs() <= 0.05 {
+                continue;
+            }
+            let f = CENTRES[i];
+            if i == 0 {
+                parts.push(format!("lowshelf=f={f:.1}:t=q:w=0.707:g={db:.2}"));
+            } else if i + 1 == CENTRES.len() {
+                parts.push(format!("highshelf=f={f:.1}:t=q:w=0.707:g={db:.2}"));
+            } else {
+                parts.push(format!("equalizer=f={f:.1}:t=q:w=1.4:g={db:.2}"));
+            }
+        }
+        for (i, &g) in recipe.hp_tone.iter().enumerate() {
+            let db = f64::from(g * recipe.mix);
+            if db.abs() <= 0.05 {
+                continue;
+            }
+            let band = recipe.bands[i];
+            let f = if band.hz > 0.0 { f64::from(band.hz) } else { CENTRES[i] };
+            let q = if band.hz > 0.0 && band.q > 0.0 {
+                f64::from(band.q)
+            } else if i == 0 || i + 1 == CENTRES.len() {
+                0.707
+            } else {
+                1.4
+            };
+            let kind = if band.hz > 0.0 {
+                band.kind
+            } else if i == 0 {
+                Shape::Low
+            } else if i + 1 == CENTRES.len() {
+                Shape::High
+            } else {
+                Shape::Peak
+            };
+            match kind {
+                Shape::Low => parts.push(format!("lowshelf=f={f:.1}:t=q:w={q:.3}:g={db:.2}")),
+                Shape::High => parts.push(format!("highshelf=f={f:.1}:t=q:w={q:.3}:g={db:.2}")),
+                Shape::Peak => parts.push(format!("equalizer=f={f:.1}:t=q:w={q:.3}:g={db:.2}")),
+            }
+        }
+    }
+    parts.push("alimiter=limit=0.966:attack=5:release=50:level=disabled".to_string());
+    format!("@{LABEL}:lavfi=[{}]", parts.join(","))
 }
 
 type Publish = unsafe extern "C" fn(f32, *const [f32; NUMBERS]);
 static PUBLISH: OnceLock<Publish> = OnceLock::new();
 
 fn publisher() -> Result<Publish> {
-    let path = std::ffi::CString::new(format!("/proc/self/fd/{}", library()?.as_raw_fd()))?;
+    let path = std::ffi::CString::new(library()?)?;
     // SAFETY: this is our embedded library, kept loaded by -z nodelete.
     // The exported symbol has exactly the Publish ABI in filter/src/lib.rs.
     unsafe {
@@ -353,26 +502,45 @@ fn publisher() -> Result<Publish> {
     }
 }
 
-/// Whether this mpv can load the filter: it needs an ffmpeg with LADSPA.
-pub fn check() -> Result<()> {
-    if PUBLISH.get().is_some() {
-        return Ok(());
+fn probe_filter(filter: &str) -> bool {
+    let Ok(core) = engine::core(&[("ao", "pcm"), ("ao-pcm-file", "/dev/null"), ("af", filter)]) else {
+        return false;
+    };
+    if core
+        .load(Path::new("av://lavfi:anullsrc=d=0.05"), Load::Now, &[])
+        .is_err()
+    {
+        return false;
     }
-    let publish = publisher()?;
-    let filter = written(controls(Recipe::PLAIN, 0.0, 0.0, false))?;
-    // Into a file it goes faster than through an output that keeps time.
-    let core = engine::core(&[("ao", "pcm"), ("ao-pcm-file", "/dev/null"), ("af", &filter)])?;
-    core.load(Path::new("av://lavfi:anullsrc=d=0.05"), Load::Now, &[])?;
     loop {
         match core.wait_event(-1.0) {
-            Event::EndFile(_, EndReason::Eof) => {
-                PUBLISH.get_or_init(|| publish);
-                return Ok(());
-            }
-            Event::EndFile(..) | Event::Shutdown => bail!("no LADSPA in the ffmpeg of this mpv"),
+            Event::EndFile(_, EndReason::Eof) => return true,
+            Event::EndFile(..) | Event::Shutdown => return false,
             _ => {}
         }
     }
+}
+
+/// Whether this mpv can load the filter: prefers full LADSPA (`mutty-filter`),
+/// falling back to FFmpeg's built-in biquad equalizer when LADSPA is absent.
+pub fn check() -> Result<()> {
+    if MODE.get().is_some() {
+        return Ok(());
+    }
+    if let Ok(publish) = publisher()
+        && let Ok(filter) = written(controls(Recipe::PLAIN, 0.0, 0.0, false))
+        && probe_filter(&filter)
+    {
+        PUBLISH.get_or_init(|| publish);
+        MODE.get_or_init(|| Mode::Ladspa);
+        return Ok(());
+    }
+    let eq = written_eq(Recipe::PLAIN);
+    if probe_filter(&eq) {
+        MODE.get_or_init(|| Mode::LavfiEq);
+        return Ok(());
+    }
+    bail!("no LADSPA or lavfi equalizer in the ffmpeg of this mpv")
 }
 
 #[cfg(test)]

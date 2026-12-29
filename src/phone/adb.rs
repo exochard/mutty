@@ -34,7 +34,9 @@ pub struct AdbDevice {
 }
 
 /// Resolve the ADB server address from `ANDROID_ADB_SERVER_PORT` or default 5037.
-/// Returns `None` when `ANDROID_ADB_SERVER_PORT=0` (explicitly disabled).
+/// Returns `None` when `ANDROID_ADB_SERVER_PORT=0` (explicitly disabled), or on
+/// Android when the variable is unset (the phone itself is not watching another
+/// phone over local ADB).
 pub fn server_addr() -> Option<SocketAddr> {
     let port = match std::env::var("ANDROID_ADB_SERVER_PORT") {
         Ok(v) => match v.trim().parse::<u16>() {
@@ -42,7 +44,16 @@ pub fn server_addr() -> Option<SocketAddr> {
             Ok(p) => p,
             Err(_) => DEFAULT_PORT,
         },
-        Err(_) => DEFAULT_PORT,
+        Err(_) => {
+            #[cfg(target_os = "android")]
+            {
+                return None;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                DEFAULT_PORT
+            }
+        }
     };
     Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
 }

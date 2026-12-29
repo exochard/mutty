@@ -124,6 +124,7 @@ pub fn title(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let mut y = area.y;
     let pad = if c.is_framed { PAD } else { 0 };
     let at = Cells::of(area).within(pad, pad);
+    c.hit(Cells::of(area), area.y.into(), area.height, Hit::Title);
     for line in &style.text {
         let left = area.bottom() - y;
         if left == 0 {

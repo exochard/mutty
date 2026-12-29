@@ -7,6 +7,7 @@ mod browser;
 mod cache;
 mod command;
 mod config;
+mod control;
 mod cover;
 mod desktop;
 mod disk;
@@ -30,6 +31,7 @@ mod playlist;
 mod prompt;
 mod queue;
 mod resume;
+mod sync;
 mod tags;
 mod template;
 mod term;
@@ -74,6 +76,7 @@ mutty FILE...         play these files
   --themes            list the themes
   --settings          print the built-in settings, to copy from
   --check             test the terminal, libmpv and the settings
+  --ctl COMMAND       control a running player (status, toggle, next, prev, ...)
   --compare FROM..TO FILE DIR
                       write a blind, volume-matched A/B pair (times in seconds)
   --verify            check albums against official release track lengths
@@ -85,12 +88,16 @@ struct Args {
     paths: Vec<PathBuf>,
     theme: Option<String>,
     check: bool,
+    ctl: Option<String>,
     verify: bool,
     compare: Option<String>,
 }
 
 fn main() -> Result<()> {
     let Some(args) = parse_args()? else { return Ok(()) };
+    if let Some(cmd) = args.ctl {
+        return tell(&control::send(&cmd)?);
+    }
     let source = Source {
         path: config::path(),
         theme: args.theme,
@@ -137,6 +144,10 @@ fn parse_args() -> Result<Option<Args>> {
                 args.check = true;
                 continue;
             }
+            Long("ctl") => {
+                args.ctl = Some(parser.value()?.string()?);
+                continue;
+            }
             Long("verify") => {
                 args.verify = true;
                 continue;
@@ -177,10 +188,17 @@ fn check(source: &Source) -> Result<()> {
     tell(&format!("libmpv    client API {major}.{minor}"))?;
     let output = settings.audio.output.as_str();
     engine::check_output(output)?;
+    let resolved = engine::default_output(output);
     tell(&format!(
         "sound     {}",
-        if output.is_empty() { "chosen by mpv" } else { output }
+        if resolved.is_empty() { "chosen by mpv" } else { resolved }
     ))?;
+    let tuning = match tuning::check() {
+        Ok(()) if tuning::is_fallback_eq() => "equalizer (no LADSPA)",
+        Ok(()) => "ladspa",
+        Err(_) => "unavailable",
+    };
+    tell(&format!("tuning    {tuning}"))?;
     let has_dots = settings.pictures.cell() == Way::Dots.cell();
     tell(&format!("pictures  {}", if has_dots { "dots" } else { "blocks" }))?;
     Ok(())

@@ -66,9 +66,10 @@ impl Playlist {
                 if let Some(last) = lines.last_mut().filter(|l| !l.ends_with(b"\n")) {
                     last.extend(newline.as_bytes());
                 }
+                let base = self.path.parent().unwrap_or_else(|| Path::new(""));
                 for path in paths {
                     ensure!(path.is_absolute(), "Playlists need local files");
-                    lines.push(format!("file://{}{newline}", quoted(&path)).into_bytes());
+                    lines.push(format!("{}{newline}", format_entry(base, &path)?).into_bytes());
                 }
             }
             Edit::Remove(at) => {
@@ -164,7 +165,7 @@ pub fn save(folder: &Path, name: String, tracks: Vec<PathBuf>) -> anyhow::Result
         let mut out = fs::File::from(fd);
         let mut text = format!("#EXTM3U\n#PLAYLIST:{name}\n");
         for path in &tracks {
-            text.push_str(&format!("file://{}\n", quoted(&std::path::absolute(path)?)));
+            text.push_str(&format!("{}\n", format_entry(&dir, path)?));
         }
         out.write_all(text.as_bytes())?;
         out.sync_all()?;
@@ -256,6 +257,39 @@ fn resolve_entry(base: &Path, line: &[u8]) -> Option<PathBuf> {
         base.join(candidate)
     };
     Some(normalize(&joined))
+}
+
+/// Write a portable relative path when `track` sits inside `playlist_dir` or
+/// its parent library folder (e.g. `Playlists/Mix.m3u8` -> `../Artist/Track.opus`),
+/// falling back to `file://` for external paths or names that M3U cannot hold raw.
+fn format_entry(playlist_dir: &Path, track: &Path) -> Result<String> {
+    let abs = normalize(&std::path::absolute(track)?);
+    let dir = normalize(&std::path::absolute(playlist_dir)?);
+    let candidate = if let Ok(rel) = abs.strip_prefix(&dir) {
+        Some(rel.to_path_buf())
+    } else if let Some(root) = dir.parent().filter(|p| p.parent().is_some())
+        && let Ok(rel) = abs.strip_prefix(root)
+    {
+        Some(Path::new("..").join(rel))
+    } else {
+        None
+    };
+    if let Some(rel) = candidate
+        && let Some(text) = rel.to_str()
+        && is_plain_m3u_line(text)
+    {
+        return Ok(text.to_string());
+    }
+    Ok(format!("file://{}", quoted(&abs)))
+}
+
+fn is_plain_m3u_line(text: &str) -> bool {
+    !text.is_empty()
+        && text.trim() == text
+        && !text.starts_with('#')
+        && !text.contains("://")
+        && !text.contains('\\')
+        && !text.chars().any(char::is_control)
 }
 
 /// Lexically normalize `.` and `..` components without hitting the filesystem.
@@ -357,5 +391,26 @@ mod tests {
         assert!(is_playlist(Path::new("a.M3U8")));
         assert!(is_playlist(Path::new("a.m3u")));
         assert!(!is_playlist(Path::new("a.opus")));
+    }
+
+    #[test]
+    fn portable_relative_entries_round_trip_across_music_roots() {
+        let pc_dir = Path::new("/home/me/Music/Playlists");
+        let pc_track = Path::new("/home/me/Music/TOOL/Lateralus/07 Parabola.opus");
+        let entry = format_entry(pc_dir, pc_track).unwrap();
+        assert_eq!(entry, "../TOOL/Lateralus/07 Parabola.opus");
+        let phone_pl = parse_text(
+            Path::new("/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+            format!("#EXTM3U\n#PLAYLIST:Mix\n{entry}\n"),
+        );
+        assert_eq!(
+            phone_pl.tracks,
+            vec![PathBuf::from(
+                "/storage/emulated/0/Music/TOOL/Lateralus/07 Parabola.opus"
+            )]
+        );
+        // Tracks outside the library root keep file:// URIs.
+        let outside = format_entry(pc_dir, Path::new("/tmp/other/song.flac")).unwrap();
+        assert!(outside.starts_with("file://"), "{outside}");
     }
 }

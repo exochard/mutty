@@ -9,6 +9,14 @@ theme = "cover"
 
 mouse = true
 
+# Touch-friendly taps (tap a selected row to play, tap the title for the menu).
+# auto turns this on in Termux / Android.
+touch = "auto"
+
+# Optional shared folder (e.g. via Syncthing) for syncing favorites, plays and
+# tuning recipes between devices with different music root paths.
+sync = ""
+
 # Open as mutty was closed: the song, paused at its second, the queue, volume and switches.
 resume = true
 
@@ -162,6 +170,49 @@ columns = "3 1fr 3"
 draw = """
 low low  low
 .   line .
+"""
+small_under = "76x1"
+small = "phone"
+
+[view.phone]
+rows = "1fr 1"
+columns = "1fr"
+draw = """
+phone-body
+line
+"""
+
+[view.phone-body]
+lines = true
+rows = "5 1fr"
+draw = """
+phone-top
+phone-lists
+"""
+
+[view.phone-top]
+lines = true
+columns = "10 1fr"
+draw = "cover phone-head"
+
+[view.phone-head]
+columns = "1 1fr 1"
+rows = "1 1 3"
+draw = """
+.          title-phone    .
+.          title-by-phone .
+wave-small wave-small     wave-small
+"""
+
+[view.phone-lists]
+lines = true
+columns = "1fr 1fr"
+rows = "fit 1fr 1fr"
+drawers = "index"
+draw = """
+index records-phone
+index lyrics
+index queue
 """
 
 [view.low]
@@ -326,6 +377,36 @@ draw = """
 song-short song-short song-short
 .          line       .
 """
+small_under = "76x1"
+small = "song-phone"
+
+[view.song-phone]
+rows = "1fr 1"
+columns = "1fr"
+draw = """
+song-phone-body
+line
+"""
+
+[view.song-phone-body]
+lines = true
+rows = "square 3 4 1fr 1fr"
+draw = """
+cover
+song-phone-name
+wave
+lyrics
+queue
+"""
+
+[view.song-phone-name]
+columns = "1 1fr 1"
+rows = "1 1 1"
+draw = """
+. title-phone    .
+. title-by-phone .
+. title-state    .
+"""
 
 [view.song-short]
 lines = true
@@ -404,6 +485,12 @@ text = "^{favorite}^  *^{artist}^*  {year}  {album} | ~{format}  {volume}  {shuf
 [pane.title-by-small]
 text = "^{favorite}^  *^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*  ~{length}~"
 
+[pane.title-phone]
+text = "*{title}* | ~{elapsed}~"
+
+[pane.title-by-phone]
+text = "^{favorite}^ *^{artist}^*  {album} | *{state}* ~{length}~"
+
 # In the line above the wave, or in one row without lines at both of its ends.
 [pane.wave]
 text = "~{left} left~ | ~{length}~"
@@ -436,6 +523,12 @@ sleeve = 18
 
 [pane.records-small]
 sleeve = 9
+
+[pane.records-phone]
+columns = "mark:3 title:1fr time:5"
+found = "title:2fr artist:1fr"
+sleeve = 6
+name = 1
 
 [pane.about]
 title = "Song"

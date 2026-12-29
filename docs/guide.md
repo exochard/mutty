@@ -202,3 +202,18 @@ Pane names are the destinations listed by `:focus`. Press `?` in a pane to check
 In kitty each character of a cover holds eight pixels. Other terminals, and tmux, get two, with titles in ordinary text. If your terminal and font can draw the block octants of Unicode 16, set `pictures = "dots"` for sharp covers and large titles.
 
 ![The library with coarser covers, a wave of blocks and a plain title.](blocks.webp)
+
+## Android in Termux
+
+Install Rust, mpv and clang in Termux, run `termux-setup-storage` (with All files access so `.lrc`, `.m3u8` and cover sidecars stay readable), and build `mutty` on the phone:
+
+```sh
+pkg install rust mpv clang pkg-config
+cargo build --locked --release
+```
+
+On Android `mutty` defaults to `~/storage/music`, probes `aaudio,opensles` for audio output, switches to the portrait `phone` and `song-phone` views below 76 columns, turns on `touch` mode (tap a selected row to play, tap the title for the menu), holds `termux-wake-lock` while playing, and listens for `mutty --ctl` commands (`status`, `toggle`, `next`, `previous`, `seek`, `volume`, `tune`).
+
+Set `sync = "~/.local/state/mutty-sync"` on both desktop and phone and share that folder alongside your music folder (for example with Syncthing) to sync playlists, favorites, history and tuning recipes across different music root paths without conflicts.
+
+Termux's stock `ffmpeg` omits LADSPA; `mutty` falls back to FFmpeg's built-in biquad equalizer when LADSPA is absent, or runs the full `mutty-filter` LADSPA chain when `libavfilter` is built with `--enable-ladspa`.

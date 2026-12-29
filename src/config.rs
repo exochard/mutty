@@ -229,6 +229,24 @@ struct PhoneFile {
     scrcpy_server: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Touch {
+    Auto,
+    On,
+    Off,
+}
+
+impl Touch {
+    pub fn is_on(self) -> bool {
+        match self {
+            Touch::On => true,
+            Touch::Off => false,
+            Touch::Auto => cfg!(target_os = "android") || std::env::var_os("TERMUX_VERSION").is_some(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PhoneConfig {
     pub audio_source: AudioSource,
@@ -239,6 +257,8 @@ pub struct PhoneConfig {
 pub struct Settings {
     pub folders: Vec<PathBuf>,
     pub mouse: bool,
+    pub touch: Touch,
+    pub sync: Option<PathBuf>,
     /// Go on with the queue of the last time.
     pub resume: bool,
     /// Listen to media keys and tell the desktop what plays.
@@ -279,6 +299,8 @@ struct File {
     folders: Vec<String>,
     theme: String,
     mouse: bool,
+    touch: Touch,
+    sync: String,
     resume: bool,
     desktop: bool,
     views: Vec<String>,
@@ -804,9 +826,12 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         audio_source: AudioSource::parse(&file.phone.audio_source)?,
         scrcpy_server: folder(&file.phone.scrcpy_server),
     };
+    let sync = (!file.sync.trim().is_empty()).then(|| folder(file.sync.trim()));
     Ok(Settings {
         folders,
         mouse: file.mouse,
+        touch: file.touch,
+        sync,
         resume: file.resume,
         desktop: file.desktop,
         pictures: file.pictures,
@@ -877,8 +902,16 @@ pub fn path() -> PathBuf {
     base_dir("XDG_CONFIG_HOME", ".config").join("mutty/config.toml")
 }
 
-/// The desktop's own idea of the Music folder, else ~/Music.
+/// The desktop's own idea of the Music folder, else ~/storage/music on Android
+/// or ~/Music.
 fn music_folder() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let termux = folder("storage/music");
+        if termux.is_dir() {
+            return termux;
+        }
+    }
     let dirs =
         std::fs::read_to_string(base_dir("XDG_CONFIG_HOME", ".config").join("user-dirs.dirs")).unwrap_or_default();
     let named = dirs.lines().find_map(|l| l.trim().strip_prefix("XDG_MUSIC_DIR="));
