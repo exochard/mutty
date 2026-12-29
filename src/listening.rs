@@ -91,7 +91,10 @@ impl Listening {
     /// The lock stays on a separate inode when the snapshot is replaced. A
     /// second player must see the first player's plays before adding its own.
     fn change<T>(&mut self, update: impl FnOnce(&mut Self) -> T) -> Result<T> {
-        let path = Self::path();
+        self.change_at(&Self::path(), update)
+    }
+
+    fn change_at<T>(&mut self, path: &Path, update: impl FnOnce(&mut Self) -> T) -> Result<T> {
         let change = || -> Result<T> {
             fs::create_dir_all(path.parent().context("Missing state folder")?)?;
             let lock = fs::File::options()
@@ -99,10 +102,10 @@ impl Listening {
                 .truncate(false)
                 .write(true)
                 .open(path.with_extension("lock"))?;
-            lock.try_lock().context("Listening history is busy")?;
-            let mut latest = Self::read(&path)?;
+            lock.lock().context("Cannot lock listening history")?;
+            let mut latest = Self::read(path)?;
             let result = update(&mut latest);
-            write_whole(&path, &pack(VERSION, &latest)?)?;
+            write_whole(path, &pack(VERSION, &latest)?)?;
             *self = latest;
             Ok(result)
         };
@@ -184,6 +187,37 @@ impl Listening {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_player_waits_for_the_first_players_snapshot() {
+        let folder = std::env::temp_dir().join(format!("mutty-listening-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("listening");
+        let lock = fs::File::create(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let other = path.clone();
+        let player = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            Listening::default().change_at(&other, |data| {
+                let id = data.id(Path::new("/second"));
+                data.plays.push(id);
+            })
+        });
+        ready.recv().unwrap();
+        let mut first = Listening::default();
+        let id = first.id(Path::new("/first"));
+        first.plays.push(id);
+        write_whole(&path, &pack(VERSION, &first).unwrap()).unwrap();
+        // Give the second player an opportunity to attempt the held lock.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(lock);
+        let updated = player.join().unwrap();
+        let data = Listening::read(&path).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        updated.unwrap();
+        assert_eq!(data.plays, [0, 1]);
+    }
 
     #[test]
     fn unavailable_folders_hide_plays_until_they_return() {

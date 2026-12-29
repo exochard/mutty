@@ -3,6 +3,7 @@
 //! read as anything but bytes, so it cannot get lost on the way.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Read, Seek, SeekFrom};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -41,6 +42,7 @@ enum Form<'a> {
         /// Pages that both of them took.
         took: u32,
         pages: Vec<Page<'a>>,
+        sound: &'a [u8],
     },
     /// MP3.
     Id3 {
@@ -80,23 +82,22 @@ pub struct Swap {
 impl<'a> Tagged<'a> {
     /// Take a file apart. Anything about it that is unusual is a reason not to.
     pub fn read(bytes: &'a [u8]) -> Result<Self> {
-        let tag = match bytes.strip_prefix(b"ID3") {
-            Some(_) => {
-                let size = bytes.get(6..10).and_then(unsync).context("its tag is damaged")?;
-                bytes.get(10 + size..).context("its tag is damaged")?
-            }
-            None => bytes,
-        };
+        Self::read_parts(bytes, &[])
+    }
+
+    fn read_parts(bytes: &'a [u8], tail: &'a [u8]) -> Result<Self> {
+        let tag = after_id3(bytes).context("its tag is damaged")?;
         if tag.starts_with(b"fLaC") {
-            return flac(bytes, bytes.len() - tag.len() + 4);
+            return flac(bytes, bytes.len() - tag.len() + 4, tail);
         }
         if bytes.starts_with(b"OggS") {
-            return ogg(bytes);
+            return ogg(bytes, tail);
         }
         // The first frame of MPEG audio, layer 3.
-        let is_mp3 = matches!(tag, [0xff, second, ..] if second & 0xe6 == 0xe2);
+        let sound = if tag.is_empty() { tail } else { tag };
+        let is_mp3 = matches!(sound, [0xff, second, ..] if second & 0xe6 == 0xe2);
         ensure!(is_mp3, "mutty cannot write the tags of this kind of file");
-        id3(bytes, tag)
+        id3(&bytes[..bytes.len() - tag.len()], sound)
     }
 
     /// Whether there is no tag at all.
@@ -240,7 +241,8 @@ impl<'a> Tagged<'a> {
             (0, _) => Some(text.iter().map(|byte| char::from(*byte)).collect()),
             (1, [0xfe, 0xff, ..]) | (2, _) => wide(u16::from_be_bytes),
             (1, _) => wide(u16::from_le_bytes),
-            _ => String::from_utf8(text.to_vec()).ok(),
+            (3, _) => String::from_utf8(text.to_vec()).ok(),
+            _ => bail!("its tag has an unknown text encoding"),
         };
         let text = text.context("its tag is damaged")?;
         let value = |value: &str| value.trim_start_matches('\u{feff}').to_string();
@@ -263,8 +265,14 @@ impl<'a> Tagged<'a> {
             body.push(0);
             body.extend(text.chars().map(|c| c as u8));
         } else {
-            body.extend([1, 0xff, 0xfe]);
-            body.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            body.push(1);
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    body.extend([0, 0]);
+                }
+                body.extend([0xff, 0xfe]);
+                body.extend(value.encode_utf16().flat_map(u16::to_le_bytes));
+            }
         }
         let size = match version {
             4 => sync(body.len())?,
@@ -273,8 +281,16 @@ impl<'a> Tagged<'a> {
         Ok([name.as_bytes(), &size, &[0, 0], &body].concat())
     }
 
-    /// The file with the items as they are now.
+    #[cfg(test)]
     pub fn join(&self) -> Result<Vec<u8>> {
+        let mut file = Vec::new();
+        self.render()?.read_to_end(&mut file)?;
+        Ok(file)
+    }
+
+    /// Keep a single copy of the sound. Only the new header and any changed
+    /// Ogg page numbers and checksums need storage of their own.
+    pub fn render(&self) -> Result<Rendered<'a>> {
         match &self.form {
             Form::Flac {
                 head,
@@ -296,8 +312,7 @@ impl<'a> Tagged<'a> {
                     file.extend(&(block.len() as u32).to_be_bytes()[1..]);
                     file.extend(*block);
                 }
-                file.extend(*sound);
-                Ok(file)
+                Ok(Rendered::new(file, sound))
             }
             Form::Ogg {
                 first,
@@ -307,6 +322,7 @@ impl<'a> Tagged<'a> {
                 setup,
                 took,
                 pages,
+                sound,
             } => {
                 let packet = [mark, &comments(vendor, &self.items)?[..], end].concat();
                 let packets: Vec<&[u8]> = [Some(&packet), setup.as_ref()]
@@ -318,14 +334,26 @@ impl<'a> Tagged<'a> {
                 let number = first.number().wrapping_add(1);
                 let takes = lace(&packets, first.stream(), number, &mut file);
                 let further = takes.wrapping_sub(*took);
-                for page in pages {
-                    page.put(page.number().wrapping_add(further), &mut file);
+                let mut rendered = Rendered::new(file, sound);
+                if further != 0 {
+                    let mut offset = rendered.head.len();
+                    for page in pages {
+                        let number = page.number().wrapping_add(further).to_le_bytes();
+                        let sum = [&page.0[..18], &number, &[0; 4], &page.0[26..]]
+                            .into_iter()
+                            .fold(0, sum_up);
+                        let mut patch = [0; 8];
+                        patch[..4].copy_from_slice(&number);
+                        patch[4..].copy_from_slice(&sum.to_le_bytes());
+                        rendered.patches.push((offset + 18, patch));
+                        offset += page.0.len();
+                    }
                 }
-                Ok(file)
+                Ok(rendered)
             }
             Form::Id3 { version, room, sound } => {
                 if self.items.is_empty() {
-                    return Ok(sound.to_vec());
+                    return Ok(Rendered::new(Vec::new(), sound));
                 }
                 let frames = self.items.concat();
                 // Within the room there was, the sound stays where it is.
@@ -336,8 +364,7 @@ impl<'a> Tagged<'a> {
                 };
                 let mut file = [&b"ID3"[..], &[*version, 0, 0], &sync(room)?, &frames].concat();
                 file.resize(10 + room, 0);
-                file.extend(*sound);
-                Ok(file)
+                Ok(Rendered::new(file, sound))
             }
         }
     }
@@ -390,6 +417,74 @@ impl<'a> Tagged<'a> {
     }
 }
 
+/// A seekable view of the bytes that will be written, also used by the tag reader.
+#[derive(Debug)]
+pub struct Rendered<'a> {
+    head: Vec<u8>,
+    tail: &'a [u8],
+    patches: Vec<(usize, [u8; 8])>,
+    position: usize,
+}
+
+impl<'a> Rendered<'a> {
+    pub fn new(head: Vec<u8>, tail: &'a [u8]) -> Self {
+        Self {
+            head,
+            tail,
+            patches: Vec::new(),
+            position: 0,
+        }
+    }
+
+    pub fn check(&self, old: &Tagged) -> Result<()> {
+        // The only changes to the tail are Ogg numbers and their checksums.
+        // The parser verifies the original pages and is_alike ignores those fields.
+        let new = Tagged::read_parts(&self.head, self.tail)?;
+        ensure!(new.is_alike(old), "it would lose something");
+        Ok(())
+    }
+}
+
+impl Read for Rendered<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let start = self.position;
+        let head = self.head.get(start..).unwrap_or_default();
+        let tail = self
+            .tail
+            .get(start.saturating_sub(self.head.len())..)
+            .unwrap_or_default();
+        let first = head.len().min(out.len());
+        out[..first].copy_from_slice(&head[..first]);
+        let second = tail.len().min(out.len() - first);
+        out[first..first + second].copy_from_slice(&tail[..second]);
+        let end = start + first + second;
+        let at = self.patches.partition_point(|(offset, _)| offset + 8 <= start);
+        for (offset, patch) in &self.patches[at..] {
+            if *offset >= end {
+                break;
+            }
+            let from = start.max(*offset);
+            let to = end.min(offset + 8);
+            out[from - start..to - start].copy_from_slice(&patch[from - offset..to - offset]);
+        }
+        self.position = end;
+        Ok(first + second)
+    }
+}
+
+impl Seek for Rendered<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let relative = |base: usize, delta: i64| base.checked_add_signed(isize::try_from(delta).ok()?);
+        let next = match from {
+            SeekFrom::Start(at) => usize::try_from(at).ok(),
+            SeekFrom::Current(delta) => relative(self.position, delta),
+            SeekFrom::End(delta) => relative(self.head.len() + self.tail.len(), delta),
+        };
+        self.position = next.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position as u64)
+    }
+}
+
 pub const CHANGED: &str = "another program has changed it since";
 
 /// Free bytes behind the frames of a tag that grows.
@@ -409,7 +504,7 @@ fn set_first(values: &mut Vec<String>, text: String) {
 
 // ── FLAC and comments ──────────────────────────────────────────────────────
 
-fn flac(bytes: &[u8], start: usize) -> Result<Tagged<'_>> {
+fn flac<'a>(bytes: &'a [u8], start: usize, tail: &'a [u8]) -> Result<Tagged<'a>> {
     let (head, mut rest) = bytes.split_at(start);
     let (mut blocks, mut at, mut found) = (Vec::new(), None, None);
     loop {
@@ -430,6 +525,9 @@ fn flac(bytes: &[u8], start: usize) -> Result<Tagged<'_>> {
     }
     // The first block tells what the sound is like.
     ensure!(blocks.first().is_some_and(|(kind, _)| *kind == 0), "it is not whole");
+    if rest.is_empty() {
+        rest = tail;
+    }
     ensure!(at != Some(0) && rest.starts_with(&[0xff]), "it is not whole");
     let (vendor, items) = match found {
         Some(block) => {
@@ -539,17 +637,6 @@ impl<'a> Page<'a> {
             piece
         })
     }
-
-    /// Write it with another number.
-    fn put(&self, number: u32, file: &mut Vec<u8>) {
-        let start = file.len();
-        file.extend(self.0);
-        if number != self.number() {
-            file[start + 18..start + 22].copy_from_slice(&number.to_le_bytes());
-            let sum = Page(&file[start..]).sum();
-            file[start + 22..start + 26].copy_from_slice(&sum);
-        }
-    }
 }
 
 /// The checksum of Ogg goes on over more bytes.
@@ -574,12 +661,14 @@ fn sum_up(sum: u32, bytes: &[u8]) -> u32 {
     })
 }
 
-fn ogg(bytes: &[u8]) -> Result<Tagged<'_>> {
-    let (mut pages, mut rest) = (Vec::new(), bytes);
-    while !rest.is_empty() {
-        let (page, after) = Page::read(rest).context("it is damaged or not whole")?;
-        pages.push(page);
-        rest = after;
+fn ogg<'a>(bytes: &'a [u8], tail: &'a [u8]) -> Result<Tagged<'a>> {
+    let mut pages = Vec::new();
+    for mut rest in [bytes, tail] {
+        while !rest.is_empty() {
+            let (page, after) = Page::read(rest).context("it is damaged or not whole")?;
+            pages.push(page);
+            rest = after;
+        }
     }
     let first = pages[0];
     // The last page says so. A file that is still being written has none yet.
@@ -617,6 +706,11 @@ fn ogg(bytes: &[u8]) -> Result<Tagged<'_>> {
     ensure!(whole == count, "it is not whole");
     let packet = packets[0].strip_prefix(mark).context("it is not made as usual")?;
     let said = uncomment(packet)?;
+    let header = pages[..1 + took as usize]
+        .iter()
+        .map(|page| page.0.len())
+        .sum::<usize>();
+    let sound = if tail.is_empty() { &bytes[header..] } else { tail };
     let form = Form::Ogg {
         first,
         mark,
@@ -625,6 +719,7 @@ fn ogg(bytes: &[u8]) -> Result<Tagged<'_>> {
         setup: (count == 2).then(|| packets[1].clone()),
         took,
         pages: pages.split_off(1 + took as usize),
+        sound,
     };
     Ok(Tagged {
         form,
@@ -672,8 +767,7 @@ fn lace(packets: &[&[u8]], stream: u32, first: u32, file: &mut Vec<u8>) -> u32 {
 
 // ── ID3v2 ──────────────────────────────────────────────────────────────────
 
-fn id3<'a>(bytes: &'a [u8], sound: &'a [u8]) -> Result<Tagged<'a>> {
-    let tag = &bytes[..bytes.len() - sound.len()];
+fn id3<'a>(tag: &'a [u8], sound: &'a [u8]) -> Result<Tagged<'a>> {
     let Some(head) = tag.first_chunk::<10>() else {
         let form = Form::Id3 {
             version: 4,
@@ -707,6 +801,31 @@ fn id3<'a>(bytes: &'a [u8], sound: &'a [u8]) -> Result<Tagged<'a>> {
     ensure!(rest.iter().all(|byte| *byte == 0), "its tag is damaged");
     let form = Form::Id3 { version, room, sound };
     Ok(Tagged { form, items })
+}
+
+/// The length of a prepended tag, including the optional v2.4 footer.
+pub(crate) fn id3_span(header: &[u8]) -> Option<usize> {
+    if !header.starts_with(b"ID3") {
+        return Some(0);
+    }
+    let size = unsync(header.get(6..10)?)?;
+    let footer = header[3] == 4 && header[5] & 0x10 != 0;
+    Some(10 + size + 10 * usize::from(footer))
+}
+
+fn after_id3(bytes: &[u8]) -> Option<&[u8]> {
+    let span = id3_span(bytes)?;
+    let rest = bytes.get(span..)?;
+    if span == 0 {
+        return Some(rest);
+    }
+    if bytes[3] == 4 && bytes[5] & 0x10 != 0 {
+        let footer = &bytes[span - 10..span];
+        if !footer.starts_with(b"3DI") || footer[3..] != bytes[3..10] {
+            return None;
+        }
+    }
+    Some(rest)
 }
 
 /// A size in bytes of seven bits.
@@ -856,6 +975,34 @@ pub mod tests {
     }
 
     #[test]
+    fn unknown_id3_text_encodings_are_left_alone() {
+        let file = mp3(4, &[("TIT2", b"\x05Run")]);
+        let mut tagged = Tagged::read(&file).unwrap();
+        assert!(tagged.say("TIT2", &Say::First("Hide".into())).is_err());
+        assert_eq!(tagged.join().unwrap(), file);
+    }
+
+    #[test]
+    fn each_wide_id3v23_value_has_its_own_byte_order_mark() {
+        let file = mp3(3, &[("TPE1", b"\0Ada\0Mina")]);
+        let (new, old) = change(&file, "TPE1", Say::First("✓".into()));
+        assert_eq!(old, file);
+        let tagged = Tagged::read(&new).unwrap();
+        let body = &tagged.items[0][10..];
+        assert_eq!(body, b"\x01\xff\xfe\x13\x27\0\0\xff\xfeM\0i\0n\0a\0");
+    }
+
+    #[test]
+    fn a_flac_keeps_its_prepended_id3_tag_and_footer() {
+        let mut legacy = b"ID3\x04\0\x10\0\0\0\0".to_vec();
+        legacy.extend(b"3DI\x04\0\x10\0\0\0\0");
+        let bytes = [&legacy[..], &flac(&["TITLE=Run"])].concat();
+        let (new, old) = change(&bytes, "TITLE", Say::First("Hide".into()));
+        assert!(new.starts_with(&legacy));
+        assert_eq!(old, bytes);
+    }
+
+    #[test]
     fn a_frame_changes_and_the_others_stay() {
         // The same in the words of both versions.
         let odd = b"\x01\xff\xfeo\0d\0d\0";
@@ -894,6 +1041,31 @@ pub mod tests {
         let bare = [&full[..tag], &full[tag + 4 + 13..]].concat();
         let (new, old) = change(&bare, "TITLE", Say::First("Run".into()));
         assert_eq!((items(&new), old == bare), (vec!["TITLE=Run".to_string()], true));
+    }
+
+    #[test]
+    fn tag_rewrites_borrow_the_audio_and_seek_across_renumbered_pages() {
+        let input = opus(&["TITLE=Run"]);
+        let old = Tagged::read(&input).unwrap();
+        let mut changed = old.clone();
+        changed.say("TITLE", &Say::First("x".repeat(70_000))).unwrap();
+        let mut render = changed.render().unwrap();
+        render.check(&old).unwrap();
+        let Form::Ogg { sound, .. } = old.form else {
+            unreachable!()
+        };
+        assert_eq!(render.tail.as_ptr(), sound.as_ptr());
+        let offset = render.head.len() + 18;
+        assert_eq!(render.patches.len(), 1);
+        let mut bytes = Vec::new();
+        render.read_to_end(&mut bytes).unwrap();
+        assert!(Tagged::read(&bytes).unwrap().is_alike(&old));
+        for at in [offset - 1, offset, offset + 3, offset + 7, offset + 8] {
+            render.seek(SeekFrom::Start(at as u64)).unwrap();
+            let mut part = [0; 4];
+            render.read_exact(&mut part).unwrap();
+            assert_eq!(part, bytes[at..at + 4]);
+        }
     }
 
     #[test]

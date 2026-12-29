@@ -60,6 +60,7 @@ pub enum Msg {
     Edge,
     /// Official track lengths for an album have been checked.
     Verified(VerifyNews),
+    CachedVerdicts(HashMap<PathBuf, Verdict>),
     /// Opt-in lyrics for a song arrived.
     Lyrics(PathBuf, Result<(Lyrics, bool), String>),
     /// Wired Android phone state, metadata, or live stream event.
@@ -811,7 +812,17 @@ impl App {
                 // Without a receiver mutty is at its end.
                 files::make(changes, &scanners, |news| drop(tx.send(news.into())));
             }
-            scanners.iter().for_each(|s| s.run(&tx));
+            let checker = std::cell::OnceCell::new();
+            for scanner in &scanners {
+                scanner.run_with(&tx, |news| {
+                    if let ScanNews::Songs(songs) = news {
+                        let checker = checker.get_or_init(|| Checker::new(cache_folder().join("verify")));
+                        let cached = checker.cached_verdicts(songs);
+                        // The player may have closed during the scan.
+                        let _ = tx.send(Msg::CachedVerdicts(cached));
+                    }
+                });
+            }
             // Else some folders may not have told what covers their songs have.
             if !is_stopped.load(Ordering::Relaxed) {
                 covers.tidy();
@@ -861,6 +872,7 @@ impl App {
                 }
             }
             Msg::Scanned(scanned) => self.scanned(scanned),
+            Msg::CachedVerdicts(cached) => self.verdicts.extend(cached),
             Msg::Filed(news) => {
                 self.filed(news);
                 if self.is_leaving && self.at_work.is_none() {
@@ -1014,10 +1026,6 @@ impl App {
         }
         if let ScanNews::Reading(songs, _) | ScanNews::Songs(songs) = &scanned.news {
             self.renew(songs);
-        }
-        if let ScanNews::Songs(songs) = &scanned.news {
-            let cached = Checker::new(cache_folder().join("verify")).cached_verdicts(songs);
-            self.verdicts.extend(cached);
         }
         match scanned.news {
             ScanNews::Reading(songs, count) => {

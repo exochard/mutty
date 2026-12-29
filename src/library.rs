@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, DirEntry, Metadata};
-use std::io::{self, BufReader, Cursor};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -52,9 +52,13 @@ pub struct Song {
     pub art: Option<Art>,
 }
 
+pub fn phone_path(file: &Path) -> bool {
+    file.as_os_str().as_encoded_bytes().starts_with(b"mutty-phone://")
+}
+
 impl Song {
     pub fn on_phone(&self) -> bool {
-        self.path.as_os_str().as_encoded_bytes().starts_with(b"mutty-phone://")
+        phone_path(&self.path)
     }
 
     pub fn year(&self) -> Option<u16> {
@@ -327,13 +331,22 @@ impl Cached {
     /// again.
     fn is_fresh(&self, found: &Found) -> bool {
         let beside = found.beside.as_ref().map(|b| b.stamp);
-        self.art.is_some() && (self.changed, self.size) == found.stamp && self.beside == beside
+        self.changed != UNREAD
+            && !beside.is_some_and(|(stamp, _, _)| stamp == UNREAD)
+            && self.art.is_some()
+            && (self.changed, self.size) == found.stamp
+            && self.beside == beside
     }
 }
 
 /// When a file last changed, in nanoseconds, and its size.
 fn stamp(meta: &Metadata) -> (i64, u64) {
-    (meta.ctime() * 1_000_000_000 + meta.ctime_nsec(), meta.size())
+    (changed_at(meta.ctime(), meta.ctime_nsec()), meta.size())
+}
+
+fn changed_at(seconds: i64, nanos: i64) -> i64 {
+    let total = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+    i64::try_from(total).unwrap_or(UNREAD)
 }
 
 /// The cover that lies in a folder, for all songs in it that carry none.
@@ -398,7 +411,12 @@ pub struct Scanner {
 impl Scanner {
     /// Report the songs as they were last time, then as they are now.
     pub fn run<T: From<Scanned> + Send>(&self, tx: &Sender<T>) {
+        self.run_with(tx, |_| {});
+    }
+
+    pub fn run_with<T: From<Scanned> + Send>(&self, tx: &Sender<T>, inspect: impl Fn(&ScanNews)) {
         let tell = |news| {
+            inspect(&news);
             tx.send(
                 Scanned {
                     folder: self.folder.clone(),
@@ -674,11 +692,24 @@ pub fn pack(version: u32, what: &(impl Serialize + ?Sized)) -> Result<Vec<u8>> {
 
 /// Write beside the file and rename, so a crash leaves the old one.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
-    fs::create_dir_all(path.parent().context("no parent folder")?)?;
-    let mut part = path.as_os_str().to_owned();
-    part.push(format!(".part{}", std::process::id()));
-    fs::write(&part, bytes)?;
-    fs::rename(&part, path)?;
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let parent = path.parent().context("no parent folder")?;
+    fs::create_dir_all(parent)?;
+    let (part, mut file) = loop {
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let part = parent.join(format!(".mutty-{}-{count}.part", std::process::id()));
+        match fs::File::create_new(&part) {
+            Ok(file) => break (part, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    file.write_all(bytes)
+        .and_then(|()| fs::rename(&part, path))
+        .inspect_err(|_| {
+            // The original write error is more useful than a cleanup failure.
+            let _ = fs::remove_file(&part);
+        })?;
     Ok(())
 }
 
@@ -724,7 +755,7 @@ pub fn holds_songs(folder: &Path) -> bool {
 /// the disk's.
 pub fn tags(path: &Path, options: ParseOptions, disk: &Disk) -> io::Result<Option<TaggedFile>> {
     let read = || {
-        let mut probe = Probe::new(BufReader::new(disk.open(path)?));
+        let mut probe = probe(BufReader::new(disk.open(path)?))?;
         if let Some(kind) = FileType::from_path(path) {
             probe = probe.set_file_type(kind);
         }
@@ -757,12 +788,38 @@ fn read_song(path: &Path, within: &Path, file: Option<TaggedFile>) -> Song {
     Song { size, ..song }
 }
 
+/// A FLAC can have a legacy ID3 tag ahead of its own comments. A v2.4 footer
+/// puts the FLAC signature ten bytes beyond the position the probe expects.
+fn probe<R: Read + Seek>(mut reader: R) -> io::Result<Probe<R>> {
+    let mut header = [0; 10];
+    let len = reader.read(&mut header)?;
+    if len == header.len()
+        && header[3] == 4
+        && header[5] & 0x10 != 0
+        && let Some(span) = crate::tags::id3_span(&header)
+        && span > 0
+    {
+        reader.seek(SeekFrom::Start(span as u64))?;
+        let mut signature = [0; 4];
+        if reader.read(&mut signature)? == 4 && &signature == b"fLaC" {
+            reader.seek(SeekFrom::Start(span as u64))?;
+            return Ok(Probe::with_file_type(reader, FileType::Flac));
+        }
+    }
+    reader.rewind()?;
+    Ok(Probe::new(reader))
+}
+
 /// A song from a file that is in memory, and whether its date is that of the
 /// first release. `None` when it cannot be read.
 pub fn read_bytes(place: Song, bytes: &[u8]) -> Option<(Song, bool)> {
+    read_from(place, Cursor::new(bytes))
+}
+
+pub fn read_from(place: Song, reader: impl io::Read + io::Seek) -> Option<(Song, bool)> {
     let options = ParseOptions::new().read_cover_art(false);
     let read = || {
-        let file = Probe::new(Cursor::new(bytes)).options(options).guess_file_type();
+        let file = probe(reader).ok()?.options(options).guess_file_type();
         file.ok()?.read().ok()
     };
     let file = contain(read)??;
@@ -1014,6 +1071,33 @@ mod tests {
         let art = Some(Art::NONE);
         let library = Library::new([Arc::new(Song { art, ..second.clone() })]);
         assert_eq!(library.arts().get(&second.record()), art.as_ref());
+    }
+
+    #[test]
+    fn a_timestamp_outside_the_cache_range_is_never_fresh() {
+        assert_eq!(changed_at(i64::MAX, 0), UNREAD);
+        assert_eq!(changed_at(i64::MIN, 0), UNREAD);
+        assert_eq!(changed_at(-1, 999_999_999), -1);
+        let mut old = song("x", 2000, "y", 1);
+        old.art = Some(Art::NONE);
+        let cached = Cached::new(old.clone(), (UNREAD, 3), None);
+        let found = Found {
+            path: old.path,
+            stamp: (UNREAD, 3),
+            beside: None,
+        };
+        assert!(!cached.is_fresh(&found));
+    }
+
+    #[test]
+    fn a_failed_cache_replace_leaves_no_partial_file() {
+        let (folder, _) = music("failed-cache", &[("song", b"")]);
+        let path = folder.join("music");
+        let result = write_whole(&path, b"partial");
+        let count = fs::read_dir(&folder).unwrap().count();
+        fs::remove_dir_all(folder).unwrap();
+        assert!(result.is_err());
+        assert_eq!(count, 1);
     }
 
     #[test]

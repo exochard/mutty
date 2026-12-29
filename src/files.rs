@@ -1,9 +1,10 @@
 //! What mutty changes on the disk: the tags of songs, and which songs are there.
 //! Every change that was made tells the one that takes it back.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, fchown};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use rustix::fs::{Access, CWD, RenameFlags, XattrFlags};
 use rustix::io::Errno;
 
 use crate::library::{self, Scanner, Song, UNKNOWN};
-use crate::tags::{self, Say, Swap, Tagged};
+use crate::tags::{self, Rendered, Say, Swap, Tagged};
 use crate::term::contain;
 use crate::text::{clean, fold, quoted};
 
@@ -48,7 +49,7 @@ pub enum Change {
     Tell(Arc<Song>, Vec<(Fact, To)>),
     /// Put back what the tags said.
     Retell(PathBuf, Told),
-    Trash(PathBuf, Option<Arc<str>>),
+    Trash(PathBuf, Option<Arc<[u8]>>),
     Fetch(Trashed),
 }
 
@@ -93,8 +94,16 @@ pub fn make(changes: Vec<Change>, folders: &[Scanner], tell: impl Fn(Filed)) {
         .map(Path::to_owned)
         .collect();
     let (mut back, mut failed) = (Vec::new(), Vec::new());
+    let writers = if changes
+        .iter()
+        .any(|change| matches!(change, Change::Tell(..) | Change::Retell(..) | Change::Playlist(..)))
+    {
+        Writers::scan()
+    } else {
+        Writers::default()
+    };
     for (count, change) in (1..).zip(changes) {
-        match change.make() {
+        match change.apply(&writers) {
             Ok(change) => back.push(change),
             Err(why) => failed.push((change, format!("{why:#}"))),
         }
@@ -127,16 +136,21 @@ impl Change {
     }
 
     /// Make it, and tell what takes it back. When it fails, the file is as it was.
+    #[cfg(test)]
     fn make(&self) -> Result<Change> {
+        self.apply(&Writers::scan())
+    }
+
+    fn apply(&self, writers: &Writers) -> Result<Change> {
         Ok(match self {
             Change::Playlist(edit) => {
                 ensure!(
                     fs::symlink_metadata(&edit.path)?.is_file(),
                     "playlist is no longer a regular file"
                 );
-                rewrite(&edit.path, |bytes| {
-                    ensure!(bytes == edit.before.as_bytes(), "playlist changed since the last scan");
-                    Ok((edit.after.as_bytes().to_vec(), ()))
+                rewrite(&edit.path, writers, |bytes| {
+                    ensure!(bytes == &*edit.before, "playlist changed since the last scan");
+                    Ok((Rendered::new(edit.after.to_vec(), &[]), ()))
                 })?;
                 Change::Playlist(crate::playlist::Revision {
                     path: edit.path.clone(),
@@ -147,19 +161,18 @@ impl Change {
             }
             Change::Tell(song, facts) => Change::Retell(
                 song.path.clone(),
-                rewrite(&song.path, |bytes| tell(song, bytes, facts))?,
+                rewrite(&song.path, writers, |bytes| tell(song, bytes, facts))?,
             ),
-            Change::Retell(path, told) => Change::Retell(path.clone(), rewrite(path, |bytes| retell(bytes, told))?),
+            Change::Retell(path, told) => {
+                Change::Retell(path.clone(), rewrite(path, writers, |bytes| retell(bytes, told))?)
+            }
             Change::Trash(path, snapshot) => {
                 if let Some(snapshot) = snapshot {
                     ensure!(
                         fs::symlink_metadata(path)?.is_file(),
                         "playlist is no longer a regular file"
                     );
-                    ensure!(
-                        fs::read(path)? == snapshot.as_bytes(),
-                        "playlist changed since the last scan"
-                    );
+                    ensure!(fs::read(path)? == **snapshot, "playlist changed since the last scan");
                 }
                 Change::Fetch(trash(path)?)
             }
@@ -235,7 +248,7 @@ impl Fact {
 }
 
 /// Give a file other facts. Tells what it is then and what takes that back.
-fn tell(shown: &Song, bytes: &[u8], facts: &[(Fact, To)]) -> Result<(Vec<u8>, Told)> {
+fn tell<'a>(shown: &Song, bytes: &'a [u8], facts: &[(Fact, To)]) -> Result<(Rendered<'a>, Told)> {
     // Its folders say what its tags leave out, and from where on is shown.
     let place = Song {
         artist: shown.artist.clone(),
@@ -256,9 +269,10 @@ fn tell(shown: &Song, bytes: &[u8], facts: &[(Fact, To)]) -> Result<(Vec<u8>, To
             // What was done last is taken back first.
             back.splice(0..0, more);
         }
-        let new = file.join()?;
-        ensure!(Tagged::read(&new)?.is_alike(&old), "it would lose something");
-        let (after, _) = read(&new)?;
+        let mut new = file.render()?;
+        new.check(&old)?;
+        let (after, _) = library::read_from(place.clone(), &mut new).context("its tags cannot be read")?;
+        new.rewind()?;
         let told = |fact| facts.iter().any(|(told, _)| *told == fact);
         let is_other = |fact: &Fact| {
             let follows = *fact == Fact::AlbumArtist && told(Fact::Artist);
@@ -360,18 +374,18 @@ fn date(file: &Tagged, text: &str, is_first: bool) -> Vec<(&'static str, Say)> {
 }
 
 /// Put back the items of a tag.
-fn retell(bytes: &[u8], told: &Told) -> Result<(Vec<u8>, Told)> {
+fn retell<'a>(bytes: &'a [u8], told: &Told) -> Result<(Rendered<'a>, Told)> {
     let old = Tagged::read(bytes)?;
     let (mut file, sound) = (old.clone(), old.sound());
     ensure!(sound == told.sound, tags::CHANGED);
     let swaps = file.swap(&told.swaps)?;
-    let new = file.join()?;
-    ensure!(Tagged::read(&new)?.is_alike(&old), "it would lose something");
+    let new = file.render()?;
+    new.check(&old)?;
     Ok((new, Told { swaps, sound }))
 }
 
-/// Make a file anew in memory, and only then put that in its place.
-fn rewrite<T>(path: &Path, work: impl FnOnce(&[u8]) -> Result<(Vec<u8>, T)>) -> Result<T> {
+/// Verify the new tags before writing the file beside the old one.
+fn rewrite<T>(path: &Path, writers: &Writers, work: impl FnOnce(&[u8]) -> Result<(Rendered<'_>, T)>) -> Result<T> {
     // A link stays one: the file behind it is what changes.
     let path = &fs::canonicalize(path)?;
     let mut file = File::open(path)?;
@@ -382,24 +396,22 @@ fn rewrite<T>(path: &Path, work: impl FnOnce(&[u8]) -> Result<(Vec<u8>, T)>) -> 
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let (new, told) = contain(|| work(&bytes)).context("its tags cannot be read")??;
-    if new != bytes {
-        put(path, (&file, &was), &new)?;
-    }
+    put(path, (&file, &was), new, writers)?;
     Ok(told)
 }
 
 /// Put a file in the place of another, so that there is always a whole one.
-fn put(path: &Path, (old, was): (&File, &Metadata), bytes: &[u8]) -> Result<()> {
+fn put(path: &Path, (old, was): (&File, &Metadata), mut bytes: impl Read, writers: &Writers) -> Result<()> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let part = path.with_file_name(format!(".mutty-{}-{count}.part", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&part)?;
     let mut write = || {
-        file.write_all(bytes)?;
+        io::copy(&mut bytes, &mut file)?;
         dress(&file, old, was);
         file.sync_all()?;
         // Whoever has it open would go on writing in a file that nobody sees.
-        let is_open = is_being_written(path);
+        let is_open = writers.0.contains(&(was.dev(), was.ino()));
         // Nothing that takes long may come between this and the end.
         let now = fs::metadata(path)?;
         let stamp = |meta: &Metadata| {
@@ -445,16 +457,29 @@ fn dress(new: &File, old: &File, was: &Metadata) {
     }
 }
 
-/// Whether a program of this user has a file open to write in it.
-fn is_being_written(path: &Path) -> bool {
-    let below = |folder: PathBuf| fs::read_dir(folder).into_iter().flatten().flatten();
-    let is_open = |program: &Path| {
-        below(program.join("fd")).any(|open| {
-            fs::read_link(open.path()).is_ok_and(|file| file == path)
-                && fs::read_to_string(program.join("fdinfo").join(open.file_name())).is_ok_and(|info| can_write(&info))
-        })
-    };
-    below("/proc".into()).any(|program| is_open(&program.path()))
+/// Open writers at the start of a batch, including through other hard links.
+/// The metadata check at publication also catches changes during the batch.
+#[derive(Default)]
+struct Writers(HashSet<(u64, u64)>);
+
+impl Writers {
+    fn scan() -> Self {
+        let below = |folder: PathBuf| fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut open = HashSet::new();
+        for program in below("/proc".into()) {
+            let folder = program.path();
+            for fd in below(folder.join("fd")) {
+                let info = folder.join("fdinfo").join(fd.file_name());
+                if fs::read_to_string(info).is_ok_and(|info| can_write(&info))
+                    && let Ok(meta) = fs::metadata(fd.path())
+                    && meta.is_file()
+                {
+                    open.insert((meta.dev(), meta.ino()));
+                }
+            }
+        }
+        Self(open)
+    }
 }
 
 /// Whether what the system tells of an open file lets one write in it.
@@ -587,18 +612,42 @@ fn fetch(trashed: &Trashed) -> Result<()> {
     Ok(())
 }
 
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_new_at(CWD, from, to)
+}
+
+pub fn rename_new_at(parent: impl std::os::fd::AsFd + Copy, from: &Path, to: &Path) -> io::Result<()> {
+    let result = rustix::fs::renameat_with(parent, from, parent, to, RenameFlags::NOREPLACE);
+    match result {
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => rename_fallback(parent, from, to),
+        moved => moved.map_err(io::Error::from),
+    }
+}
+
+fn rename_fallback(parent: impl std::os::fd::AsFd + Copy, from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, linkat, renameat, statat, unlinkat};
+    // A hard link still claims a free name atomically on filesystems that support it.
+    match linkat(parent, from, parent, to, AtFlags::empty()) {
+        Ok(()) => {
+            // The new name is already published. A failed cleanup leaves the old name too.
+            let _ = unlinkat(parent, from, AtFlags::empty());
+            return Ok(());
+        }
+        Err(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Directories and disks without hard links cannot offer atomic exclusion here.
+    match statat(parent, to, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        Err(Errno::NOENT) => renameat(parent, from, parent, to).map_err(Into::into),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Move a file to where there is none yet.
 fn shift(from: &Path, to: &Path) -> io::Result<()> {
     let was = fs::symlink_metadata(from)?;
-    let moved = match rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        // Not every disk can promise that.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => match fs::symlink_metadata(to) {
-            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
-            Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, to),
-            Err(e) => Err(e),
-        },
-        moved => moved.map_err(io::Error::from),
-    };
+    let moved = rename_new(from, to);
     // The answer of a server can get lost after it has done it.
     let is_done = || {
         let is_gone = fs::symlink_metadata(from).is_err_and(|e| e.kind() == ErrorKind::NotFound);
@@ -646,8 +695,12 @@ mod tests {
     fn told(file: &[u8], facts: &[(Fact, To)]) -> Result<(Vec<u8>, Song)> {
         // No folder says anything about it.
         let shown = library::by_place(Path::new("/x.audio"), Path::new("/"));
-        let (new, back) = tell(&shown, file, facts)?;
-        let (old, _) = retell(&new, &back)?;
+        let (mut rendered, back) = tell(&shown, file, facts)?;
+        let mut new = Vec::new();
+        rendered.read_to_end(&mut new)?;
+        let (mut rendered, _) = retell(&new, &back)?;
+        let mut old = Vec::new();
+        rendered.read_to_end(&mut old)?;
         assert!(is_same_file(&old, file), "it was not taken back");
         let (song, _) = library::read_bytes(shown, &new).unwrap();
         Ok((new, song))
@@ -755,7 +808,7 @@ mod tests {
         let shown = library::by_place(path, Path::new("/m"));
         let after = |file: &[u8], facts: &[(Fact, To)]| {
             let (new, _) = tell(&shown, file, facts).unwrap();
-            let (song, _) = library::read_bytes(shown.clone(), &new).unwrap();
+            let (song, _) = library::read_from(shown.clone(), new).unwrap();
             [song.title, song.artist, song.album_artist]
         };
         let bare = flac(&[]);
@@ -771,6 +824,30 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_playlist_keeps_its_bytes_through_edit_and_undo() {
+        let folder = Folder::new("legacy-list");
+        let path = folder.0.join("set.m3u");
+        let original = b"\xef\xbb\xbf#EXTM3U\r\n#EXTINF:42,\xff\r\nold\xfe.mp3\r\nkeep\xff.flac\r\n";
+        fs::write(&path, original).unwrap();
+        let list = crate::playlist::parse(&path).unwrap();
+        let edit = list.edit(crate::playlist::Edit::Remove(0)).unwrap();
+        let back = Change::Playlist(edit).make().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbf#EXTM3U\r\nkeep\xff.flac\r\n");
+        assert_eq!(list.tracks[1], folder.0.join(OsStr::from_bytes(b"keep\xff.flac")));
+        back.make().unwrap();
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_flac_with_a_legacy_id3_header_keeps_its_vorbis_comments_editable() {
+        let legacy = b"ID3\x04\0\x10\0\0\0\x0eTIT2\0\0\0\x04\0\0\0Old3DI\x04\0\x10\0\0\0\x0e";
+        let file = [&legacy[..], &flac(&["TITLE=Run"])].concat();
+        let (new, song) = told(&file, &[(Fact::Title, be("Hide"))]).unwrap();
+        assert_eq!(song.title, "Hide");
+        assert!(new.starts_with(legacy));
+    }
+
+    #[test]
     fn a_file_that_was_saved_meanwhile_stays() {
         let folder = Folder::new("saved");
         let path = folder.0.join("run.flac");
@@ -779,7 +856,7 @@ mod tests {
         let was = file.metadata().unwrap();
         fs::write(folder.0.join("part"), "two").unwrap();
         fs::rename(folder.0.join("part"), &path).unwrap();
-        assert!(put(&path, (&file, &was), b"three").is_err());
+        assert!(put(&path, (&file, &was), &b"three"[..], &Writers::default()).is_err());
         assert_eq!((fs::read(&path).unwrap(), folder.names().len()), (b"two".to_vec(), 1));
     }
 
@@ -864,6 +941,49 @@ mod tests {
         // One that is only read is not.
         let _open = File::open(&file).unwrap();
         change.make().unwrap();
+    }
+
+    #[test]
+    fn a_batch_detects_an_open_writer_through_a_second_name() {
+        let folder = Folder::new("batch-alias");
+        let [first, second, alias] = ["first.flac", "second.flac", "alias.flac"].map(|name| folder.0.join(name));
+        let original = flac(&["TITLE=Run"]);
+        fs::write(&first, &original).unwrap();
+        fs::write(&second, &original).unwrap();
+        fs::hard_link(&second, &alias).unwrap();
+        let _writer = OpenOptions::new().append(true).open(alias).unwrap();
+        let changes = [&first, &second]
+            .into_iter()
+            .map(|path| Change::Tell(library::read_alone(path).into(), vec![(Fact::Title, be("Hide"))]))
+            .collect();
+        make(changes, &[], |event| {
+            if let Filed::Done { back, failed, .. } = event {
+                assert_eq!((back.len(), failed.len()), (1, 1));
+                assert_eq!(failed[0].0.path(), second);
+            }
+        });
+        assert_eq!(fs::read(second).unwrap(), original);
+        assert!(has(&fs::read(first).unwrap(), "TITLE=Hide"));
+    }
+
+    #[test]
+    fn unsupported_rename_flags_still_preserve_an_existing_destination() {
+        let folder = Folder::new("fallback");
+        let [from, to] = ["a", "b"].map(|name| folder.0.join(name));
+        fs::write(&from, "a").unwrap();
+        fs::write(&to, "b").unwrap();
+        assert_eq!(
+            rename_fallback(CWD, &from, &to).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&to).unwrap(), b"b");
+        fs::remove_file(&to).unwrap();
+        rename_fallback(CWD, &from, &to).unwrap();
+        assert_eq!(folder.names(), ["b"]);
+        fs::create_dir(&from).unwrap();
+        fs::remove_file(&to).unwrap();
+        rename_fallback(CWD, &from, &to).unwrap();
+        assert!(to.is_dir());
     }
 
     #[test]

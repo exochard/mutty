@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
-use ureq::config::IpFamily;
 
 use crate::library::{Song, pack, read_kept, write_whole};
 use crate::text::{clock, fold};
@@ -177,7 +176,6 @@ impl Checker {
 
     pub fn with_sources(cache_path: PathBuf, sources: Sources) -> Self {
         let config = Agent::config_builder()
-            .ip_family(IpFamily::Ipv4Only)
             .timeout_global(Some(Duration::from_secs(12)))
             .user_agent(USER_AGENT)
             .build();
@@ -188,7 +186,7 @@ impl Checker {
             agent: config.into(),
             last_fast: None,
             last_mb: None,
-            cache: saved.into_iter().collect(),
+            cache: saved.into_iter().filter(|(_, albums)| !albums.is_empty()).collect(),
         }
     }
 
@@ -214,8 +212,10 @@ impl Checker {
             Some(cached) => cached.clone(),
             None => {
                 let fetched = self.fetch_releases(artist, album, songs.len())?;
-                self.cache.insert(key, fetched.clone());
-                self.save_cache();
+                if !fetched.is_empty() {
+                    self.cache.insert(key, fetched.clone());
+                    self.save_cache();
+                }
                 fetched
             }
         };
@@ -888,6 +888,37 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn an_empty_catalog_result_is_retryable_even_from_an_old_cache() {
+        let path = std::env::temp_dir().join(format!("mutty-verify-empty-{}", std::process::id()));
+        let key = cache_key("TOOL", "Lateralus");
+        let old = vec![(key.clone(), Vec::<OfficialAlbum>::new())];
+        write_whole(&path, &pack(VERSION, &old).unwrap()).unwrap();
+        let sources = Sources {
+            deezer: None,
+            itunes: None,
+            musicbrainz: None,
+            ..Sources::default()
+        };
+        let mut checker = Checker::with_sources(path.clone(), sources);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!checker.cache.contains_key(&key));
+        checker
+            .verify_album("TOOL", "Lateralus", &[fake_song(1, "First", 1.0)])
+            .unwrap();
+        assert!(!checker.cache.contains_key(&key));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn catalog_requests_accept_ipv6() {
+        let checker = Checker::new(PathBuf::new());
+        assert!(matches!(
+            checker.agent.config().ip_family(),
+            ureq::config::IpFamily::Any
+        ));
+    }
 
     fn fake_song(no: u16, title: &str, secs: f64) -> Arc<Song> {
         Arc::new(Song {

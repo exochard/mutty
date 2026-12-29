@@ -1,10 +1,10 @@
 //! Playlists in `.m3u8` and `.m3u` files: parsing entries, resolving relative
 //! paths without touching the disk, and keeping track order intact.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ pub struct Playlist {
     pub name: String,
     /// Resolved song paths in playlist order.
     pub tracks: Vec<PathBuf>,
-    pub source: Arc<str>,
+    pub source: Arc<[u8]>,
     lines: Vec<usize>,
 }
 
@@ -33,22 +33,29 @@ pub enum Edit {
 /// Exact bytes are checked again by the file worker, including for Undo.
 pub struct Revision {
     pub path: PathBuf,
-    pub before: Arc<str>,
-    pub after: Arc<str>,
+    pub before: Arc<[u8]>,
+    pub after: Arc<[u8]>,
     /// Visible rows before and after a move, including duplicate entries.
     pub moved: Option<(usize, usize)>,
 }
 
 impl Playlist {
     pub fn edit(&self, edit: Edit) -> Result<Revision> {
-        let text = self.source.trim_start_matches('\u{feff}');
+        let text = self.source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&self.source);
         let bom = &self.source[..self.source.len() - text.len()];
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut lines: Vec<_> = text.split_inclusive('\n').map(str::to_owned).collect();
+        let newline = if text.windows(2).any(|pair| pair == b"\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut lines: Vec<_> = text
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
         let track = |i: usize| -> Result<_> {
             let &line = self.lines.get(i).context("Choose a playlist song")?;
             let mut start = line;
-            while start > 0 && lines[start - 1].trim_start().starts_with("#EXTINF:") {
+            while start > 0 && trim(&lines[start - 1]).starts_with(b"#EXTINF:") {
                 start -= 1;
             }
             Ok(start..line + 1)
@@ -56,12 +63,12 @@ impl Playlist {
         match edit {
             Edit::Append(paths) => {
                 ensure!(!paths.is_empty(), "Choose a song or a record");
-                if let Some(last) = lines.last_mut().filter(|l| !l.ends_with('\n')) {
-                    last.push_str(newline);
+                if let Some(last) = lines.last_mut().filter(|l| !l.ends_with(b"\n")) {
+                    last.extend(newline.as_bytes());
                 }
                 for path in paths {
                     ensure!(path.is_absolute(), "Playlists need local files");
-                    lines.push(format!("file://{}{newline}", quoted(&path)));
+                    lines.push(format!("file://{}{newline}", quoted(&path)).into_bytes());
                 }
             }
             Edit::Remove(at) => {
@@ -70,8 +77,8 @@ impl Playlist {
             Edit::Swap(a, b) => {
                 let (first, last) = (track(a.min(b))?, track(a.max(b))?);
                 ensure!(first.end <= last.start, "Choose another playlist row");
-                if let Some(end) = lines.last_mut().filter(|l| !l.ends_with('\n')) {
-                    end.push_str(newline);
+                if let Some(end) = lines.last_mut().filter(|l| !l.ends_with(b"\n")) {
+                    end.extend(newline.as_bytes());
                 }
                 let second: Vec<_> = lines.drain(last.clone()).collect();
                 let first_len = first.len();
@@ -85,17 +92,17 @@ impl Playlist {
                     !name.trim().is_empty() && !name.contains(char::is_control),
                     "Choose a playlist name"
                 );
-                let title = format!("#PLAYLIST:{name}{newline}");
+                let title = format!("#PLAYLIST:{name}{newline}").into_bytes();
                 if let Some(line) = lines
                     .iter_mut()
                     .rev()
-                    .find(|line| line.trim_start().starts_with("#PLAYLIST:"))
+                    .find(|line| trim(line).starts_with(b"#PLAYLIST:"))
                 {
                     *line = title;
                 } else {
-                    let header = lines.first().is_some_and(|s| s.trim() == "#EXTM3U");
-                    if header && !lines[0].ends_with('\n') {
-                        lines[0].push_str(newline);
+                    let header = lines.first().is_some_and(|s| trim(s) == b"#EXTM3U");
+                    if header && !lines[0].ends_with(b"\n") {
+                        lines[0].extend(newline.as_bytes());
                     }
                     lines.insert(usize::from(header), title);
                 }
@@ -104,7 +111,7 @@ impl Playlist {
         Ok(Revision {
             path: self.path.clone(),
             before: self.source.clone(),
-            after: format!("{bom}{}", lines.concat()).into(),
+            after: [bom, &lines.concat()].concat().into(),
             moved: None,
         })
     }
@@ -119,15 +126,14 @@ pub fn is_playlist(path: &Path) -> bool {
 
 pub fn parse(path: &Path) -> anyhow::Result<Playlist> {
     let bytes = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(parse_text(path, &text))
+    Ok(parse_text(path, bytes))
 }
 
 /// Publish only a complete file. An existing playlist, including one created
 /// by another player during the write, always wins.
 pub fn save(folder: &Path, name: String, tracks: Vec<PathBuf>) -> anyhow::Result<Playlist> {
     use anyhow::bail;
-    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, open, openat, renameat_with, unlinkat};
+    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
     ensure!(
         !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\']) && !name.contains(char::is_control),
         "Choose a playlist name without a path"
@@ -162,11 +168,11 @@ pub fn save(folder: &Path, name: String, tracks: Vec<PathBuf>) -> anyhow::Result
         }
         out.write_all(text.as_bytes())?;
         out.sync_all()?;
-        match renameat_with(&parent, &part, &parent, &file, RenameFlags::NOREPLACE) {
-            Err(rustix::io::Errno::EXIST) => bail!("Playlist {name} already exists"),
+        match crate::files::rename_new_at(&parent, Path::new(&part), Path::new(&file)) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => bail!("Playlist {name} already exists"),
             result => result?,
         }
-        Ok(parse_text(&dir.join(&file), &text))
+        Ok(parse_text(&dir.join(&file), text))
     };
     write().inspect_err(|_| {
         // The publish failed. The original error is more useful than cleanup.
@@ -175,26 +181,27 @@ pub fn save(folder: &Path, name: String, tracks: Vec<PathBuf>) -> anyhow::Result
 }
 
 /// Parse playlist text as if it lived at `path`.
-pub fn parse_text(path: &Path, text: &str) -> Playlist {
+pub fn parse_text(path: &Path, text: impl AsRef<[u8]>) -> Playlist {
+    let text = text.as_ref();
     let source = Arc::from(text);
     let mut lines = Vec::new();
     let base = path.parent().unwrap_or_else(|| Path::new(""));
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
     let mut name: Option<String> = None;
     let mut tracks = Vec::new();
-    for (number, raw) in text.lines().enumerate() {
-        let line = raw.trim();
+    for (number, raw) in text.split(|&byte| byte == b'\n').enumerate() {
+        let line = trim(raw);
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#PLAYLIST:") {
-            let trimmed = clean(rest);
+        if let Some(rest) = line.strip_prefix(b"#PLAYLIST:") {
+            let trimmed = clean(&String::from_utf8_lossy(rest));
             if !trimmed.is_empty() {
                 name = Some(trimmed);
             }
             continue;
         }
-        if line.starts_with('#') {
+        if line.starts_with(b"#") {
             continue;
         }
         if let Some(resolved) = resolve_entry(base, line) {
@@ -217,29 +224,34 @@ pub fn parse_text(path: &Path, text: &str) -> Playlist {
     }
 }
 
-fn resolve_entry(base: &Path, line: &str) -> Option<PathBuf> {
-    if let Some(rest) = line.strip_prefix("file://") {
-        let raw = rest.strip_prefix("localhost").unwrap_or(rest);
-        if !raw.starts_with('/') {
+fn trim(line: &[u8]) -> &[u8] {
+    std::str::from_utf8(line).map_or_else(|_| line.trim_ascii(), |text| text.trim().as_bytes())
+}
+
+fn resolve_entry(base: &Path, line: &[u8]) -> Option<PathBuf> {
+    if let Some(rest) = line.strip_prefix(b"file://") {
+        let raw = rest.strip_prefix(b"localhost").unwrap_or(rest);
+        if !raw.starts_with(b"/") {
             return None;
         }
         let decoded = percent_decode(raw);
         return Some(normalize(Path::new(&decoded)));
     }
     // Skip remote streams (http://, https://, rtsp://, etc.); mutty plays local files.
-    if let Some((scheme, _)) = line.split_once("://")
-        && !scheme.is_empty()
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+    if let Some(end) = line.windows(3).position(|part| part == b"://")
+        && end > 0
+        && line[..end]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
         return None;
     }
-    let candidate = Path::new(line);
+    let candidate = Path::new(OsStr::from_bytes(line));
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
-    } else if line.contains('\\') && !base.join(candidate).exists() {
-        base.join(line.replace('\\', "/"))
+    } else if line.contains(&b'\\') && !base.join(candidate).exists() {
+        let path = line.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect();
+        base.join(OsString::from_vec(path))
     } else {
         base.join(candidate)
     };
@@ -265,8 +277,7 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn percent_decode(input: &str) -> OsString {
-    let bytes = input.as_bytes();
+fn percent_decode(bytes: &[u8]) -> OsString {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -301,7 +312,7 @@ mod tests {
     fn file_urls_keep_every_byte_of_a_local_name() {
         let file = PathBuf::from(OsString::from_vec(b"/music/one #\n%\xff.flac".to_vec()));
         assert_eq!(
-            parse_text(Path::new("x.m3u8"), &format!("file://{}", quoted(&file))).tracks,
+            parse_text(Path::new("x.m3u8"), format!("file://{}", quoted(&file))).tracks,
             [file]
         );
     }
