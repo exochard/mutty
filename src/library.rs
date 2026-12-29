@@ -993,6 +993,7 @@ mod tests {
 
     use super::*;
     use crate::art::tests::png;
+    use crate::folder::Folder;
     use crate::tags::tests::flac;
 
     fn song(artist: &str, year: u16, album: &str, no: u16) -> Song {
@@ -1094,8 +1095,7 @@ mod tests {
         let (folder, _) = music("failed-cache", &[("song", b"")]);
         let path = folder.join("music");
         let result = write_whole(&path, b"partial");
-        let count = fs::read_dir(&folder).unwrap().count();
-        fs::remove_dir_all(folder).unwrap();
+        let count = fs::read_dir(&*folder).unwrap().count();
         assert!(result.is_err());
         assert_eq!(count, 1);
     }
@@ -1104,7 +1104,7 @@ mod tests {
     fn what_was_read_is_there_the_next_time() {
         use std::os::unix::ffi::OsStrExt;
 
-        let folder = std::env::temp_dir().join(format!("mutty-cache-{}", std::process::id()));
+        let folder = Folder::new("mutty-cache");
         let mut odd = song("x", 2000, "y", 1);
         odd.path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/not \xff text.mp3"));
         let scanner = Scanner {
@@ -1120,12 +1120,11 @@ mod tests {
         let (was_disk, songs) = scanner.remembered();
         assert!(was_disk);
         assert_eq!(*songs[&odd.path].song, odd);
-        fs::remove_dir_all(folder).unwrap();
     }
 
     /// A folder of music with these files in it, and a scanner for it.
-    fn music(name: &str, files: &[(&str, &[u8])]) -> (PathBuf, Scanner) {
-        let folder = std::env::temp_dir().join(format!("mutty-{name}-{}", std::process::id()));
+    fn music(name: &str, files: &[(&str, &[u8])]) -> (Folder, Scanner) {
+        let folder = Folder::new(&format!("mutty-{name}"));
         for (file, bytes) in files {
             let file = folder.join("music").join(file);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1153,7 +1152,7 @@ mod tests {
 
     #[test]
     fn a_song_has_its_size_before_it_is_read() {
-        let (folder, scanner) = music("size", &[("1.flac", b"no sound")]);
+        let (_folder, scanner) = music("size", &[("1.flac", b"no sound")]);
         scanner.disk.leave_to(Some(Path::new("/another")));
         let (tx, rx) = mpsc::channel::<Scanned>();
         std::thread::scope(|scope| {
@@ -1166,7 +1165,6 @@ mod tests {
             // What is heard of it meanwhile holds once it is read.
             assert_eq!(songs[0].size, 8);
         });
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -1188,7 +1186,7 @@ mod tests {
             ("a/cover.png", blue),
         ];
         let files = files.each_ref().map(|(name, file)| (*name, &file[..]));
-        let (folder, scanner) = music("damaged", &files);
+        let (_folder, scanner) = music("damaged", &files);
         let songs = read(&scanner);
         assert!(songs.iter().all(|song| song.title == "Run" && song.secs > 0.0));
         // The one beside it stands in, as for a song that carries none.
@@ -1198,14 +1196,13 @@ mod tests {
             [0, 1, 2].map(|at| songs[at].art.unwrap()),
             [red, art(files[3].1), Art::NONE]
         );
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn a_cover_that_could_not_be_read_is_tried_again() {
         let red = png(8, |_, _| [200, 20, 30]);
         let song = flac(&["TITLE=Run"]);
-        let (folder, scanner) = music("again", &[("1.flac", &song), ("cover.png", &red)]);
+        let (_folder, scanner) = music("again", &[("1.flac", &song), ("cover.png", &red)]);
         let art = read(&scanner)[0].art;
         assert!(art.is_some_and(|art| !art.is_none()));
         let (_, known) = scanner.remembered();
@@ -1221,7 +1218,6 @@ mod tests {
         assert!(scanner.read(&scanner.folder.join("2.flac"), None).is_ok());
         assert!(scanner.read(&scanner.folder.join("3.flac"), None).is_err());
         assert!(scanner.read(&scanner.folder, None).is_err());
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -1236,7 +1232,6 @@ mod tests {
             fs::remove_dir_all(folder.join("covers")).unwrap();
             read(&scanner);
             assert!(!scanner.covers.open(art).is_bare(), "without {gone}");
-            fs::remove_dir_all(folder).unwrap();
         }
     }
 
@@ -1252,7 +1247,7 @@ mod tests {
             ".d/6.mp3",
         ];
         let (folder, scanner) = music("turn", &files.map(|file| (file, &b"no sound"[..])));
-        let disk = fs::metadata(&folder).unwrap().dev();
+        let disk = fs::metadata(&*folder).unwrap().dev();
         let (mut found, mut playlists, mut so_far) = (Vec::new(), Vec::new(), Vec::new());
         scanner.walk(&scanner.folder, disk, &mut found, &mut playlists, &mut |found| {
             so_far.push(found.len())
@@ -1263,14 +1258,13 @@ mod tests {
         let order: Vec<_> = in_turn(&unread).iter().map(name).collect();
         let wanted = ["3.mp3", "a/1.mp3", "a/c/4.mp3", "b/1.mp3", "a/2.mp3", "a/c/5.mp3"];
         assert_eq!(order, wanted.map(PathBuf::from));
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn a_changed_song_is_what_it_was_until_it_has_been_read() {
         let [old, new] = ["TITLE=Run", "TITLE=Hide"].map(|title| flac(&[title]));
         let red = png(8, |_, _| [200, 20, 30]);
-        let (folder, mut scanner) = music("until", &[("1.flac", &old), ("cover.png", &red)]);
+        let (_folder, mut scanner) = music("until", &[("1.flac", &old), ("cover.png", &red)]);
         let before = read(&scanner);
         let song = scanner.folder.join("1.flac");
         fs::write(&song, new).unwrap();
@@ -1288,7 +1282,6 @@ mod tests {
         scanner.amend(std::slice::from_ref(&song)).unwrap();
         let known = &scanner.remembered().1[&song];
         assert_eq!((known.song.title.as_str(), known.art), ("Hide", before[0].art));
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -1317,13 +1310,12 @@ mod tests {
             fs::remove_file(music.join(name)).unwrap();
         }
         assert_eq!(arts(), [Art::NONE; 3]);
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn a_folder_emptied_by_hand_is_no_disk_that_is_away() {
-        let folder = std::env::temp_dir().join(format!("mutty-emptied-{}", std::process::id()));
-        fs::create_dir_all(folder.join("music")).unwrap();
+        let folder = Folder::new("mutty-emptied");
+        fs::create_dir(folder.join("music")).unwrap();
         let scanner = Scanner {
             folder: folder.join("music"),
             cache: folder.join("cache"),
@@ -1348,7 +1340,6 @@ mod tests {
         assert_eq!(scanner.remembered().1.len(), 1);
         assert_eq!(told(false), Ok(0));
         assert_eq!(scanner.remembered().1.len(), 0);
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -187,34 +187,35 @@ impl Listening {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
 
     #[test]
     fn a_second_player_waits_for_the_first_players_snapshot() {
-        let folder = std::env::temp_dir().join(format!("mutty-listening-{}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
+        let folder = Folder::new("mutty-listening");
         let path = folder.join("listening");
-        let lock = fs::File::create(path.with_extension("lock")).unwrap();
-        lock.lock().unwrap();
         let (started, ready) = std::sync::mpsc::channel();
-        let other = path.clone();
-        let player = std::thread::spawn(move || {
-            started.send(()).unwrap();
-            Listening::default().change_at(&other, |data| {
-                let id = data.id(Path::new("/second"));
-                data.plays.push(id);
-            })
+        // Both have ended before the folder goes, also when one of them fails.
+        let updated = std::thread::scope(|scope| {
+            let lock = fs::File::create(path.with_extension("lock")).unwrap();
+            lock.lock().unwrap();
+            let player = scope.spawn(|| {
+                started.send(()).unwrap();
+                Listening::default().change_at(&path, |data| {
+                    let id = data.id(Path::new("/second"));
+                    data.plays.push(id);
+                })
+            });
+            ready.recv().unwrap();
+            let mut first = Listening::default();
+            let id = first.id(Path::new("/first"));
+            first.plays.push(id);
+            write_whole(&path, &pack(VERSION, &first).unwrap()).unwrap();
+            // Give the second player an opportunity to attempt the held lock.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(lock);
+            player.join().unwrap()
         });
-        ready.recv().unwrap();
-        let mut first = Listening::default();
-        let id = first.id(Path::new("/first"));
-        first.plays.push(id);
-        write_whole(&path, &pack(VERSION, &first).unwrap()).unwrap();
-        // Give the second player an opportunity to attempt the held lock.
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        drop(lock);
-        let updated = player.join().unwrap();
         let data = Listening::read(&path).unwrap();
-        fs::remove_dir_all(folder).unwrap();
         updated.unwrap();
         assert_eq!(data.plays, [0, 1]);
     }

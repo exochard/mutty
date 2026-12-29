@@ -202,11 +202,13 @@ impl Keeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
 
     #[test]
     fn a_previous_stand_opens_with_its_song_and_switches() {
+        let folder = Folder::new("mutty-stand");
         let mut keeper = Keeper::new();
-        keeper.folder = std::env::temp_dir().join(format!("mutty-stand-{}", std::process::id()));
+        keeper.folder = folder.to_path_buf();
         let stand = Stand {
             secs: Some(19.0),
             song: "/a/record.flac".into(),
@@ -219,8 +221,7 @@ mod tests {
         assert_eq!(number, 7);
         assert!(saved.stand == stand);
         assert_eq!(keeper.read().1.stand.secs, None);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(&keeper.folder).unwrap();
+        assert_eq!(std::fs::read_dir(&*folder).unwrap().count(), 1);
     }
 
     #[test]

@@ -109,11 +109,13 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use super::*;
+    use crate::folder::Folder;
 
     #[test]
     fn a_file_waits_while_the_disk_is_left_to_another() {
+        let folder = Folder::new("mutty-disk");
         let [chosen, other] = ["chosen", "other"].map(|name| {
-            let file = std::env::temp_dir().join(format!("mutty-disk-{name}-{}", std::process::id()));
+            let file = folder.join(name);
             fs::write(&file, name).unwrap();
             file
         });
@@ -136,9 +138,6 @@ mod tests {
             (early.is_err(), rx.recv_timeout(Duration::from_secs(10)))
         });
         assert_eq!(waited, (true, Ok("other".into())));
-        for file in [chosen, other] {
-            fs::remove_file(file).unwrap();
-        }
     }
 
     #[test]

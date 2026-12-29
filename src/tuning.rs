@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn a_recipe_is_kept_until_the_song_or_the_taste_changes() {
-        let folder = std::env::temp_dir().join(format!("mutty-known-{}", std::process::id()));
+        let folder = Folder::new("mutty-known");
         let kept = folder.join("kept");
         let mut song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
         let recipe = Recipe {
@@ -480,7 +480,6 @@ mod tests {
         );
         song.size += 1;
         assert_eq!(known.find(&song, even.key()), None);
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -561,7 +560,8 @@ mod tests {
 
     #[test]
     fn deleted_files_are_pruned_from_their_scanned_folder_only() {
-        let kept = std::env::temp_dir().join(format!("mutty-prune-{}", std::process::id()));
+        let folder = Folder::new("mutty-prune");
+        let kept = folder.join("kept");
         let mut tuning = Tuning::new(kept.clone());
         let even = even();
         let kept_song = by_place(Path::new("/lib/a/kept.flac"), Path::new("/"));
@@ -581,6 +581,5 @@ mod tests {
         assert!(reloaded.find(&kept_song, even.key()).is_some());
         assert!(reloaded.find(&gone_song, even.key()).is_none());
         assert!(reloaded.find(&other_song, even.key()).is_some());
-        let _ = std::fs::remove_file(kept);
     }
 }

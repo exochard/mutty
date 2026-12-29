@@ -267,6 +267,7 @@ mod tests {
 
     use super::*;
     use crate::art::tests::png;
+    use crate::folder::Folder;
 
     const LONG: Duration = Duration::from_secs(10);
 
@@ -283,6 +284,29 @@ mod tests {
             art,
             song: song.into(),
             cut: side.map(cut),
+        }
+    }
+
+    /// A gallery that ends its work before the folder with its covers goes: a
+    /// worker makes that folder where it is missing.
+    struct Idle(Gallery);
+
+    impl std::ops::Deref for Idle {
+        type Target = Gallery;
+
+        fn deref(&self) -> &Gallery {
+            &self.0
+        }
+    }
+
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            self.forget();
+            let start = std::time::Instant::now();
+            // One that panicked never ends its work.
+            while !self.0.0.state().at_work.is_empty() && start.elapsed() < LONG {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -340,12 +364,13 @@ mod tests {
 
     #[test]
     fn a_song_that_was_not_read_tells_its_cover_and_shows_it() {
-        let folder = std::env::temp_dir().join(format!("mutty-gallery-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = Folder::new("mutty-gallery");
         std::fs::write(folder.join("cover.png"), png(64, |_, _| [20, 40, 200])).unwrap();
         let (tx, news) = channel();
         let store = Arc::new(Store::new(folder.join("covers")));
-        let gallery = Gallery::open(store, Arc::default(), move |news| tx.send(news).unwrap_or_default());
+        let gallery = Idle(Gallery::open(store, Arc::default(), move |news| {
+            tx.send(news).unwrap_or_default()
+        }));
         let song = folder.join("1.mp3");
         gallery.want(vec![want(song.to_str().unwrap(), None, Some(4))]);
         let Ok(News::Found(of, art)) = news.recv_timeout(LONG) else {
@@ -361,7 +386,6 @@ mod tests {
         assert!(Arc::ptr_eq(&gallery.picture(art, &cut(4)).unwrap(), &first));
         gallery.forget();
         assert!(gallery.picture(art, &cut(4)).is_none());
-        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// What is told of a song when this happens while its cover is read, and
@@ -369,14 +393,15 @@ mod tests {
     fn meanwhile(name: &str, happens: impl FnOnce(&Gallery, Want)) -> (News, bool) {
         use rustix::fs::{CWD, FileType, Mode, mknodat};
 
-        let folder = std::env::temp_dir().join(format!("mutty-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = Folder::new(&format!("mutty-{name}"));
         // Reading a pipe takes until somebody writes into it.
         let cover = folder.join("cover.png");
         mknodat(CWD, &cover, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
         let (tx, news) = channel();
         let store = Arc::new(Store::new(folder.join("covers")));
-        let gallery = Gallery::open(store, Arc::default(), move |news| tx.send(news).unwrap_or_default());
+        let gallery = Idle(Gallery::open(store, Arc::default(), move |news| {
+            tx.send(news).unwrap_or_default()
+        }));
         let song = want(folder.join("1.mp3").to_str().unwrap(), None, None);
         gallery.want(vec![song.clone()]);
         let mut pipe = std::fs::OpenOptions::new().write(true).open(&cover).unwrap();
@@ -384,9 +409,8 @@ mod tests {
         std::io::Write::write_all(&mut pipe, &png(8, |_, _| [20, 40, 200])).unwrap();
         drop(pipe);
         let told = news.recv_timeout(LONG).unwrap();
-        let state = gallery.0.state();
+        let state = gallery.0.0.state();
         let is_busy = !state.wanted.is_empty() || !state.at_work.is_empty();
-        std::fs::remove_dir_all(folder).unwrap();
         (told, is_busy)
     }
 

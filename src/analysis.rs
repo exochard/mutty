@@ -199,9 +199,11 @@ fn pipe() -> io::Result<(File, OwnedFd)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
 
-    fn stereo_wave(name: &str, frames: usize) -> PathBuf {
-        let file = std::env::temp_dir().join(format!("mutty-{name}-{}.wav", std::process::id()));
+    fn stereo_wave(name: &str, frames: usize) -> (Folder, PathBuf) {
+        let folder = Folder::new(&format!("mutty-{name}"));
+        let file = folder.join("wave.wav");
         let mut wav = b"RIFF\xff\xff\xff\x7fWAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
         for number in [RATE as u32, RATE as u32 * 4] {
             wav.extend(number.to_le_bytes());
@@ -210,26 +212,24 @@ mod tests {
         wav.extend((frames as u32 * 4).to_le_bytes());
         wav.extend([0, 64, 0, 192].repeat(frames));
         std::fs::write(&file, wav).unwrap();
-        file
+        (folder, file)
     }
 
     #[test]
     fn opposite_channels_keep_their_power() {
-        let file = stereo_wave("opposite", RATE);
+        let (_folder, file) = stereo_wave("opposite", RATE);
         let analysis = Analysis::start(&file).unwrap();
         while !analysis.is_done() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        std::fs::remove_file(file).unwrap();
         assert!((analysis.powers()[5] - 0.25).abs() < 0.01);
     }
 
     #[test]
     fn an_unusable_audio_output_is_a_decode_error() {
-        let file = stereo_wave("bad-output", RATE);
+        let (_folder, file) = stereo_wave("bad-output", RATE);
         let output = File::open(file.parent().unwrap()).unwrap();
         let result = decode(&file, RATE, None, None, &AtomicBool::new(false), output.into());
-        std::fs::remove_file(file).unwrap();
         assert!(result.is_err(), "{result:?}");
     }
 
@@ -245,15 +245,15 @@ mod tests {
 
     #[test]
     fn a_decoder_that_delivers_no_samples_is_an_error() {
-        let file = stereo_wave("no-samples", RATE);
+        let (_folder, file) = stereo_wave("no-samples", RATE);
         let result = listen_range(&file, RATE, None, Some("0"), &AtomicBool::new(false), |_| {});
-        std::fs::remove_file(file).unwrap();
         assert!(result.is_err(), "{result:?}");
     }
 
     #[test]
     fn a_song_is_heard_from_start_to_end() {
-        let file = std::env::temp_dir().join(format!("mutty-heard-{}.wav", std::process::id()));
+        let folder = Folder::new("mutty-heard");
+        let file = folder.join("wave.wav");
         // Half a second at half the loudness, then as long in silence.
         let samples = (0..RATE).map(|i| if i < RATE / 2 { [0, 64] } else { [0, 0] });
         let samples: Vec<u8> = samples.flatten().collect();
@@ -276,6 +276,5 @@ mod tests {
             (powers[5] - 0.125).abs() < 0.02 && powers[MOMENTS - 2] < 0.001,
             "{powers:?}"
         );
-        std::fs::remove_file(&file).unwrap();
     }
 }

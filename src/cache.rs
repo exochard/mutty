@@ -62,13 +62,13 @@ impl<T> Drop for Writer<T> {
 mod tests {
     #[test]
     fn closing_drains_the_newest_snapshot() {
-        let path = std::env::temp_dir().join(format!("mutty-save-{}", std::process::id()));
+        let folder = crate::folder::Folder::new("mutty-save");
+        let path = folder.join("kept");
         let writer = super::Writer::new(path.clone(), 3);
         for i in 0..100u32 {
             writer.save(i);
         }
         drop(writer);
         assert_eq!(crate::library::read_kept::<u32>(&path, 3), Some(99));
-        std::fs::remove_file(path).unwrap();
     }
 }

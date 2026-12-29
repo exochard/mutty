@@ -513,8 +513,7 @@ mod tests {
 
     #[test]
     fn mixed_case_sidecars_and_embedded_tags_are_local() {
-        let dir = std::env::temp_dir().join(format!("mutty-embedded-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("mutty-embedded");
         let audio = dir.join("song.flac");
         assert!(
             std::process::Command::new("ffmpeg")
@@ -539,7 +538,6 @@ mod tests {
         let embedded = fetcher.fetch(&song, false);
         fs::write(dir.join("song.LrC"), "Sidecar").unwrap();
         let sidecar = fetcher.fetch(&song, false);
-        fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             embedded.unwrap(),
             (
@@ -555,8 +553,7 @@ mod tests {
 
     #[test]
     fn id3_lyrics_prefer_synchronised_lines_to_the_plain_text() {
-        let dir = std::env::temp_dir().join(format!("mutty-id3-lyrics-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("mutty-id3-lyrics");
         let audio = dir.join("song.mp3");
         assert!(
             std::process::Command::new("ffmpeg")
@@ -601,7 +598,6 @@ mod tests {
         let timed = fetcher.fetch(&song, false);
         write_file(&make_frame(b"SYLT", b"\x03eng\x01\x01\0Frame\0\0\0\0\x01"));
         let mpeg = fetcher.fetch(&crate::library::read_alone(&audio), false);
-        fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             mpeg.unwrap(),
             (
@@ -677,8 +673,7 @@ mod tests {
 
     #[test]
     fn reads_sidecar_lrc_without_network() {
-        let dir = std::env::temp_dir().join(format!("mutty-lrc-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("mutty-lrc");
         let audio = dir.join("track.opus");
         fs::write(&audio, b"").unwrap();
         fs::write(dir.join("track.lrc"), "[00:01.00]Hello sidecar\n").unwrap();
@@ -698,7 +693,6 @@ mod tests {
                 text: "Hello sidecar".into(),
             }])
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -724,8 +718,7 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("mutty-lrclib-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("mutty-lrclib");
         let cache = dir.join("lyrics");
         let song = Song {
             title: "Butter".into(),
@@ -756,6 +749,5 @@ mod tests {
         assert!(rx.recv().unwrap().unwrap_err().to_string().contains("retry in"));
         worker.send((song, false)).unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().0, lyrics);
-        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -229,6 +229,7 @@ impl Edges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
 
     #[test]
     fn a_join_needs_two_real_consecutive_track_numbers() {
@@ -252,8 +253,7 @@ mod tests {
 
     #[test]
     fn sample_accurate_formats_keep_their_opening_and_closing_silence() {
-        let dir = std::env::temp_dir().join(format!("mutty-precise-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("mutty-precise");
         let mut edges = Vec::new();
         for ext in ["flac", "wav", "opus", "mp3"] {
             let file = dir.join(format!("song.{ext}"));
@@ -274,7 +274,6 @@ mod tests {
             assert!(ok);
             edges.push((ext, measure(&file, &AtomicBool::new(false)).unwrap()));
         }
-        std::fs::remove_dir_all(&dir).unwrap();
         for (ext, edge) in edges {
             assert_eq!((edge.lead, edge.cut_end), (0.0, None), "{ext} {edge:?}");
         }
@@ -314,8 +313,7 @@ mod tests {
 
     #[test]
     fn mp3_without_xing_uses_decoded_length() {
-        let dir = std::env::temp_dir().join(format!("mutty-edge-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("mutty-edge");
         let file = dir.join("song.mp3");
         let ok = std::process::Command::new("ffmpeg")
             .args([
@@ -340,7 +338,6 @@ mod tests {
         let edge = measure(&file, &no).unwrap();
         let mut decoded = Vec::new();
         listen(&file, RATE, &no, |samples| decoded.extend_from_slice(samples)).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(edge.loud_end, "{edge:?}");
         let cut = edge.cut_end.expect("expected padding trim");
         let last = decoded.iter().rposition(|pair| pair[0].abs() > 0.015).unwrap();

@@ -888,10 +888,12 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::folder::Folder;
 
     #[test]
     fn an_empty_catalog_result_is_retryable_even_from_an_old_cache() {
-        let path = std::env::temp_dir().join(format!("mutty-verify-empty-{}", std::process::id()));
+        let folder = Folder::new("mutty-verify-empty");
+        let path = folder.join("albums");
         let key = cache_key("TOOL", "Lateralus");
         let old = vec![(key.clone(), Vec::<OfficialAlbum>::new())];
         write_whole(&path, &pack(VERSION, &old).unwrap()).unwrap();
@@ -1046,8 +1048,8 @@ mod tests {
             }
         });
 
-        let cache = std::env::temp_dir().join(format!("mutty-verify-dz-{}.bin", std::process::id()));
-        let _ = std::fs::remove_file(&cache);
+        let folder = Folder::new("mutty-verify-dz");
+        let cache = folder.join("albums");
         let songs = vec![fake_song(6, "Parabol", 184.6), fake_song(7, "Parabola", 607.6)];
         let sources = Sources {
             deezer: Some(format!("http://{addr}")),
@@ -1076,7 +1078,6 @@ mod tests {
         let second = again.verify_album("TOOL", "Lateralus", &songs).unwrap();
         assert_eq!(first, second);
         assert_eq!(hits.load(Ordering::Relaxed), 2);
-        let _ = std::fs::remove_file(&cache);
     }
 
     #[test]
@@ -1108,8 +1109,8 @@ mod tests {
             }
         });
 
-        let cache = std::env::temp_dir().join(format!("mutty-verify-mb-{}.bin", std::process::id()));
-        let _ = std::fs::remove_file(&cache);
+        let folder = Folder::new("mutty-verify-mb");
+        let cache = folder.join("albums");
         let songs = vec![fake_song(6, "Parabol", 184.6), fake_song(7, "Parabola", 607.6)];
         let mut checker = Checker::with_sources(
             cache.clone(),
@@ -1124,6 +1125,5 @@ mod tests {
         let res = checker.verify_album("TOOL", "Lateralus", &songs).unwrap();
         assert!(matches!(res[0].1, Verdict::Official { .. }));
         assert!(matches!(res[1].1, Verdict::Merged { .. }));
-        let _ = std::fs::remove_file(&cache);
     }
 }

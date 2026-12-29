@@ -247,6 +247,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
     use std::io::{Read, Seek, Write};
 
     #[test]
@@ -265,11 +266,9 @@ mod tests {
 
     #[test]
     fn a_filesystem_without_tmpfile_still_supplies_an_anonymous_copy() {
-        let dir = std::env::temp_dir().join(format!("mutty-copy-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = Folder::new("mutty-copy");
         let result = copy_file(&dir, Err(Errno::OPNOTSUPP));
-        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
-        std::fs::remove_dir(&dir).unwrap();
+        assert!(std::fs::read_dir(&*dir).unwrap().next().is_none());
         let mut file = result.unwrap();
         file.write_all(b"phone").unwrap();
         file.rewind().unwrap();

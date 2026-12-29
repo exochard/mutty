@@ -485,6 +485,7 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::folder::Folder;
 
     fn read_req(stream: &mut TcpStream) -> String {
         let mut len = [0u8; 4];
@@ -637,8 +638,7 @@ Sessions Stack - have 2 sessions:
 
     #[test]
     fn fake_adb_streams_live_pcm_into_wav_pipe_with_rms_levels() {
-        let dir = std::env::temp_dir().join(format!("mutty-phone-live-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("mutty-phone-live");
         let fake_jar = dir.join("scrcpy-server");
         fs::write(&fake_jar, b"fake-server-jar").unwrap();
 
@@ -728,6 +728,5 @@ Sessions Stack - have 2 sessions:
 
         session.stop_and_pause();
         server.join().unwrap();
-        let _ = fs::remove_dir_all(dir);
     }
 }
