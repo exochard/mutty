@@ -63,7 +63,7 @@ impl Analysis {
         listen(&self.file, RATE, &self.cancelled, |samples| {
             let mut moments = Vec::new();
             for [left, right] in samples {
-                sum += ((left + right) / 2.0).powi(2);
+                sum += (left * left + right * right) / 2.0;
                 count += 1;
                 if count == HOP {
                     moments.push(sum / HOP as f32);
@@ -94,8 +94,10 @@ pub fn listen_range(
     let (samples, sink) = pipe()?;
     std::thread::scope(|scope| {
         // Ends when the decoder below closes its side of the pipe.
-        scope.spawn(|| receive(samples, cancelled, heard));
-        decode(file, rate, start, end, cancelled, sink)
+        let reader = scope.spawn(|| receive(samples, cancelled, heard));
+        let duration = decode(file, rate, start, end, cancelled, sink)?;
+        reader.join().map_err(|_| anyhow::anyhow!("audio reader stopped"))??;
+        Ok(duration)
     })
 }
 
@@ -137,7 +139,9 @@ fn decode(
                 id: 0,
                 value: PropValue::Double(secs),
             } => duration = Some(secs),
-            Event::EndFile(_, EndReason::Eof | EndReason::NoSound) | Event::Shutdown => break,
+            Event::EndFile(_, EndReason::Eof) => break,
+            Event::EndFile(_, EndReason::NoSound) => bail!("mpv could not open the audio output"),
+            Event::EndFile(_, EndReason::Stopped) | Event::Shutdown => bail!("mpv stopped before the end"),
             Event::EndFile(_, EndReason::Error(why)) => bail!(why),
             _ => {}
         }
@@ -145,16 +149,17 @@ fn decode(
     Ok(duration)
 }
 
-fn receive(mut samples: File, cancelled: &AtomicBool, mut heard: impl FnMut(&[[f32; 2]])) {
+fn receive(mut samples: File, cancelled: &AtomicBool, mut heard: impl FnMut(&[[f32; 2]])) -> Result<()> {
     let mut bytes = vec![0u8; 1 << 16];
     let mut both = Vec::new();
     let mut held = 0;
+    let mut delivered = false;
     while !cancelled.load(Ordering::Relaxed) {
         let read = match samples.read(&mut bytes[held..]) {
             Ok(0) => break,
             Ok(n) => held + n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => return Err(e.into()),
         };
         let (pairs, _) = bytes[..read].as_chunks::<8>();
         both.clear();
@@ -164,12 +169,20 @@ fn receive(mut samples: File, cancelled: &AtomicBool, mut heard: impl FnMut(&[[f
                 f32::from_ne_bytes([*e, *f, *g, *h]),
             ]
         }));
-        heard(&both);
+        if !both.is_empty() {
+            delivered = true;
+            heard(&both);
+        }
         // A pair can be cut in two; its beginning waits for the rest.
         let whole = read - read % 8;
         bytes.copy_within(whole..read, 0);
         held = read - whole;
     }
+    if !cancelled.load(Ordering::Relaxed) {
+        anyhow::ensure!(delivered, "mpv delivered no audio samples");
+        anyhow::ensure!(held == 0, "mpv delivered an incomplete stereo sample");
+    }
+    Ok(())
 }
 
 fn pipe() -> io::Result<(File, OwnedFd)> {
@@ -186,6 +199,57 @@ fn pipe() -> io::Result<(File, OwnedFd)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stereo_wave(name: &str, frames: usize) -> PathBuf {
+        let file = std::env::temp_dir().join(format!("mutty-{name}-{}.wav", std::process::id()));
+        let mut wav = b"RIFF\xff\xff\xff\x7fWAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        for number in [RATE as u32, RATE as u32 * 4] {
+            wav.extend(number.to_le_bytes());
+        }
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend((frames as u32 * 4).to_le_bytes());
+        wav.extend([0, 64, 0, 192].repeat(frames));
+        std::fs::write(&file, wav).unwrap();
+        file
+    }
+
+    #[test]
+    fn opposite_channels_keep_their_power() {
+        let file = stereo_wave("opposite", RATE);
+        let analysis = Analysis::start(&file).unwrap();
+        while !analysis.is_done() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_file(file).unwrap();
+        assert!((analysis.powers()[5] - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_unusable_audio_output_is_a_decode_error() {
+        let file = stereo_wave("bad-output", RATE);
+        let output = File::open(file.parent().unwrap()).unwrap();
+        let result = decode(&file, RATE, None, None, &AtomicBool::new(false), output.into());
+        std::fs::remove_file(file).unwrap();
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn an_empty_or_truncated_pipe_cannot_supply_a_measurement() {
+        use std::io::Write;
+        for bytes in [&[][..], &[0; 7][..], &[0; 15][..]] {
+            let (input, output) = pipe().unwrap();
+            File::from(output).write_all(bytes).unwrap();
+            assert!(receive(input, &AtomicBool::new(false), |_| {}).is_err());
+        }
+    }
+
+    #[test]
+    fn a_decoder_that_delivers_no_samples_is_an_error() {
+        let file = stereo_wave("no-samples", RATE);
+        let result = listen_range(&file, RATE, None, Some("0"), &AtomicBool::new(false), |_| {});
+        std::fs::remove_file(file).unwrap();
+        assert!(result.is_err(), "{result:?}");
+    }
 
     #[test]
     fn a_song_is_heard_from_start_to_end() {

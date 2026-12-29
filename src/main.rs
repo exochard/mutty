@@ -4,6 +4,7 @@ mod analysis;
 mod app;
 mod art;
 mod browser;
+mod cache;
 mod command;
 mod config;
 mod cover;

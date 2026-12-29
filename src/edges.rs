@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,22 +14,19 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::listen_range;
-use crate::library::{Song, pack, read_kept, write_whole};
+use crate::analysis::listen;
+use crate::library::{Song, read_kept};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const RATE: usize = 48_000;
 /// 5 ms per RMS bin.
 const BIN: usize = RATE / 200;
 const BIN_SECS: f64 = BIN as f64 / RATE as f64;
-/// How much of each end to inspect, in seconds.
-const SPAN: &str = "2.5";
-const TAIL_FROM: &str = "-2.5";
+/// Allow about two MPEG-1 frames of encoder delay at 48 kHz.
+const MAX_PADDING: f64 = 0.050;
 
-/// Digital silence threshold for leading silence (-66 dBFS).
-const LEAD_SILENCE: f64 = 0.0005;
-/// Trailing silence threshold (-56 dBFS).
-const TRAIL_SILENCE: f64 = 0.0015;
+/// The encoder can leave noise below -56 dBFS even before the first note.
+const PADDING_SILENCE: f64 = 0.0015;
 /// Reference level required to count the end of a track as sustained audio
 /// rather than a fade-out (-36 dBFS).
 const SUSTAINED: f64 = 0.015;
@@ -51,87 +50,81 @@ pub fn are_consecutive(before: &Song, after: &Song) -> bool {
     if before.path == after.path || before.album.is_empty() || before.record() != after.record() {
         return false;
     }
-    if before.no == 0 || after.no == 0 {
-        return true;
-    }
-    before.disc == after.disc && after.no == before.no + 1
+    before.disc == after.disc && before.no > 0 && before.no.checked_add(1) == Some(after.no)
 }
 
-/// Measure the head and tail of a song without decoding the middle.
-pub fn measure(file: &Path, cancelled: &AtomicBool) -> Result<Edge> {
-    let mut head = Vec::new();
-    let mut tail = Vec::new();
-    let collect = |out: &mut Vec<f64>, sum: &mut f64, count: &mut usize, samples: &[[f32; 2]]| {
-        for &[l, r] in samples {
-            let (l, r) = (f64::from(l), f64::from(r));
-            *sum += l * l + r * r;
-            *count += 1;
-            if *count == BIN {
-                out.push((*sum / (2 * BIN) as f64).sqrt());
-                (*sum, *count) = (0.0, 0);
-            }
-        }
+fn can_inspect(file: &Path) -> bool {
+    !crate::library::phone_path(file) && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+}
+
+/// Only an MP3 without a gapless header needs a padding estimate. Check the
+/// first frame after ID3, including the optional ID3v2.4 footer.
+fn needs_trim(file: &Path) -> Result<bool> {
+    if !can_inspect(file) {
+        return Ok(false);
+    }
+    let mut input = File::open(file)?;
+    let mut header = [0; 10];
+    input.read_exact(&mut header)?;
+    let Some(offset) = crate::tags::id3_span(&header) else {
+        return Ok(false);
     };
-    let (mut h_sum, mut h_count) = (0.0, 0);
-    let dur_head = listen_range(file, RATE, None, Some(SPAN), cancelled, |s| {
-        collect(&mut head, &mut h_sum, &mut h_count, s)
-    })?;
-    if cancelled.load(Ordering::Relaxed) {
+    input.seek(SeekFrom::Start(offset as u64))?;
+    let mut first = [0; 64];
+    input.read_exact(&mut first)?;
+    Ok(first[0] == 0xff
+        && first[1] & 0xe6 == 0xe2
+        && !first.windows(4).any(|id| matches!(id, b"Xing" | b"Info" | b"VBRI")))
+}
+
+/// Count the decoded frames. A VBR file without a Xing header can report a
+/// duration based on the bitrate of its first packet.
+fn measure(file: &Path, cancelled: &AtomicBool) -> Result<Edge> {
+    if !needs_trim(file)? {
         return Ok(Edge {
             lead: 0.0,
             cut_end: None,
             loud_end: false,
         });
     }
-    let (mut t_sum, mut t_count) = (0.0, 0);
-    let dur_tail = listen_range(file, RATE, Some(TAIL_FROM), None, cancelled, |s| {
-        collect(&mut tail, &mut t_sum, &mut t_count, s)
+    let mut bins = Vec::new();
+    let mut sum = 0.0;
+    let mut frames = 0usize;
+    listen(file, RATE, cancelled, |samples| {
+        for &[l, r] in samples {
+            let (l, r) = (f64::from(l), f64::from(r));
+            sum += l * l + r * r;
+            frames += 1;
+            if frames.is_multiple_of(BIN) {
+                bins.push((sum / (2 * BIN) as f64).sqrt());
+                sum = 0.0;
+            }
+        }
     })?;
-    let duration = dur_tail.or(dur_head).unwrap_or(0.0);
-    Ok(analyze(&head, &tail, duration))
+    if !frames.is_multiple_of(BIN) {
+        bins.push((sum / (2 * (frames % BIN)) as f64).sqrt());
+    }
+    Ok(analyze(&bins, frames))
 }
 
-/// Compute `Edge` from 5 ms RMS bins of the head and tail of a track.
-fn analyze(head: &[f64], tail: &[f64], duration: f64) -> Edge {
-    // Leading digital silence, up to 2.0 s.
-    let lead_bins = head.iter().take(400).take_while(|&&rms| rms < LEAD_SILENCE).count();
+/// A partial final bin counts only its own frames.
+fn analyze(bins: &[f64], frames: usize) -> Edge {
+    let lead_bins = bins.iter().take_while(|&&rms| rms < PADDING_SILENCE).count();
     let lead = lead_bins as f64 * BIN_SECS;
-    let lead = if lead >= MIN_TRIM { lead } else { 0.0 };
-
-    // Trailing silence up to 200 ms (40 bins).
-    let trail_bins = tail
-        .iter()
-        .rev()
-        .take(40)
-        .take_while(|&&rms| rms < TRAIL_SILENCE)
-        .count();
-    let ref_end_idx = tail.len().saturating_sub(trail_bins);
-    let ref_start = ref_end_idx.saturating_sub(50); // 250 ms before trailing silence
-    let ref_slice = &tail[ref_start..ref_end_idx];
-    let ref_end = if ref_slice.is_empty() {
-        0.0
+    let lead = if (MIN_TRIM..=MAX_PADDING).contains(&lead) {
+        lead
     } else {
-        (ref_slice.iter().map(|v| v * v).sum::<f64>() / ref_slice.len() as f64).sqrt()
+        0.0
     };
-    let loud_end = ref_end >= SUSTAINED;
-    let mut trim_bins = trail_bins;
-    if loud_end {
-        // Also trim sharp encoder drop-off in the last 80 ms (16 bins).
-        let drop_extra = tail[..ref_end_idx]
-            .iter()
-            .rev()
-            .take(16)
-            .take_while(|&&rms| rms < ref_end * 0.25)
-            .count();
-        trim_bins += drop_extra;
-        // One extra bin (5 ms) steps cleanly past a partial boundary bin into
-        // sustained sound.
-        if trim_bins > 0 {
-            trim_bins += 1;
-        }
-    }
-    let trim_tail = trim_bins as f64 * BIN_SECS;
-    let cut_end = (loud_end && trim_tail >= MIN_TRIM && duration > trim_tail + 0.5).then_some(duration - trim_tail);
+    let trailing = bins.iter().rev().take_while(|&&rms| rms < PADDING_SILENCE).count();
+    let last = bins.len() - trailing;
+    let ref_slice = &bins[last.saturating_sub(50)..last];
+    let loud_end = !ref_slice.is_empty()
+        && (ref_slice.iter().map(|v| v * v).sum::<f64>() / ref_slice.len() as f64).sqrt() >= SUSTAINED;
+    let end = (last * BIN).min(frames);
+    let trim = (frames - end) as f64 / RATE as f64;
+    let cut_end =
+        (loud_end && (MIN_TRIM..=MAX_PADDING).contains(&trim) && end > RATE / 2).then_some(end as f64 / RATE as f64);
     Edge {
         lead,
         cut_end,
@@ -141,7 +134,7 @@ fn analyze(head: &[f64], tail: &[f64], duration: f64) -> Edge {
 
 /// Background edge inspector and cache for consecutive-track joins.
 pub struct Edges {
-    kept: PathBuf,
+    writer: crate::cache::Writer<Vec<(Vec<u8>, u64, Edge)>>,
     known: HashMap<PathBuf, (u64, Option<Edge>)>,
     at_work: Option<Arc<Worker>>,
 }
@@ -161,7 +154,7 @@ impl Edges {
             .map(|(path, size, edge)| (PathBuf::from(OsString::from_vec(path)), (size, Some(edge))))
             .collect();
         Edges {
-            kept,
+            writer: crate::cache::Writer::new(kept, VERSION),
             known,
             at_work: None,
         }
@@ -176,7 +169,11 @@ impl Edges {
     /// Inspect the first unknown song in `wanted` on a background thread.
     pub fn inspect<'a>(&mut self, wanted: impl IntoIterator<Item = &'a Song>, tell: impl Fn() + Send + 'static) {
         let is_unknown = |song: &&Song| !self.known.get(&song.path).is_some_and(|(size, _)| *size == song.size);
-        let wanted: Vec<&Song> = wanted.into_iter().filter(is_unknown).collect();
+        let wanted: Vec<&Song> = wanted
+            .into_iter()
+            .filter(|song| can_inspect(&song.path))
+            .filter(is_unknown)
+            .collect();
         if let Some(old) = &self.at_work {
             if wanted.iter().any(|song| old.file == song.path && old.size == song.size) {
                 return;
@@ -218,8 +215,7 @@ impl Edges {
                 .filter(|(path, _)| path.is_absolute())
                 .filter_map(|(path, (size, edge))| Some((path.as_os_str().as_bytes().to_vec(), *size, (*edge)?)))
                 .collect();
-            // A cache that cannot be written leaves playback unaffected.
-            let _ = pack(VERSION, &saved).and_then(|bytes| write_whole(&self.kept, &bytes));
+            self.writer.save(saved);
         }
         Some(done.file.clone())
     }
@@ -235,64 +231,123 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sustained_end_with_encoder_silence_and_drop_is_trimmed() {
-        // 500ms sustained at 0.1, 25ms drop to 0.01, 35ms silence.
-        let mut tail = vec![0.1; 100];
-        tail.extend(vec![0.01; 5]);
-        tail.extend(vec![0.0; 7]);
-        let edge = analyze(&vec![0.1; 100], &tail, 10.0);
+    fn a_join_needs_two_real_consecutive_track_numbers() {
+        let song = |name: &str, no| Song {
+            no,
+            album: "Album".into(),
+            ..crate::library::by_place(Path::new(name), Path::new(""))
+        };
+        for (first, next) in [(0, 0), (0, 1), (1, 0), (u16::MAX, 1)] {
+            assert!(!are_consecutive(&song("first", first), &song("next", next)));
+        }
+        assert!(are_consecutive(&song("first", 1), &song("next", 2)));
+    }
+
+    #[test]
+    fn a_phone_track_needs_no_padding_probe() {
+        let file = Path::new("mutty-phone://1/2.mp3");
+        let edge = measure(file, &AtomicBool::new(false)).unwrap();
+        assert_eq!((edge.lead, edge.cut_end), (0.0, None));
+    }
+
+    #[test]
+    fn sample_accurate_formats_keep_their_opening_and_closing_silence() {
+        let dir = std::env::temp_dir().join(format!("mutty-precise-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut edges = Vec::new();
+        for ext in ["flac", "wav", "opus", "mp3"] {
+            let file = dir.join(format!("song.{ext}"));
+            let ok = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=if(between(t\\,0.03\\,1.9)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=1.94:c=stereo",
+                ])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            edges.push((ext, measure(&file, &AtomicBool::new(false)).unwrap()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (ext, edge) in edges {
+            assert_eq!((edge.lead, edge.cut_end), (0.0, None), "{ext} {edge:?}");
+        }
+    }
+
+    #[test]
+    fn trim_only_silence_and_count_the_final_partial_bin() {
+        let mut bins = vec![0.1; 100];
+        bins.extend([0.01; 5]);
+        bins.extend([0.0; 7]);
+        let frames = 111 * BIN + 7;
+        let edge = analyze(&bins, frames);
         assert!(edge.loud_end);
         assert_eq!(edge.lead, 0.0);
-        assert!((edge.cut_end.unwrap() - (10.0 - 0.065)).abs() < 1e-6, "{edge:?}");
+        assert_eq!(edge.cut_end, Some(105.0 * BIN_SECS));
+        *bins.last_mut().unwrap() = 0.1;
+        assert_eq!(analyze(&bins, frames).cut_end, None);
     }
 
     #[test]
     fn fade_out_is_not_trimmed() {
         let tail: Vec<f64> = (0..100).map(|i| 0.004 * (1.0 - i as f64 / 100.0)).collect();
-        let edge = analyze(&vec![0.1; 100], &tail, 10.0);
+        let edge = analyze(&tail, tail.len() * BIN);
         assert!(!edge.loud_end);
         assert_eq!(edge.cut_end, None);
     }
 
     #[test]
     fn leading_silence_is_measured_without_clipping_soft_sound() {
-        let mut head = vec![0.0; 120]; // 600ms digital silence
-        head.extend(vec![0.002; 80]); // soft opening
-        let edge = analyze(&head, &vec![0.1; 100], 10.0);
-        assert!((edge.lead - 0.600).abs() < 1e-6, "{edge:?}");
+        for count in [6, 120] {
+            let mut bins = vec![0.0; count];
+            bins.extend([0.002; 80]);
+            let edge = analyze(&bins, bins.len() * BIN);
+            assert_eq!(edge.lead, if count == 6 { 0.030 } else { 0.0 });
+        }
     }
 
     #[test]
-    fn opus_encoder_silence_is_detected_by_mpv() {
+    fn mp3_without_xing_uses_decoded_length() {
         let dir = std::env::temp_dir().join(format!("mutty-edge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let f1 = dir.join("1.opus");
-        let f2 = dir.join("2.opus");
-        for (file, expr) in [
-            (
-                &f1,
-                "aevalsrc=if(lt(t\\,2.0)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=2.06:c=stereo",
-            ),
-            (
-                &f2,
-                "aevalsrc=if(gt(t\\,0.2)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=2.2:c=stereo",
-            ),
-        ] {
-            let ok = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i", expr])
-                .arg(file)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok);
-        }
+        let file = dir.join("song.mp3");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=if(lt(t\\,2.0)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=2.015:c=stereo",
+                "-q:a",
+                "4",
+                "-write_xing",
+                "0",
+            ])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
         let no = AtomicBool::new(false);
-        let e1 = measure(&f1, &no).unwrap();
-        let e2 = measure(&f2, &no).unwrap();
+        let edge = measure(&file, &no).unwrap();
+        let mut decoded = Vec::new();
+        listen(&file, RATE, &no, |samples| decoded.extend_from_slice(samples)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(e1.loud_end, "{e1:?}");
-        let cut = e1.cut_end.expect("expected trailing silence trim");
-        assert!((cut - 2.0).abs() < 0.025, "cut={cut} {e1:?}");
-        assert!((e2.lead - 0.2).abs() < 0.025, "{e2:?}");
+        assert!(edge.loud_end, "{edge:?}");
+        let cut = edge.cut_end.expect("expected padding trim");
+        let last = decoded.iter().rposition(|pair| pair[0].abs() > 0.015).unwrap();
+        assert!(
+            (cut - last as f64 / RATE as f64).abs() <= BIN_SECS,
+            "cut={cut} {edge:?}"
+        );
+        assert!((decoded.len() as f64 / RATE as f64 - cut) <= MAX_PADDING);
     }
 }

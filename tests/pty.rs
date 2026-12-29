@@ -639,24 +639,20 @@ fn songs_with_encoder_silence_join_without_a_gap() {
     let home = home("join-trim");
     let album = home.join("medley");
     fs::create_dir_all(&album).unwrap();
-    let first = album.join("1.opus");
-    let second = album.join("2.opus");
-    // Track 1: 20.0s sustained tone + 60ms trailing silence (like re-encoded Opus).
-    // Track 2: 200ms leading silence + 10.0s sustained tone (like Eclipse).
+    let first = album.join("1.mp3");
+    let second = album.join("2.mp3");
+    // Without a Xing header the decoder cannot tell how much padding to skip.
     for (file, expr, track) in [
         (
             &first,
-            "aevalsrc=if(lt(t\\,20.0)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=20.06:c=stereo",
+            "aevalsrc=if(lt(t\\,20.0)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=20.015:c=stereo",
             "1",
         ),
-        (
-            &second,
-            "aevalsrc=if(gt(t\\,0.2)\\,0.2*sin(2*PI*440*t)\\,0):s=48000:d=10.2:c=stereo",
-            "2",
-        ),
+        (&second, "aevalsrc=0.2*sin(2*PI*440*t):s=48000:d=10:c=stereo", "2"),
     ] {
         let made = Command::new("ffmpeg")
             .args(["-v", "error", "-f", "lavfi", "-i", expr])
+            .args(["-q:a", "4", "-write_xing", "0"])
             .args(["-metadata", "artist=Band", "-metadata", "album=Medley"])
             .args(["-metadata", &format!("track={track}")])
             .arg(file)
