@@ -679,6 +679,7 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
     use crate::tags::tests::{flac, is_same_file, mp3, opus};
 
     fn be(text: &str) -> To {
@@ -825,15 +826,15 @@ mod tests {
 
     #[test]
     fn a_legacy_playlist_keeps_its_bytes_through_edit_and_undo() {
-        let folder = Folder::new("legacy-list");
-        let path = folder.0.join("set.m3u");
+        let folder = Folder::new("mutty-legacy-list");
+        let path = folder.join("set.m3u");
         let original = b"\xef\xbb\xbf#EXTM3U\r\n#EXTINF:42,\xff\r\nold\xfe.mp3\r\nkeep\xff.flac\r\n";
         fs::write(&path, original).unwrap();
         let list = crate::playlist::parse(&path).unwrap();
         let edit = list.edit(crate::playlist::Edit::Remove(0)).unwrap();
         let back = Change::Playlist(edit).make().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbf#EXTM3U\r\nkeep\xff.flac\r\n");
-        assert_eq!(list.tracks[1], folder.0.join(OsStr::from_bytes(b"keep\xff.flac")));
+        assert_eq!(list.tracks[1], folder.join(OsStr::from_bytes(b"keep\xff.flac")));
         back.make().unwrap();
         assert_eq!(fs::read(path).unwrap(), original);
     }
@@ -849,21 +850,21 @@ mod tests {
 
     #[test]
     fn a_file_that_was_saved_meanwhile_stays() {
-        let folder = Folder::new("saved");
-        let path = folder.0.join("run.flac");
+        let folder = Folder::new("mutty-saved");
+        let path = folder.join("run.flac");
         fs::write(&path, "one").unwrap();
         let file = File::open(&path).unwrap();
         let was = file.metadata().unwrap();
-        fs::write(folder.0.join("part"), "two").unwrap();
-        fs::rename(folder.0.join("part"), &path).unwrap();
+        fs::write(folder.join("part"), "two").unwrap();
+        fs::rename(folder.join("part"), &path).unwrap();
         assert!(put(&path, (&file, &was), &b"three"[..], &Writers::default()).is_err());
-        assert_eq!((fs::read(&path).unwrap(), folder.names().len()), (b"two".to_vec(), 1));
+        assert_eq!((fs::read(&path).unwrap(), names(&folder).len()), (b"two".to_vec(), 1));
     }
 
     #[test]
     fn another_song_in_its_place_is_left_alone() {
-        let folder = Folder::new("other");
-        let path = folder.0.join("run.flac");
+        let folder = Folder::new("mutty-other");
+        let path = folder.join("run.flac");
         fs::write(&path, flac(&["TITLE=Run", "GENRE=Dub"])).unwrap();
         let song = library::read_alone(&path).into();
         let back = Change::Tell(song, vec![(Fact::Genre, be(""))]).make().unwrap();
@@ -877,39 +878,21 @@ mod tests {
         assert!(fs::read(&path).unwrap() == other);
     }
 
-    /// A folder for one test, which goes with it.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Self {
-            let folder = std::env::temp_dir().join(format!("mutty-{}-{name}", std::process::id()));
-            fs::create_dir_all(&folder).unwrap();
-            Folder(folder)
-        }
-
-        fn names(&self) -> Vec<OsString> {
-            let files = fs::read_dir(&self.0).unwrap();
-            files.map(|file| file.unwrap().file_name()).collect()
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            // What is left of it does no harm.
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn names(folder: &Path) -> Vec<OsString> {
+        let files = fs::read_dir(folder).unwrap();
+        files.map(|file| file.unwrap().file_name()).collect()
     }
 
     #[test]
     fn a_file_keeps_what_it_has_besides_its_bytes() {
         use std::os::unix::fs::PermissionsExt;
-        let folder = Folder::new("dress");
-        let file = folder.0.join("run.flac");
+        let folder = Folder::new("mutty-dress");
+        let file = folder.join("run.flac");
         fs::write(&file, flac(&["TITLE=Run"])).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
         // Not every disk has these.
         let is_noted = rustix::fs::setxattr(&file, "user.from", b"Mina", XattrFlags::empty()).is_ok();
-        let link = folder.0.join("link.flac");
+        let link = folder.join("link.flac");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         let song = library::read_alone(&link).into();
         let change = Change::Tell(song, vec![(Fact::Title, be("Hide"))]);
@@ -921,13 +904,13 @@ mod tests {
         assert!(!is_noted || noted == Ok(4) && value.starts_with(b"Mina"));
         back.make().unwrap();
         assert!(fs::read(&file).unwrap() == flac(&["TITLE=Run"]));
-        assert_eq!(folder.names().len(), 2);
+        assert_eq!(names(&folder).len(), 2);
     }
 
     #[test]
     fn a_file_that_is_being_written_is_left_alone() {
-        let folder = Folder::new("open");
-        let file = folder.0.join("run.flac");
+        let folder = Folder::new("mutty-open");
+        let file = folder.join("run.flac");
         fs::write(&file, flac(&["TITLE=Run"])).unwrap();
         let song = library::read_alone(&file).into();
         let change = Change::Tell(song, vec![(Fact::Title, be("Hide"))]);
@@ -936,7 +919,7 @@ mod tests {
             panic!("it was written")
         };
         assert_eq!(why.to_string(), "another program is writing it");
-        assert_eq!(folder.names(), ["run.flac"]);
+        assert_eq!(names(&folder), ["run.flac"]);
         drop(open);
         // One that is only read is not.
         let _open = File::open(&file).unwrap();
@@ -945,8 +928,8 @@ mod tests {
 
     #[test]
     fn a_batch_detects_an_open_writer_through_a_second_name() {
-        let folder = Folder::new("batch-alias");
-        let [first, second, alias] = ["first.flac", "second.flac", "alias.flac"].map(|name| folder.0.join(name));
+        let folder = Folder::new("mutty-batch-alias");
+        let [first, second, alias] = ["first.flac", "second.flac", "alias.flac"].map(|name| folder.join(name));
         let original = flac(&["TITLE=Run"]);
         fs::write(&first, &original).unwrap();
         fs::write(&second, &original).unwrap();
@@ -968,8 +951,8 @@ mod tests {
 
     #[test]
     fn unsupported_rename_flags_still_preserve_an_existing_destination() {
-        let folder = Folder::new("fallback");
-        let [from, to] = ["a", "b"].map(|name| folder.0.join(name));
+        let folder = Folder::new("mutty-fallback");
+        let [from, to] = ["a", "b"].map(|name| folder.join(name));
         fs::write(&from, "a").unwrap();
         fs::write(&to, "b").unwrap();
         assert_eq!(
@@ -979,7 +962,7 @@ mod tests {
         assert_eq!(fs::read(&to).unwrap(), b"b");
         fs::remove_file(&to).unwrap();
         rename_fallback(CWD, &from, &to).unwrap();
-        assert_eq!(folder.names(), ["b"]);
+        assert_eq!(names(&folder), ["b"]);
         fs::create_dir(&from).unwrap();
         fs::remove_file(&to).unwrap();
         rename_fallback(CWD, &from, &to).unwrap();
@@ -988,15 +971,15 @@ mod tests {
 
     #[test]
     fn a_file_moves_only_to_a_free_place() {
-        let folder = Folder::new("shift");
-        let [from, to] = ["a", "b"].map(|name| folder.0.join(name));
+        let folder = Folder::new("mutty-shift");
+        let [from, to] = ["a", "b"].map(|name| folder.join(name));
         fs::write(&from, "a").unwrap();
         fs::write(&to, "b").unwrap();
         assert_eq!(shift(&from, &to).unwrap_err().kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&to).unwrap(), b"b");
         fs::remove_file(&to).unwrap();
         shift(&from, &to).unwrap();
-        assert_eq!(folder.names(), ["b"]);
+        assert_eq!(names(&folder), ["b"]);
         assert_eq!(shift(&from, &to).unwrap_err().kind(), ErrorKind::NotFound);
     }
 

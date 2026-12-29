@@ -381,6 +381,7 @@ mod tests {
 
     use mutty_filter::chain::Chain;
 
+    use crate::folder::Folder;
     use crate::library::by_place;
 
     use super::*;
@@ -397,8 +398,7 @@ mod tests {
 
     #[test]
     fn mpv_plays_what_the_chain_makes() {
-        let folder = std::env::temp_dir().join(format!("mutty-tuning-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = Folder::new("mutty-tuning");
         let [song, out] = ["song.flac", "out"].map(|name| folder.join(name));
         let made = Command::new("ffmpeg")
             .args(["-loglevel", "error", "-f", "lavfi", "-i"])
@@ -444,7 +444,6 @@ mod tests {
             let is_same = (0..2).all(|side| (f64::from(heard[side]) - made[side]).abs() < 1e-4);
             assert!(is_same, "{at}: {heard:?} for {made:?}");
         }
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -497,8 +496,8 @@ mod tests {
 
     #[test]
     fn a_song_that_is_gone_is_tried_once_until_its_disk_is_back() {
-        let kept = std::env::temp_dir().join(format!("mutty-gone-{}", std::process::id()));
-        let mut tuning = Tuning::new(kept.clone());
+        let folder = Folder::new("mutty-gone");
+        let mut tuning = Tuning::new(folder.join("kept"));
         tuning.is_on = true;
         let song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
         let even = even();
@@ -519,7 +518,6 @@ mod tests {
         tuning.come_back();
         listen(&mut tuning);
         assert!(tuning.is_listening(&song));
-        let _ = std::fs::remove_file(kept);
     }
 
     #[test]

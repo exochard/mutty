@@ -2,6 +2,8 @@
 //! back. Songs are made by ffmpeg, and sound goes to mpv's null output, which
 //! takes as long as the real thing. The ignored wired tests use desktop audio.
 
+#[path = "../src/folder.rs"]
+mod folder;
 #[path = "pty/wired.rs"]
 mod wired;
 
@@ -13,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use folder::Folder;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mutty");
 const LIMIT: Duration = Duration::from_secs(10);
@@ -86,8 +90,8 @@ fn with_cover(home: &Path) -> PathBuf {
 }
 
 /// A home of its own for each test, with settings that keep it silent.
-fn home(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{}", std::process::id()));
+fn home(test: &str) -> Arc<Folder> {
+    let dir = Arc::new(Folder::new(test));
     fs::create_dir_all(dir.join("config/mutty")).unwrap();
     fs::create_dir_all(dir.join("empty")).unwrap();
     settings(&dir, "");
@@ -118,7 +122,8 @@ struct Term {
     before: libc::termios,
     screen: Arc<Mutex<vt100::Parser>>,
     child: Child,
-    home: PathBuf,
+    /// It goes with the last player that has it.
+    home: Arc<Folder>,
 }
 
 fn flags(line: &OwnedFd) -> libc::termios {
@@ -138,7 +143,7 @@ impl Term {
     }
 
     /// `command` as the leader of a session on a terminal of 120 by 45.
-    fn run(home: PathBuf, mut command: Command) -> Term {
+    fn run(home: Arc<Folder>, mut command: Command) -> Term {
         let (mut keyboard, mut line) = (0, 0);
         let size = libc::winsize {
             ws_row: 45,
@@ -171,7 +176,7 @@ impl Term {
             // The trash is in it.
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_RUNTIME_DIR", home.join("run"));
-        command.env("TERM", "xterm-256color").current_dir(&home);
+        command.env("TERM", "xterm-256color").current_dir(&**home);
         // SAFETY: both calls are allowed between fork and exec.
         unsafe {
             command.pre_exec(|| {
@@ -181,10 +186,18 @@ impl Term {
                 Ok(())
             });
         }
-        let child = command.spawn().unwrap();
         let screen = Arc::new(Mutex::new(vt100::Parser::new(45, 120, 0)));
         let mut reads = keyboard.try_clone().unwrap();
         let shown = screen.clone();
+        // From here on the player ends with the test.
+        let term = Term {
+            keyboard,
+            line,
+            before,
+            screen,
+            child: command.spawn().unwrap(),
+            home,
+        };
         std::thread::spawn(move || {
             let mut bytes = [0u8; 1 << 16];
             let mut held = Vec::new();
@@ -199,14 +212,7 @@ impl Term {
                 held.drain(..whole);
             }
         });
-        Term {
-            keyboard,
-            line,
-            before,
-            screen,
-            child,
-            home,
-        }
+        term
     }
 
     /// Quit, and start once more with what was kept.
@@ -217,8 +223,7 @@ impl Term {
         self.ended();
         let mut command = Command::new(BIN);
         command.args(args);
-        // Its home stays when this one is dropped.
-        Term::run(std::mem::take(&mut self.home), command)
+        Term::run(self.home.clone(), command)
     }
 
     /// What the screen says. The lines around it say nothing.
@@ -314,11 +319,48 @@ impl Term {
     }
 }
 
+/// Who runs in the session of this leader, the leader last.
+fn session(leader: u32) -> Vec<i32> {
+    let of = |process: fs::DirEntry| {
+        let number: i32 = process.file_name().to_str()?.parse().ok()?;
+        let stat = fs::read_to_string(process.path().join("stat")).ok()?;
+        // Behind the name, which may hold anything: state, parent, group, session.
+        let mut facts = stat.rsplit_once(") ")?.1.split(' ');
+        let (state, session) = (facts.next()?, facts.nth(2)?);
+        (state != "Z" && session == leader.to_string()).then_some(number)
+    };
+    let mut members: Vec<i32> = fs::read_dir("/proc").unwrap().flatten().filter_map(of).collect();
+    members.sort_by_key(|number| *number == leader as i32);
+    members
+}
+
 impl Drop for Term {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.home);
+        // A shell's player would save its place after the shell, and make its
+        // home anew. Until the shell is waited for, the session is its own.
+        while let Ok(None) = self.child.try_wait() {
+            for member in session(self.child.id()) {
+                // SAFETY: kill takes any number. One that has just ended is no harm.
+                unsafe { libc::kill(member, libc::SIGKILL) };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn a_home_goes_with_its_test_however_that_ends() {
+    for fails in [false, true] {
+        let mut place = PathBuf::new();
+        // No player has it yet: what fails here is what comes before one.
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let home = home("goes");
+            place = home.to_path_buf();
+            assert!(place.join("config/mutty/config.toml").exists());
+            assert!(!fails, "a failure that is meant");
+        }));
+        assert_eq!(ended.is_err(), fails);
+        assert!(place.is_absolute() && !place.exists());
     }
 }
 
@@ -431,13 +473,12 @@ fn blind_comparison_writes_aligned_level_matched_audio_and_preserves_prior_trial
 
 #[test]
 fn whoever_reads_the_settings_may_stop_early() {
+    let home = home("read-early");
     for option in ["--settings", "--themes", "--help", "--check"] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let mut command = Command::new(BIN);
-        command
-            .arg(option)
-            .env("XDG_CONFIG_HOME", home("read-early").join("config"));
+        command.arg(option).env("XDG_CONFIG_HOME", home.join("config"));
         let told = command.stdout(writer).output().unwrap();
         assert!(
             told.status.success(),
@@ -1289,8 +1330,7 @@ fn a_song_that_begins_leaves_enter_without_harm() {
 
 #[test]
 fn marks_go_with_their_files() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("marks-files-music-{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
+    let folder = Folder::new("marks-files-music");
     for name in ["1.mp3", "2.flac"] {
         fs::copy(music().join(name), folder.join(name)).unwrap();
     }
@@ -1426,8 +1466,7 @@ fn the_menu_moves_what_is_in_the_queue() {
 
 #[test]
 fn a_long_record_keeps_its_name_in_sight() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("long-music-{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
+    let folder = Folder::new("long-music");
     for i in 10..70 {
         fs::copy(music().join("3.m4a"), folder.join(format!("{i}.m4a"))).unwrap();
     }
@@ -1818,10 +1857,12 @@ struct Bus {
     daemon: Child,
     connection: zbus::blocking::Connection,
     said: Arc<Mutex<String>>,
+    /// What it listens on is in there.
+    _home: Arc<Folder>,
 }
 
 impl Bus {
-    fn start(home: &Path) -> Bus {
+    fn start(home: &Arc<Folder>) -> Bus {
         let mut daemon = Command::new("dbus-daemon");
         // A sandbox may allow loopback but deny Unix sockets. Keep the
         // bus private with a nonce file and run the same MPRIS assertions.
@@ -1843,7 +1884,7 @@ impl Bus {
             .unwrap();
             daemon
                 .arg(format!("--config-file={}", config.display()))
-                .env("TMPDIR", home);
+                .env("TMPDIR", &***home);
         } else {
             daemon.arg("--session").arg(format!("--address={}", bus(home)));
         }
@@ -1877,6 +1918,7 @@ impl Bus {
             daemon,
             connection,
             said,
+            _home: home.clone(),
         }
     }
 
@@ -2229,7 +2271,7 @@ fn the_player_closed_last_is_the_one_that_is_kept() {
     first.see("4/4  0:3");
     let mut first = first.again(&[music()]);
     first.see("paused  4/4  0:3");
-    // Another one on the same home, which is not its own to clear away.
+    // Another one on the same home.
     let mut command = Command::new(BIN);
     command.arg(music());
     let mut second = Term::run(first.home.clone(), command);
@@ -2239,7 +2281,6 @@ fn the_player_closed_last_is_the_one_that_is_kept() {
     second.see("Harbour  Mina");
     second.keys("q");
     second.ended();
-    second.home = PathBuf::new();
     drop(second);
     first.keys(":seek 40\r");
     first.see("paused  4/4  0:40");
@@ -2452,7 +2493,7 @@ fn volume_and_choices_stay_across_songs_and_restarts() {
     assert!(!t.text().contains("Places"));
 
     // CLI `--theme` overrides for that run without forgetting `:theme nord`.
-    let home = std::mem::take(&mut t.home);
+    let home = t.home.clone();
     t.keys("q");
     t.ended();
     drop(t);
@@ -2499,7 +2540,7 @@ fn volume_and_choices_stay_across_songs_and_restarts() {
 
     // Editing `audio.volume` in config.toml while closed overrides the remembered volume,
     // while untouched settings (tuning, muted) still stay remembered.
-    let home = std::mem::take(&mut t.home);
+    let home = t.home.clone();
     t.keys("q");
     t.ended();
     drop(t);
@@ -2947,7 +2988,6 @@ fn an_empty_playlist_never_verifies_the_configured_library() {
         "{error}"
     );
     assert!(!dir.join("cache").exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -3178,10 +3218,8 @@ fn save_queue_as_a_new_playlist() {
 #[test]
 fn m3u8_playlists_keep_order_and_resume() {
     let dir = home("m3u8");
-    let lib = copies(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        &format!("m3u8-lib-{}", std::process::id()),
-    );
+    let songs = Folder::new("m3u8-lib");
+    let lib = copies(&songs, "music");
     let playlists = lib.join("Playlists");
     fs::create_dir_all(&playlists).unwrap();
     fs::write(
@@ -3225,16 +3263,13 @@ fn m3u8_playlists_keep_order_and_resume() {
     });
     t.keys("q");
     t.ended();
-    let _ = fs::remove_dir_all(lib);
 }
 
 #[test]
 fn opt_in_lyrics_stay_hidden_until_toggled_and_read_sidecar_lrc() {
     let dir = home("lyrics");
-    let lib = copies(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        &format!("lyrics-lib-{}", std::process::id()),
-    );
+    let songs = Folder::new("lyrics-lib");
+    let lib = copies(&songs, "music");
     fs::write(
         lib.join("1.lrc"),
         "[00:00.00]Harbour lights at dusk\n[00:00.50]Waves against the pier\n",
@@ -3266,7 +3301,6 @@ fn opt_in_lyrics_stay_hidden_until_toggled_and_read_sidecar_lrc() {
     });
     t.keys("q");
     t.ended();
-    let _ = fs::remove_dir_all(lib);
 }
 
 mod phone {
@@ -3512,7 +3546,7 @@ mod phone {
         let mut cmd = Command::new(BIN);
         cmd.arg(&lib)
             .env("ANDROID_ADB_SERVER_PORT", port.to_string())
-            .env("PATH", &dir);
+            .env("PATH", &**dir);
         let mut t = Term::run(dir, cmd);
         t.see("Orchard");
         t.keys("h");

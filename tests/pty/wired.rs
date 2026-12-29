@@ -171,7 +171,7 @@ fn run(full: bool) {
     println!("Android reports {count} music files. Silence other desktop apps and set a comfortable volume.");
     println!("This run uses mutty’s normal volume. Lower the desktop volume before starting.");
     answer("Start a playlist on the phone. Press Enter when playing.");
-    let dir = home(if full { "wired" } else { "listening" });
+    let dir = home(if full { "wired" } else { "wired-listening" });
     let lib = copies(&dir, "library");
     fs::write(
         dir.join("config/mutty/config.toml"),

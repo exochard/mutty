@@ -290,22 +290,7 @@ pub mod tests {
     use image::{Rgb, RgbImage};
 
     use super::*;
-
-    /// A folder for one test, which goes with it.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Self {
-            Folder(std::env::temp_dir().join(format!("mutty-art-{name}-{}", std::process::id())))
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            // What is left of it does no harm.
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::folder::Folder;
 
     /// A square picture as a file has it.
     pub fn png(side: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
@@ -317,16 +302,16 @@ pub mod tests {
 
     #[test]
     fn a_cover_outlasts_the_disk_it_came_from() {
-        let folder = Folder::new("kept");
+        let folder = Folder::new("mutty-art-kept");
         let [red, blue] = [[200, 20, 30], [20, 30, 200]].map(|color| png(64, |_, _| color));
-        let song = folder.0.join("1.mp3");
-        let store = Store::new(folder.0.join("covers"));
+        let song = folder.join("1.mp3");
+        let store = Store::new(folder.join("covers"));
         let art = store.keep(&red, &song);
         assert_eq!(store.keep(&red, &song), art);
         assert_eq!(fs::read(store.file(art).unwrap()).unwrap(), red);
         assert_eq!(store.keep(b"this is no picture", &song), Art::NONE);
         // Another run finds it without the song.
-        let later = Store::new(folder.0.join("covers"));
+        let later = Store::new(folder.join("covers"));
         assert_eq!(later.open(art).tint, art.tint);
         // Without the copy, or with a damaged one, it comes from the song again.
         // One that the song has got since is not taken for it.
@@ -336,9 +321,9 @@ pub mod tests {
                 Some(rest) => fs::write(&copy, rest).unwrap(),
                 None => fs::remove_file(&copy).unwrap(),
             }
-            fs::write(folder.0.join("Cover.PNG"), &blue).unwrap();
+            fs::write(folder.join("Cover.PNG"), &blue).unwrap();
             assert!(store.open(art).is_bare());
-            fs::write(folder.0.join("Cover.PNG"), &red).unwrap();
+            fs::write(folder.join("Cover.PNG"), &red).unwrap();
             assert_eq!(store.open(art).tint, art.tint);
             assert_eq!(fs::read(&copy).unwrap(), red);
         }
@@ -347,8 +332,8 @@ pub mod tests {
 
     #[test]
     fn a_copy_goes_when_no_song_has_had_it_for_long() {
-        let folder = Folder::new("tidy");
-        let store = Store::new(folder.0.clone());
+        let folder = Folder::new("mutty-art-tidy");
+        let store = Store::new(folder.to_path_buf());
         let [had, known, left, late] = [1, 2, 3, 4].map(|shade| store.keep(&png(8, |_, _| [shade; 3]), Path::new("1")));
         let aged = |art: Art, days: u32| {
             let file = fs::File::open(store.place(art)).unwrap();
@@ -359,22 +344,22 @@ pub mod tests {
         }
         let there = |store: &Store| [had, known, left, late].map(|art| store.file(art).is_some());
         // One of them is read from a song, another is known from before.
-        let next = Store::new(folder.0.clone());
+        let next = Store::new(folder.to_path_buf());
         next.keep(&png(8, |_, _| [1; 3]), Path::new("1"));
         next.meet([(known, PathBuf::from("2"))]);
         next.tidy();
         assert_eq!(there(&next), [true, true, false, true]);
         // They were had just now, which counts for a run that does not meet them.
         aged(late, 40);
-        let other = Store::new(folder.0.clone());
+        let other = Store::new(folder.to_path_buf());
         other.tidy();
         assert_eq!(there(&other), [true, true, false, false]);
     }
 
     #[test]
     fn a_large_picture_is_kept_small() {
-        let folder = Folder::new("large");
-        let store = Store::new(folder.0.clone());
+        let folder = Folder::new("mutty-art-large");
+        let store = Store::new(folder.to_path_buf());
         let noise = |x: u32, y: u32| [(x * 7 + y * 13) as u8, (x * y) as u8, (x ^ y) as u8];
         let large = png(1000, noise);
         assert!(large.len() > LARGE);

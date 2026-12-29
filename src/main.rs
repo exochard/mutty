@@ -15,6 +15,8 @@ mod edges;
 mod engine;
 mod files;
 mod focus;
+#[cfg(test)]
+mod folder;
 mod form;
 mod gallery;
 mod layout;

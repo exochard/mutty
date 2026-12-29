@@ -488,6 +488,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::folder::Folder;
     use crate::library::by_place;
 
     #[test]
@@ -641,7 +642,8 @@ mod tests {
                 .unwrap();
             }
         });
-        let cache = std::env::temp_dir().join(format!("mutty-lyrics-retry-{}", std::process::id()));
+        let folder = Folder::new("mutty-lyrics-retry");
+        let cache = folder.join("lyrics");
         let song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
         let mut fetcher = Fetcher::with_url(cache.clone(), format!("http://{addr}"));
         assert_eq!(fetcher.fetch(&song, false).unwrap().0, Lyrics::NotFound);
