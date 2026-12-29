@@ -30,3 +30,52 @@ The clearest shift with the headphone profile was the drop in the low mids. One 
 The band readings sum spectral energy across both channels. The short peaks are the 99th percentile of power in one-millisecond windows. Side and mid use the difference and sum of the channels. Their ratio varied considerably. With tuning alone the change ranged from −3.33 to +1.08 dB across tracks.
 
 A separate check sent identical sine waves to both channels at 70, 997 and 5000 Hz at half scale, then at 997 Hz at 98% of full scale. Over the middle two seconds of each four-second tone, the channels stayed identical and combined harmonic power was more than 127 dB below the fundamental. Steady tones tell us little about a limiter on a drum hit.
+
+## Listening check, 29 December 2026
+
+The limiter now looks ahead 8 ms. At 48 kHz the full chain delays both paths by 588 frames (12.25 ms), up from 396. The extra 4 ms lets the gain fall more gradually around a hit. Stage 1 also eases into its strike limit and reduces widening when the room control already widens the mix. A local rise in the low mids no longer triggers a cut if the band is below the reference. Headphone correction still follows dynamics.
+
+This check used a fresh set of passages. Each comparison covered seconds 30–42 of Enter Sandman, Smells Like Teen Spirit, Time Limit, Come As You Are (MTV Unplugged), Parabola, HUMBLE, Veridis Quo and Playing God. The baseline was commit `9412fcf`. Both versions used the defaults and the same files, with CMF Buds Pro 2 at 85% for the headphone runs.
+
+| Median change from matched source, dB | Before | After | CMF before | CMF after |
+| --- | ---: | ---: | ---: | ---: |
+| 25–120 Hz | +0.29 | +0.50 | −0.94 | −0.76 |
+| 120–400 Hz | −0.35 | −0.25 | −2.12 | −2.03 |
+| 400–3500 Hz | −0.10 | −0.11 | +1.19 | +1.12 |
+| 3500–16000 Hz | +0.29 | −0.01 | +1.75 | +1.48 |
+| Short peaks relative to average power | +0.10 | +0.08 | −0.18 | −0.14 |
+| Side relative to mid | +0.53 | +0.09 | +1.74 | +1.06 |
+
+With tuning alone the side-to-mid change ranged from −0.52 to +0.91 dB, previously −0.54 to +1.60. The mix matters. On Time Limit the old stage and room controls added 1.65 dB to this ratio, then CMF added 1.38 dB. On Enter Sandman the same steps changed it by −0.33 and +0.72 dB. The stage narrows the low bass and opens the highs. Even equal EQ on both channels can move the ratio when the sides carry different frequencies from the centre.
+
+With CMF, listen for body on Parabola (−2.10 dB in the low mids) and brightness on Veridis Quo (+2.91 dB above 3.5 kHz). Before matching, the tuned excerpts were 0.26 to 2.40 LU quieter than the decoded source. The player matches against a delayed, levelled reference with limiting. The blind files use the decoder directly for the source and match each passage separately. FFmpeg reported equal loudness within each final pair to 0.1 LU and a maximum true peak of −0.6 dBTP.
+
+### How the limiter changed attacks
+
+A probe recorded both sides of the limiter with CMF active. For each attack it aligned the signals and fitted one gain across both channels over the first 5 ms. The residual measures how much the gain moves within that window. It includes intentional gain changes. It cannot establish audible distortion or identify which instrument made a hit.
+
+| Passage | Attacks | Residual before, dB | Residual after, dB | Largest gain reduction before → after, dB |
+| --- | ---: | ---: | ---: | ---: |
+| Enter Sandman | 59 | −37.47 | −43.30 | 3.22 → 3.44 |
+| Smells Like Teen Spirit | 46 | −50.01 | −55.69 | 2.68 → 2.66 |
+| Time Limit | 48 | −31.83 | −37.50 | 2.47 → 2.26 |
+| Playing God | 33 | −43.85 | −45.02 | 2.04 → 2.78 |
+
+The same attack times were used for both runs. A candidate's mean power over 5 ms had to exceed the 90th percentile of the source's 1 ms power. They were ranked by the rise over the preceding 20 ms, keeping peaks more than 100 ms apart. Residual power is relative to limiter input power across the selected windows.
+
+### Steady tones and processing cost
+
+Repeating the four tone checks through `--compare` exposed a difference from the earlier result. On the baseline build the 70 Hz tone had harmonics at −99.1 dB relative to the fundamental. Running each effect separately traced the change to detail lift as the upper bands fell quiet. Detail now tapers off when a band carries little of the recent signal. The reading fell to −156.6 dB. All four final pairs of channels were identical, with harmonic power at least 156 dB below the fundamental.
+
+A release-mode probe timed Smells Like Teen Spirit on an x86-64 desktop. It decoded the song first, then timed analysis and recipe selection separately. Playback used the first 42 seconds. Values are medians of three runs.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Whole-song analysis | 208 ms | 187 ms |
+| Recipe selection with CMF | 1441 ms | 995 ms |
+| Stereo frame without CMF | 71.5 ns | 56.0 ns |
+| Stereo frame with CMF | 90.5 ns | 74.3 ns |
+
+The dry loudness check now runs just the gain, delay and limiter. When a level changes, only that path needs another pass. Live bypass keeps the effects running for a smooth return to tuning. Analysis reuses its FFT buffers.
+
+One complete render of the 16 pairs took 35.0 seconds before and 20.7 seconds after, including decoding and file writes. Those times depend on system load. Android playback can use a separate FFmpeg equalizer when LADSPA is unavailable. These measurements cover the Rust chain.

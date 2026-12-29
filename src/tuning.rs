@@ -43,7 +43,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {

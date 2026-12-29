@@ -300,8 +300,13 @@ mod tests {
             (*changed.instance.cast::<Instance>()).rate = 44100.;
         }
         changed.controls[NUMBERS - 1] = 0.6;
-        changed.run();
-        assert!((changed.sound[2][470] - 0.03981).abs() < 0.0001);
+        // The first sample at the new rate can land in a later host buffer.
+        let delay = Chain::new(44100., Recipe::PLAIN).latency();
+        let frames = changed.sound[2].len();
+        for _ in 0..=delay / frames {
+            changed.run();
+        }
+        assert!((changed.sound[2][delay % frames] - 0.03981).abs() < 0.0001);
         // One that is chosen does not.
         assert_eq!(Host::new(2.0, [3.0, 0.0, 0.0]).run(), (2.0, 0.0));
     }

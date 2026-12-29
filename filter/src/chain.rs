@@ -396,7 +396,10 @@ impl Delay {
     #[inline(always)]
     fn pass(&mut self, input: Pair) -> Pair {
         let output = std::mem::replace(&mut self.held[self.at], input);
-        self.at = (self.at + 1) % self.held.len();
+        self.at += 1;
+        if self.at == self.held.len() {
+            self.at = 0;
+        }
         output
     }
 }
@@ -609,9 +612,11 @@ impl Rise {
     /// micro-detail. It moves no faster than one hears as loudness: any faster
     /// would sound rough.
     fn gain(&mut self, strike: f64, hit: f64, band: usize, contrast: f64, detail: f64) -> f64 {
-        self.lift = strike
-            .clamp(0.0, STRIKE_MOST[band])
-            .max(self.lift * (-1.0 / STRIKE_LASTS).exp());
+        // Ease into the boost ceiling so the sharpest hits leave room
+        // for the headphone filters before reaching the limiter.
+        let limit = STRIKE_MOST[band];
+        let lift = limit * (strike.max(0.) / limit).tanh();
+        self.lift = lift.max(self.lift * (-1.0 / STRIKE_LASTS).exp());
         let quiet = decibels(self.usual) - decibels(self.lately);
         // What is far below the music is its end, or noise.
         let is_music = ((36.0 - quiet) / 12.0).clamp(0.0, 1.0);
@@ -717,6 +722,7 @@ impl Room {
 
 /// Finds the peaks of the wave between the samples, at four times the rate.
 struct Between {
+    active: usize,
     held: [Pair; Between::REACH],
     shares: [[f64; Between::REACH]; 3],
 }
@@ -737,6 +743,7 @@ impl Between {
             shares.map(|s| s / sum)
         });
         Between {
+            active: 0,
             held: [[0.0; 2]; Self::REACH],
             shares,
         }
@@ -746,10 +753,15 @@ impl Between {
         self.held.copy_within(1.., 0);
         self.held[Self::REACH - 1] = input;
         let mut peak = input[0].abs().max(input[1].abs());
-        // Nothing between the samples goes far above them.
-        if peak < CEILING / 2.0 && self.held.iter().flatten().all(|v| v.abs() < CEILING / 2.0) {
+        // Each phase has absolute weights summing to less than two.
+        // Keep checking until the last large sample has left the FIR.
+        if peak >= CEILING / 2.0 {
+            self.active = Self::REACH;
+        }
+        if self.active == 0 {
             return peak;
         }
+        self.active -= 1;
         for shares in &self.shares {
             let mut wave = [0.0; 2];
             for (pair, share) in self.held.iter().zip(shares) {
@@ -776,14 +788,15 @@ struct Limiter {
     recover_fast: f64,
     recover_slow: f64,
     hold_slow: f64,
-    smooth: VecDeque<f64>,
+    smooth: Vec<f64>,
+    cursor: usize,
     sum: f64,
     window_sum: f64,
     delay: Delay,
 }
 
 impl Limiter {
-    const AHEAD: f64 = 0.004;
+    const AHEAD: f64 = 0.008;
 
     fn new(rate: f64) -> Self {
         let ahead = ((rate * Self::AHEAD) as usize).max(1);
@@ -796,7 +809,8 @@ impl Limiter {
             recover_fast: 1.0 - (-1.0 / (0.035 * rate)).exp(),
             recover_slow: 1.0 - (-1.0 / (0.140 * rate)).exp(),
             hold_slow: 1.0 - (-1.0 / (0.120 * rate)).exp(),
-            smooth: VecDeque::from(vec![1.0; ahead]),
+            smooth: vec![1.0; ahead],
+            cursor: 0,
             sum: ahead as f64,
             window_sum: 0.,
             // A peak between samples is only known once those after it are in.
@@ -806,14 +820,18 @@ impl Limiter {
 
     #[inline(always)]
     fn pass(&mut self, input: Pair) -> Pair {
-        let gain = (CEILING / self.between.peak(input).max(CEILING)).min(1.0);
-        while self.needed.back().is_some_and(|(_, later)| *later >= gain) {
-            self.needed.pop_back();
-        }
-        self.needed.push_back((self.time, gain));
-        let span = (self.smooth.len() + Between::REACH) as u64;
+        let peak = self.between.peak(input);
+        let span = self.delay.held.len() as u64;
         while self.needed.front().is_some_and(|(when, _)| when + span < self.time) {
             self.needed.pop_front();
+        }
+        // Unity is implicit when no peak in the lookahead needs limiting.
+        if peak > CEILING {
+            let gain = CEILING / peak;
+            while self.needed.back().is_some_and(|(_, later)| *later >= gain) {
+                self.needed.pop_back();
+            }
+            self.needed.push_back((self.time, gain));
         }
         self.time += 1;
         let least = self.needed.front().map_or(1.0, |(_, gain)| *gain);
@@ -824,11 +842,12 @@ impl Limiter {
             self.slow += (1.0 - self.slow) * self.recover_slow;
         }
         let target = self.fast.min(self.slow);
-        self.smooth.push_back(target);
-        self.sum += target - self.smooth.pop_front().unwrap_or(1.0);
+        self.sum += target - std::mem::replace(&mut self.smooth[self.cursor], target);
+        self.cursor += 1;
         // Each complete window replaces the running difference, bounding roundoff.
         self.window_sum += target;
-        if self.time.is_multiple_of(self.smooth.len() as u64) {
+        if self.cursor == self.smooth.len() {
+            self.cursor = 0;
             self.sum = std::mem::take(&mut self.window_sum);
         }
         let gain = (self.sum / self.smooth.len() as f64).min(1.0);
@@ -853,6 +872,28 @@ impl Glide {
         }
         self.now += (self.goal - self.now) * (4.0 / length).min(1.0);
         true
+    }
+}
+
+/// Fixed dry reference for matching loudness. Live bypass still runs the
+/// wet path so that switching back never starts with cold filters.
+pub struct DryReference {
+    gain: f64,
+    delay: Delay,
+    limiter: Limiter,
+}
+
+impl DryReference {
+    pub fn new(rate: f64, level: f32) -> Self {
+        Self {
+            gain: factor(level.into()),
+            delay: Delay::new(Chain::millisecond(rate) * Chain::AHEAD),
+            limiter: Limiter::new(rate),
+        }
+    }
+
+    pub fn pass(&mut self, input: Pair) -> Pair {
+        self.limiter.pass(self.delay.pass(input.map(|v| v * self.gain)))
     }
 }
 
@@ -896,8 +937,12 @@ impl Chain {
     /// Milliseconds the sound waits, so that a lift is there when its strike is.
     const AHEAD: usize = 4;
 
+    fn millisecond(rate: f64) -> usize {
+        ((rate / 1000.0).round() as usize).max(1)
+    }
+
     pub fn new(rate: f64, recipe: Recipe) -> Self {
-        let millisecond = ((rate / 1000.0).round() as usize).max(1);
+        let millisecond = Self::millisecond(rate);
         let ahead = millisecond * Self::AHEAD;
         let mut chain = Chain {
             rate,
@@ -1018,7 +1063,12 @@ impl Chain {
         let second = a.min(b).max(a.max(b).min(c));
         let hit = ((second - STRIKE_FROM) / 2.8).clamp(0.0, 1.0);
         let pulse = ((second - CONTRAST_FROM) / 2.4).clamp(0.0, 1.0);
+        let total: f64 = self.rises.iter().map(|rise| rise.lately).sum();
         for band in 0..3 {
+            // A bass note can leave a brief trace in the upper detectors.
+            // As it decays, lifting that empty band modulates the note.
+            let share = self.rises[band].lately / total.max(1e-12);
+            let detail = detail * ((decibels(share) + 36.) / 12.).clamp(0., 1.);
             let gain = factor(self.rises[band].gain(strike * hit * rises[band], pulse, band, contrast, detail));
             let (now, step) = &mut self.gains[band];
             *step = (gain - *now) / self.millisecond as f64;
@@ -1168,6 +1218,48 @@ mod tests {
     }
 
     #[test]
+    fn dry_reference_matches_live_bypass_through_limiting_and_release() {
+        for rate in [44100., RATE, 96000.] {
+            let recipe = Recipe {
+                mix: 0.,
+                bare_level: 3.,
+                ..all()
+            };
+            let mut reference = DryReference::new(rate, recipe.bare_level);
+            let mut live = Chain::new(rate, recipe);
+            for i in 0..24000 {
+                let v = (i as f64 * 0.8).sin() * if i % 6000 < 200 { 1. } else { 0.1 };
+                let pair = [v, -v * 0.5];
+                assert_eq!(reference.pass(pair), live.pass(pair));
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_interpolation_cannot_cross_the_ceiling() {
+        for phase in Between::new().shares {
+            assert!(phase.iter().map(|v| v.abs()).sum::<f64>() < 2.);
+        }
+    }
+
+    #[test]
+    fn limiter_spreads_a_drum_attack_across_the_lookahead() {
+        let mut limiter = Limiter::new(RATE);
+        let mut previous = 1.;
+        let mut steepest = 0_f64;
+        // The quiet channel carries the linked gain without the hit.
+        for i in 0..2000 {
+            let hit = if i == 1000 { CEILING * 2. } else { 0. };
+            let gain = limiter.pass([hit, 0.1])[1] / 0.1;
+            if i >= 1000 {
+                steepest = steepest.max(previous - gain);
+            }
+            previous = gain;
+        }
+        assert!(steepest <= 0.5 / (0.008 * RATE) + 1e-10, "{steepest}");
+    }
+
+    #[test]
     fn limiter_rebases_after_a_window() {
         let mut l = Limiter::new(RATE);
         l.sum -= 1e-8;
@@ -1219,11 +1311,25 @@ mod tests {
                 .map(|(a, b)| a + b)
                 .collect();
             let out: Vec<f64> = song.iter().map(|v| chain.pass([*v, -v])[1]).collect();
-            let late = 2 * 192 + Between::REACH;
+            let late = chain.latency();
             for (now, before) in out[late..].iter().zip(&song) {
                 assert!((now + before).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn detail_does_not_modulate_a_steady_bass_note() {
+        let mut chain = Chain::new(
+            RATE,
+            Recipe {
+                detail: 0.22,
+                ..Recipe::PLAIN
+            },
+        );
+        let out: Vec<_> = tone(70., 0.5, 4.).map(|v| chain.pass([v, v])[0]).collect();
+        let (size, rest) = found(&out[48_000..144_000], 70.);
+        assert!(rest / size < 1e-6, "{}", rest / size);
     }
 
     #[test]

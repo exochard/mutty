@@ -6,7 +6,7 @@ use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 
-use mutty_filter::chain::{CENTRES, Chain, Filter, Memory, Pair, Recipe, decibels};
+use mutty_filter::chain::{CENTRES, Chain, DryReference, Filter, Memory, Pair, Recipe, decibels};
 
 use super::headphones::Headphones;
 
@@ -25,7 +25,7 @@ const LOUDNESS: f64 = -14.0;
 const PRESSED: f64 = 3.0;
 /// Limiter cleanliness ceilings for the treated output: at most ~2.5 dB shave
 /// on sustained 99.9th-percentile 1 ms peaks and ~5.5 dB on isolated single
-/// true peaks (which the 4 ms lookahead limiter catches transparently).
+/// peaks. The limiter also checks peaks between samples.
 const MAX_SHAVE_999: f64 = 2.5;
 const MAX_SHAVE_PEAK: f64 = 5.5;
 
@@ -202,28 +202,33 @@ pub struct Measure {
     peak: f64,
     parts: Parts,
     fft: Arc<dyn RealToComplex<f64>>,
+    wave: Vec<f64>,
+    spectra: [Vec<Complex<f64>>; 2],
+    scratch: Vec<Complex<f64>>,
     shape: Vec<f64>,
     held: Vec<Pair>,
     /// The power of left, right, middle and sides at every frequency, for
     /// non-silent frames and for all frames (fallback for ultra-quiet tracks).
     powers: Vec<[f64; 4]>,
-    gated_frames: usize,
-    all_powers: Vec<[f64; 4]>,
+    has_music: bool,
 }
 
 impl Measure {
     pub fn new() -> Self {
         let turn = std::f64::consts::TAU / WINDOW as f64;
+        let fft = RealFftPlanner::new().plan_fft_forward(WINDOW);
         Measure {
             loudness: Loudness::new(),
             peak: 0.0,
             parts: Parts::new(),
-            fft: RealFftPlanner::new().plan_fft_forward(WINDOW),
+            wave: fft.make_input_vec(),
+            spectra: std::array::from_fn(|_| fft.make_output_vec()),
+            scratch: fft.make_scratch_vec(),
+            fft,
             shape: (0..WINDOW).map(|i| 0.5 - 0.5 * (i as f64 * turn).cos()).collect(),
             held: Vec::with_capacity(WINDOW),
             powers: vec![[0.0; 4]; WINDOW / 2 + 1],
-            gated_frames: 0,
-            all_powers: vec![[0.0; 4]; WINDOW / 2 + 1],
+            has_music: false,
         }
     }
 
@@ -242,47 +247,34 @@ impl Measure {
     fn weigh(&mut self) {
         let energy: f64 = self.held.iter().map(|[l, r]| l * l + r * r).sum::<f64>() / (2 * WINDOW) as f64;
         let is_music = energy >= GATE;
-        let spectrum = |side: usize| {
-            let mut wave: Vec<f64> = self
-                .held
-                .iter()
-                .zip(&self.shape)
-                .map(|(s, shape)| s[side] * shape)
-                .collect();
-            let mut spectrum = self.fft.make_output_vec();
-            // The lengths are those the plan was made for.
-            let _ = self.fft.process(&mut wave, &mut spectrum);
-            spectrum
-        };
-        let (left, right): (Vec<Complex<f64>>, _) = (spectrum(0), spectrum(1));
-        if is_music {
-            self.gated_frames += 1;
+        // Until the first audible frame the same accumulator serves as
+        // the fallback for very quiet recordings.
+        if is_music && !self.has_music {
+            self.powers.fill([0.; 4]);
+            self.has_music = true;
+        } else if !is_music && self.has_music {
+            return;
         }
-        for (((sum, all), l), r) in self.powers.iter_mut().zip(&mut self.all_powers).zip(left).zip(right) {
-            let found = [
-                l.norm_sqr(),
-                r.norm_sqr(),
-                (l + r).norm_sqr() / 2.0,
-                (l - r).norm_sqr() / 2.0,
-            ];
-            for (all_p, power) in all.iter_mut().zip(found) {
-                *all_p += power;
+        for (side, spectrum) in self.spectra.iter_mut().enumerate() {
+            for ((v, pair), shape) in self.wave.iter_mut().zip(&self.held).zip(&self.shape) {
+                *v = pair[side] * shape;
             }
-            if is_music {
-                for (sum_p, power) in sum.iter_mut().zip(found) {
-                    *sum_p += power;
-                }
-            }
+            self.fft
+                .process_with_scratch(&mut self.wave, spectrum, &mut self.scratch)
+                .expect("buffers sized by the FFT plan");
+        }
+        let [left, right] = &self.spectra;
+        for ((sum, &l), &r) in self.powers.iter_mut().zip(left).zip(right) {
+            sum[0] += l.norm_sqr();
+            sum[1] += r.norm_sqr();
+            sum[2] += (l + r).norm_sqr() / 2.;
+            sum[3] += (l - r).norm_sqr() / 2.;
         }
     }
 
     /// The bins between two frequencies.
     fn between(&self, low: f64, high: f64) -> &[[f64; 4]] {
-        let powers = if self.gated_frames > 0 {
-            &self.powers
-        } else {
-            &self.all_powers
-        };
+        let powers = &self.powers;
         let bin = bin_index;
         let from = bin(low).min(powers.len() - 1);
         &powers[from..bin(high).clamp(from + 1, powers.len())]
@@ -376,7 +368,9 @@ impl Measure {
         // already ultra-wide mixes so stereo space opens naturally without hollowing.
         let stereo_present = ((width + 26.0) / 10.0).clamp(0.0, 1.0);
         let not_too_wide = ((-1.5 - width) / 6.0).clamp(0.45, 1.0);
-        let stage = 1.0 * stereo_present * not_too_wide * strength;
+        // The room widener already lifts the upper side signal. Share
+        // the opening between it and the stage instead of stacking both.
+        let stage = 0.5 * stereo_present * not_too_wide * (1. - room.max(0.)) * strength;
 
         // Open tracks get crisp positive transient punch (`strike`); dense/hot
         // masters combine gentle strike with peak-safe sustain breathing (`contrast`).
@@ -448,12 +442,12 @@ impl Measure {
         let peak_db = |p: f64| decibels(p * p);
         let treated = whole + treated_open - bare_open - QUIET;
         let treated_pk = peak_db(treated_peak) - QUIET;
-        ms_peaks.sort_by(f64::total_cmp);
+
         let treated_p999 = if ms_peaks.is_empty() {
             treated_pk
         } else {
             let idx = ((ms_peaks.len() - 1) as f64 * 0.999) as usize;
-            peak_db(ms_peaks[idx]) - QUIET
+            peak_db(*ms_peaks.select_nth_unstable_by(idx, f64::total_cmp).1) - QUIET
         };
 
         // Bring quiet songs up toward -14 LUFS (respecting raw peak room), keep
@@ -470,22 +464,36 @@ impl Measure {
         // both treated and bare through the real limiter and trim any residual
         // loudness mismatch without driving further into the limiter.
         let mut best = (f64::INFINITY, level, bare_level);
+        let mut at = None;
+        let mut ab = None;
         loop {
-            let candidate = Recipe {
-                level: level as f32,
-                bare_level: bare_level as f32,
-                ..recipe
-            };
-            let [mut treated, mut bare] = [1., 0.].map(|mix| Chain::new(RATE as f64, Recipe { mix, ..candidate }));
-            let [mut lt, mut lb] = [Loudness::new(), Loudness::new()];
-            for sound in self.parts.iter() {
-                lt.hear(treated.pass(sound));
-                lb.hear(bare.pass(sound));
+            // Each correction changes only the louder path.
+            if at.is_none() {
+                let mut treated = Chain::new(
+                    RATE as f64,
+                    Recipe {
+                        level: level as f32,
+                        ..recipe
+                    },
+                );
+                let mut meter = Loudness::new();
+                for sound in self.parts.iter() {
+                    meter.hear(treated.pass(sound));
+                }
+                at = meter.total();
             }
-            let (Some(at), Some(ab)) = (lt.total(), lb.total()) else {
+            if ab.is_none() {
+                let mut bare = DryReference::new(RATE as f64, bare_level as f32);
+                let mut meter = Loudness::new();
+                for sound in self.parts.iter() {
+                    meter.hear(bare.pass(sound));
+                }
+                ab = meter.total();
+            }
+            let (Some(wet), Some(dry)) = (at, ab) else {
                 break;
             };
-            let diff = ab - at;
+            let diff = dry - wet;
             if diff.abs() >= best.0 {
                 (level, bare_level) = (best.1, best.2);
                 break;
@@ -494,8 +502,13 @@ impl Measure {
                 break;
             }
             best = (diff.abs(), level, bare_level);
-            bare_level -= diff.max(0.);
-            level += diff.min(0.);
+            if diff > 0. {
+                bare_level -= diff;
+                ab = None;
+            } else {
+                level += diff;
+                at = None;
+            }
         }
 
         Recipe {
@@ -550,14 +563,14 @@ fn contour(at: f64, off: f64, residual: f64, headroom: f64, energy: f64, bass_en
     let deficit = (-off).max(0.);
     let bass = (0.95 + (0.58 * deficit).min(4.2)) * bass_energy * headroom;
     let body = ((deficit - 2.).max(0.) * 0.38).min(2.) * lift
-        - ((residual - 1.4).max(0.) * 0.45)
+        - ((residual - 1.4).max(0.) * 0.45 * smooth(off / 3.))
             .min(1.6)
             .max(((off - 4.).max(0.) * 0.35).min(1.5));
     let mid = (((-residual - 0.5).max(0.) * 0.45 + (deficit - 1.5).max(0.) * 0.35).min(3.)) * lift
         - ((residual - 2.8).max(0.) * 0.35).min(1.2) * smooth((off - 4.) / 2.);
-    let high = (0.25 + deficit * 0.4).min(3.8) * lift
+    let high = (0.25 + deficit * 0.25).min(3.8) * lift
         - ((residual - 3.2).max(0.) * 0.35 + (off - 6.5).max(0.) * 0.25).min(1.5);
-    let air = (0.45 + deficit * 0.35).min(4.5) * lift - ((off - 7.).max(0.) * 0.30).min(1.4);
+    let air = (0.45 + deficit * 0.22).min(4.5) * lift - ((off - 7.).max(0.) * 0.30).min(1.4);
     let low = blend(bass, body, 155.);
     blend(blend(blend(low, mid, 420.), high, 3800.), air, 8000.)
 }
@@ -687,9 +700,32 @@ mod tests {
     }
 
     #[test]
+    fn quiet_frames_count_only_if_the_whole_recording_is_quiet() {
+        let mut m = Measure::new();
+        m.held.resize(WINDOW, [0.001, 0.]);
+        m.weigh();
+        assert!(m.powers[0][0] > 0.);
+        m.held.fill([0., 0.1]);
+        m.weigh();
+        assert_eq!(m.powers[0][0], 0.);
+        assert!(m.powers[0][1] > 0.);
+        let music = m.powers.clone();
+        m.held.fill([0.001, 0.]);
+        m.weigh();
+        assert_eq!(m.powers, music);
+    }
+
+    #[test]
+    fn a_local_rise_in_thin_low_mids_does_not_call_for_a_cut() {
+        let body = |off| contour(260., off, 4., 1., 1., 1.);
+        assert!(body(-1.) >= 0.);
+        assert!(body(5.) < 0.);
+    }
+
+    #[test]
     fn reference_bins_have_no_bias_and_only_subtle_warmth() {
         let mut m = Measure::new();
-        for (i, bin) in m.all_powers.iter_mut().enumerate().skip(1) {
+        for (i, bin) in m.powers.iter_mut().enumerate().skip(1) {
             bin[0] = factor(reference(i as f64 * RATE as f64 / WINDOW as f64)).powi(2);
         }
         let curve = m.curve(&even());
@@ -988,6 +1024,9 @@ mod tests {
             ..even()
         });
         assert_eq!(no_hp.tone, with_hp.tone);
+        assert_eq!(no_hp.stage, with_hp.stage);
+        assert_eq!(no_hp.strike, with_hp.strike);
+        assert_eq!(no_hp.unmask, with_hp.unmask);
         assert_ne!(with_hp.hp_tone, [0.0; CENTRES.len()]);
         assert_eq!(no_hp.hp_tone, [0.0; CENTRES.len()]);
     }
