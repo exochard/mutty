@@ -332,10 +332,10 @@ fn a_folder_is_listed_played_and_left() {
     let says = |row: &str, words: &[&str]| assert!(words.iter().all(|w| row.contains(w)), "{words:?} in\n{text}");
     says(rows[0], &["Mina", "2 songs", "0:02"]);
     says(rows[3], &["length", "kbps"]);
-    says(rows[4], &[" 1    0:01     Harbour"]);
+    says(rows[4], &[" 1    0:01       Harbour"]);
     let rest: Vec<&&str> = rows.iter().skip_while(|l| !l.contains("  Fields")).collect();
     says(rest[1], &["Otto", "2 songs", "1:01"]);
-    says(rest[6], &[" 2    1:00     Long[31m Way"]);
+    says(rest[6], &[" 2    1:00       Long[31m Way"]);
     t.keys("G\r");
     t.see("4/4");
     t.see("0:01 / 1:00");
@@ -1097,7 +1097,7 @@ fn what_is_added_comes_next_and_can_be_taken_back() {
     t.see("Orchard plays next");
     let text = comes(&t, &["+1 Orchard Otto 0:01", "+2 Harbour", "+3 Lantern"]);
     // The record shows it too.
-    assert!(text.contains(" 1    0:01  +1 Orchard"), "{text}");
+    assert!(text.contains(" 1    0:01    +1 Orchard"), "{text}");
     // They stay when something else is played, before the rest of that list.
     t.keys("g\r");
     t.see("1/6");
@@ -1438,7 +1438,7 @@ fn marked_songs_go_together() {
     t.see("Orchard");
     t.keys("vjv");
     let text = t.see("2 songs marked  0:02");
-    assert!(text.contains(" 1    0:01   ● Orchard"), "{text}");
+    assert!(text.contains(" 1    0:01     ● Orchard"), "{text}");
     t.keys("a");
     t.see("2 songs added, +1");
     t.until("no marks", |text| !text.contains('●'));
@@ -1768,7 +1768,7 @@ fn standing_in_a_folder_opens_it_however_deep_its_songs_are() {
     fs::create_dir_all(&album).unwrap();
     fs::copy(music().join("1.mp3"), album.join("1.mp3")).unwrap();
     let mut t = Term::run(home, Command::new(BIN));
-    t.see("0:01     Harbour");
+    t.see("0:01       Harbour");
     t.keys("h");
     t.see("  standing-");
 }
@@ -2502,13 +2502,13 @@ fn volume_and_choices_stay_across_songs_and_restarts() {
 fn the_index_opens_beside_the_records_and_can_be_put_away() {
     let mut t = Term::start("index", &[music()]);
     t.see("Orchard");
-    let (alone, _) = t.find("0:01     Harbour");
+    let (alone, _) = t.find("0:01       Harbour");
     // It is a drawer in a window of this size: there while the cursor is in it.
     t.keys("h");
     let text = t.see("Places");
     let is_place = |line: &str| line.contains("  music ") && line.contains("   4 ");
     assert!(text.lines().any(is_place) && text.contains("1 / 2"), "{text}");
-    assert!(t.find("0:01     Harbour").0 > alone);
+    assert!(t.find("0:01       Harbour").0 > alone);
     t.keys("j");
     t.see("2 / 2");
     // It says how many songs of a record were added, not which.
@@ -2986,6 +2986,20 @@ fn collections_survive_restart_and_keep_replays_separate() {
 }
 
 #[test]
+fn favorites_have_a_cell_beside_every_status() {
+    let mut t = Term::start("heart-status", &[music()]);
+    t.see("Orchard");
+    t.keys("G*\r");
+    t.see("♥   ▶ Long");
+    t.keys("g*a");
+    t.see("♥  +1 Harbour");
+    t.keys("*");
+    t.see("♥     Lantern");
+    t.keys("j*v");
+    t.see("♥   ● Orchard");
+}
+
+#[test]
 fn favorites_follow_folders_out_of_the_library_and_back_in() {
     let dir = home("favorite-folders");
     // Keep the terminal's working directory out of the sources under test.
@@ -3004,7 +3018,7 @@ fn favorites_follow_folders_out_of_the_library_and_back_in() {
     t.keys("g*F");
     t.see("Favorites");
     t.see("1 song");
-    t.see("❤");
+    t.see("♥");
     folders(&other);
     t.see("No favorites yet");
     folders(&lib);

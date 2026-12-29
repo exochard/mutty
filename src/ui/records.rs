@@ -435,13 +435,23 @@ impl Record<'_> {
                         true => self.app.sign().to_string(),
                         false => note.clone().unwrap_or_default(),
                     };
-                    match self.app.browser.listening.favorite(&song.path) {
-                        // There are three cells for both.
-                        true if width(&next) > 2 => {
-                            format!("{}{}", self.app.settings.symbols.favorite, next.trim_start_matches('+'))
+                    if self.app.browser.listening.favorite(&song.path) {
+                        let heart = &self.app.settings.symbols.favorite;
+                        let status = width(&next);
+                        // Custom layouts can give the mark fewer cells than
+                        // the default. Keep the two symbols a cell apart.
+                        let room = usize::from(column.width);
+                        if status == 0 {
+                            format!("{heart}{:space$}", "", space = room.saturating_sub(width(heart)))
+                        } else if width(heart) + status < room {
+                            format!("{heart}{:space$}{next}", "", space = room - width(heart) - status)
+                        } else if width(heart) + 1 < room && next.starts_with('+') {
+                            format!("{heart} +")
+                        } else {
+                            next
                         }
-                        true => format!("{}{next}", self.app.settings.symbols.favorite),
-                        false => next,
+                    } else {
+                        next
                     }
                 }
                 Field::No if self.playlist.is_some() => (at - self.songs.start + 1).to_string(),

@@ -426,7 +426,7 @@ title = "Records"
 
 [pane.records]
 title = "Library"
-columns = "no:2 time:7 mark:3 title:1fr size:6 kbps:9"
+columns = "no:2 time:7 mark:5 title:1fr size:6 kbps:9"
 found = "title:9fr artist:5fr album:6fr time:9"
 sleeve = 20
 name = 1
@@ -470,7 +470,7 @@ columns = "title:3fr artist:2fr"
 playing = "▶"
 paused = "⏸"
 marked = "●"
-favorite = "❤"
+favorite = "♥"
 record = "■"
 line = "━"
 shuffle = "shuffle"

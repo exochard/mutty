@@ -348,7 +348,7 @@ impl Canvas<'_, '_> {
         let room = pane.outer(Margin::new(1, 1));
         // At the left edge its line is that of the pane.
         let x = if x <= pane.x + 1 { room.x } else { x };
-        let area = Rect::new(x, y, room.right() - x, height).intersection(room);
+        let area = Rect::new(x, y, room.right().saturating_sub(x), height).intersection(room);
         let inner = area.inner(Margin::new(1, 1));
         let line = self.colors.frame();
         let buffer = self.f.buffer_mut();

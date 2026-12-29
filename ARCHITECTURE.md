@@ -11,11 +11,13 @@ mutty is one process. libmpv decodes and plays inside it, and ratatui draws the 
 | `playlist` | a snapshot of the queue, written as a new M3U8 file | `Saved` |
 | `verify` | release lookups and track matching for the selected albums | `Verified` after each album |
 | `lyrics` | local lyrics, the cache and the LRCLIB retry deadline | `Lyrics` |
+| `cache`, `resume` | pending tuning and padding snapshots, periodic playback saves | nothing, shutdown waits for writes |
+| `phone-cleanup` | stopping the helper and joining audio threads after disconnect | nothing |
 | `phone-watch`, `phone-start`, `phone-meta` | ADB discovery, stream setup and the current media session | `Phone` |
 | `phone-music`, `phone-file` | MediaStore queries, ADB sync reads and embedded covers | `Phone` with the connection that requested the work |
 | `phone-scrcpy`, `phone-pcm` | the helper connection and audio socket | audio to mpv through a pipe, levels to the waveform |
 | `input` | crossterm's reader | keys, clicks, pastes, sizes |
-| `scan` (`library.rs`) | the walk through the music folders; reads tags and covers on all processors. Changes to files come before it (`files.rs`) | `Filed`, `Scanned` |
+| `scan` (`library.rs`) | the walk through the music folders; reads tags and covers on all processors. Changes to files come before it (`files.rs`) | `Filed`, `Scanned`, `CachedVerdicts` |
 | `covers` (`gallery.rs`) | the covers on screen: decoding them and making them dots; half as many as there are processors | `Ready`, when more are; `Cover`, for a song the scan has not come to |
 | `analysis` (`analysis.rs`) | a second, silent mpv core for one song | nothing; the drawing reads what has been heard so far |
 | `notes` (`notes.rs`) | the same for the notes of the song that plays, and then of the next one | `Ready`, when all are found |
@@ -41,17 +43,17 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - `focus.rs` identifies the target inside the current pane. Key input, menus and help use the same bindings, with the target's overrides applied to the global keys. Directional moves follow the rectangles of visible panes. List navigation can also open a drawer. Cancelling search restores the original view and focus.
 - `playlist.rs` maps each M3U entry to its source line. A new queue export claims a free filename. Edits use the file worker, which checks the previous contents before replacing a playlist. Undo checks the edited contents before restoring the original bytes.
 - `verify.rs` looks up album releases and matches tracks. The shell and the player use the same matcher and cache.
-- `lyrics.rs` reads sidecars and fetches missing lyrics. `ui/lyrics.rs` follows the playback clock unless the listener has selected a line.
+- `lyrics.rs` reads sidecars and embedded lyrics, then fetches missing lyrics. `ui/lyrics.rs` follows the playback clock unless the listener has selected a line.
 - `phone/adb.rs` speaks to the local ADB server. `phone/live.rs` owns the temporary helper and the PCM stream. `phone/songs.rs` joins MediaStore columns by numeric ID. Remote paths travel only in sync requests. A phone song in the library has a URI scoped to the connection.
 - `phone/copy.rs` holds the current and upcoming copies in unnamed files. `mpv/stream.rs` gives each decoder a reader with its own offset. A read ahead of the writer waits for data, cancellation or failure. Pulling the cable wakes blocked readers and leaves completed files readable.
-- `edges.rs` measures padding at joins between tracks. `ui/tuning.rs` draws the current tone curve.
+- `edges.rs` checks local MP3s without gapless headers for padding at joins between numbered neighbours. `ui/tuning.rs` draws the current tone curve.
 - `tuning/compare.rs` renders blind comparisons offline. It aligns the processed audio using the filter chain's delay and matches the loudness of the two excerpts before publishing the directory.
 - `ui.rs`: the drawing of a whole screen and its colours. Every pane draws with `ui/canvas.rs`, which cuts, writes large, lays sleeves and notes what a click would mean. `ui/letters.rs` has the large letters, `ui/lines.rs` the lines between the panes. `ui/stage.rs` has the title and the wave, `ui/about.rs` the facts of the song that plays, `ui/notes.rs` the notes that move past, `ui/index.rs` the places and records, `ui/records.rs` the records with their songs and what a search finds, `ui/next.rs` the queue, `ui/menu.rs` the menu, `ui/form.rs` the names that are edited, `ui/commands.rs` the commands while one is typed, `ui/table.rs` the columns of songs, `ui/help.rs` the page of keys.
 - `mpv.rs`: the libmpv FFI. `engine.rs`: options and typed events over it.
 - `desktop.rs`: MPRIS, for media keys and panels. The main loop hands it a copy of what plays when something in it is new; what others ask for comes back as a `Wish`.
 - `analysis.rs`: how loud a song is, 30 times a second. `notes.rs`: which notes it is made of, found only while they show.
 - `tuning.rs`: whether songs are tuned, the recipes found so far, and the filter as mpv takes it. `tuning/measure.rs`: what a song measures, its Stage 1 musical refinement and Stage 2 headphone calibration curves, and closed-loop equal-loudness levels. `tuning/headphones.rs`: built-in and AutoEq headphone profiles.
-- `filter/`: a crate of its own. `chain.rs` is what happens to the samples, `lib.rs` makes a LADSPA filter of it. `build.rs` compiles it once more as a library, which the program carries inside and gives to mpv as a file in memory.
+- `filter/`: a crate of its own. `chain.rs` is what happens to the samples, `lib.rs` makes a LADSPA filter of it. `build.rs` compiles it once more as a library, which the program carries inside and gives to mpv as a file in memory. A live change publishes one complete recipe to the library. An mpv command carries its serial number so the filter can pick up the matching recipe at a buffer boundary.
 - `term.rs`: terminal modes, the window background, Ctrl-Z, and giving the terminal back.
 - `text.rs`: cleaning, measuring and cutting text; clock times.
 
@@ -65,7 +67,7 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - Added songs follow the song that plays without a gap in `Queue`, whatever else changes: every change takes them out, does its work and puts them back. Undo goes back to such a copy. Where the change had started a song, the one it cut off goes on, or the music stops if there was none. Otherwise the song that plays goes on, what has been heard since the change does not come again, and all else still does.
 - `Playback::waits` is a song that is on without its file being open: one from the last time, or one that could not be heard because its disk or the audio output is away. It has a second to go on from and counts as paused, so ask `is_on` where a song is shown or sought, and `is_playing` where mpv has to have it.
 - When songs fail one after the other until nothing is left, the queue goes back to the first of them. `App::away` holds the folders a scan could not read, so that this does not take a try for every song. The first one that plays again has them read anew.
-- Only `files.rs` changes music files, on the `scan` thread and one after the other, so that no scan sees half of it. lofty only reads: it knows tags by their meaning and would lose what it does not know. `tags.rs` swaps single items and keeps every other byte, and it refuses a file that it cannot take apart completely. The new file is made in memory, read again and compared, written beside the old one and then renamed over it, unless another program has the old one open to write. Making a `Change` returns the one that takes it back, which is kept with the queue from before it. An undo that fails twice is dropped, so that the changes before it can still be undone. Quitting waits for changes that have begun.
+- Only `files.rs` changes music files, on the `scan` thread and one after the other, so that no scan sees half of it. lofty only reads: it knows tags by their meaning and would lose what it does not know. `tags.rs` swaps single items and keeps every other byte, and it refuses a file that it cannot take apart completely. The writer checks the replacement tags and writes them alongside the original audio bytes to a neighbouring file. It checks for open writers once per batch and verifies each file before replacement. Making a `Change` returns the one that takes it back, which is kept with the queue from before it. An undo that fails twice is dropped, so that the changes before it can still be undone. Quitting waits for changes that have begun.
 - mpv owns the clock. Between readings `Playback::position` counts on by itself and is set right once a second.
 - Text from tags and file names goes through `text::clean` when it is read, so nothing in a title can reach the terminal as an order.
 - The columns of a list depend on the room there is and never on what stands in them, so their edges keep still while one browses. Every text on screen belongs to such an edge.
@@ -82,6 +84,6 @@ Workers report through one channel. The main loop draws, waits for a message or 
 - A recipe holds for a file of one size and for one taste. A song that cannot be heard is kept as such until its disk is back, or it would be tried without end. `VERSION` in `tuning.rs` goes up whenever songs would get other recipes.
 - The scan stays on the disk of the folder it was given. It skips hidden folders and links. The cache holds whether a disk began at that folder: if so, and it is empty and on the disk of its parent now, the disk is away and its songs stay known. Any other empty folder has no songs.
 - Settings are data and start no programs. A file with a mistake changes nothing, and the message names the setting or the line.
-- `unsafe` is in `filter/src/lib.rs`, in `mpv.rs`, in `term.rs`, around the pipe in `analysis.rs`, and in `files.rs` for the clock.
+- `unsafe` is in `filter/src/lib.rs`, in `tuning.rs` for the shared library, in `mpv.rs`, in `mpv/stream.rs`, in `term.rs`, around the pipe in `analysis.rs`, and in `files.rs` for the clock.
 - Reading a damaged file may panic inside a library. `term::contain` keeps that to the song or cover it concerns; any other panic ends the program.
 - Whatever ends the program, `term::leave` runs once: on return, on a signal and in the panic hook, before the message is printed.

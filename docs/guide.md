@@ -66,7 +66,7 @@ Added songs play after the current one, in the order added, and stay queued when
 
 ### Library
 
-`*` gives a song, a record or your marked songs a heart and lists them under Favorites; press it again to take the heart back. `:favorites`, `:history`, `:recent` and `:added` are also listed under Places. History shows every play, Recent shows each song once, and Added is newest first. They remember local files while their folders are away.
+`*` gives a song, a record or your marked songs a heart and lists them under Favorites; press it again to take the heart back. `:favorites`, `:history`, `:recent` and `:added` are also listed under Places. History shows every play, Recent shows each song once, and Added is newest first. They remember local files while their folders are away. [See how the heart sits beside the play and queue indicators](favorites.png).
 
 ### Playlists
 
@@ -85,7 +85,7 @@ Open an M3U or M3U8 file from the shell, pick it under Playlists, or type `:pl L
 
 ### Lyrics
 
-Press `L`. For `song.flac`, mutty reads `song.lrc` beside it. With no local file or cached result, it sends the title, artist, album and duration (when known) to LRCLIB. Lyrics are off by default, and `:lyrics reload` skips the cache.
+Press `L`. For `song.flac`, mutty looks for `song.lrc` beside it, then checks the song’s embedded lyrics. With no local file or cached result, it sends the title, artist, album and duration (when known) to LRCLIB. Lyrics are off by default, and `:lyrics reload` skips the cache.
 
 `j` and `k` pick a line, `Enter` jumps there and `Esc` follows playback again. [See synced sample lyrics](lyrics.webp).
 
@@ -136,7 +136,9 @@ Set `ANDROID_ADB_SERVER_PORT=0` to disable phone discovery.
 
 Press `S` to switch tuning on. mutty measures each song in the background and adjusts tonal balance, drum attack and stereo space. Quiet recordings get more volume boost than loud ones. Press `c` to hear the original at matched loudness.
 
-Under `[tuning]`, set `strength`, or `bass` and `treble` in decibels. For headphone correction, set `headphones` to `"cmf-buds-pro-2"` or to an AutoEq `ParametricEQ.txt` or `GraphicEQ.txt` file.
+Under `[tuning]`, set `strength`, or `bass` and `treble` in decibels. For headphone correction, set `headphones` to `"cmf-buds-pro-2"` or to an AutoEq `ParametricEQ.txt` or `GraphicEQ.txt` file. Parametric profiles can have up to 14 active filters.
+
+Use `:headphones cmf-buds-pro-2` to switch while listening or `:headphones off` to turn correction off. With resume enabled, mutty remembers your choice in the library until you change `headphones` in the settings file.
 
 To test by ear, `mutty --compare 30..42 song.flac trial` writes the same twelve seconds twice, `A.wav` and `B.wav`, one of them tuned. Play them with tuning off, then open `key.txt`. See the [listening notes and measurements](listening.md).
 
@@ -177,7 +179,7 @@ The built-in screens are drawn the same way. Each part has settings of its own, 
 text = "4x ^{title}^"              # in the colour of the cover
 
 [pane.records]
-columns = "mark:3 title:1fr date:14 time:9"
+columns = "mark:5 title:1fr date:14 time:9"
 sleeve = 12
 
 [keys]
