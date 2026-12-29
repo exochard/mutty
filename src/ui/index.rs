@@ -26,7 +26,186 @@ enum Row {
     Blank,
 }
 
-pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
+pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i32, free: bool) -> i32 {
+    if app.settings.touch.is_on() {
+        return draw_touch(c, app, style, area, scroll, free);
+    }
+    draw_desktop(c, app, style, area);
+    0
+}
+
+enum TouchItem {
+    Place(usize),
+    Phone,
+    Rule { title: String, count: String, active: bool },
+    Blank,
+    Owner(usize),
+    Record(usize),
+}
+
+impl TouchItem {
+    fn height(&self) -> i32 {
+        match self {
+            TouchItem::Place(_) | TouchItem::Phone | TouchItem::Record(_) => 2,
+            TouchItem::Rule { .. } | TouchItem::Blank | TouchItem::Owner(_) => 1,
+        }
+    }
+}
+
+/// Unified scrollable Places / Playlists / Records list with spacious 2-row
+/// touch targets so every section scrolls 1:1 under the thumb.
+fn draw_touch(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i32, free: bool) -> i32 {
+    let active = |which| app.context() == which && app.help.is_none();
+    let focused = app.focus == Pane::Index;
+    let open_place = app.browser.open_place();
+    let places = app.browser.places();
+    let split = places.partition_point(|row| !row.place.is_playlist());
+    let (folders, playlists) = places.split_at(split);
+    let records = app.browser.records();
+    let found = app.browser.search.as_ref().and_then(|search| search.hit());
+    let open_record = found.map_or(app.browser.open_record(), |song| app.browser.record_of(song));
+
+    let heading_title = if app.is_phone_view() {
+        Span::styled(style.places.clone(), bold(c.colors.text))
+    } else {
+        heading_name(c, active(Focus::Places) || active(Focus::Phone), style.places.clone())
+    };
+    let area = c.heading(area, vec![heading_title], Vec::new());
+    c.clip = area;
+    if area.is_empty() {
+        return 0;
+    }
+
+    let mut items = Vec::new();
+    for i in 0..folders.len() {
+        items.push(TouchItem::Place(i));
+    }
+    if app.phone.state.is_some() {
+        items.push(TouchItem::Phone);
+    }
+    if !playlists.is_empty() {
+        let pl_count = match open_place.checked_sub(split) {
+            Some(at) => format!("{} / {}", at + 1, playlists.len()),
+            None => playlists.len().to_string(),
+        };
+        items.push(TouchItem::Rule {
+            title: "Playlists".into(),
+            count: pl_count,
+            active: active(Focus::Playlists),
+        });
+        for i in 0..playlists.len() {
+            items.push(TouchItem::Place(split + i));
+        }
+    }
+    if !records.is_empty() {
+        items.push(TouchItem::Rule {
+            title: style.title.clone(),
+            count: format!("{} / {}", open_record + 1, records.len()),
+            active: active(Focus::Albums),
+        });
+        for (i, songs) in records.iter().enumerate() {
+            if app.browser.starts_artist(songs.start) {
+                if i > 0 {
+                    items.push(TouchItem::Blank);
+                }
+                items.push(TouchItem::Owner(i));
+            }
+            items.push(TouchItem::Record(i));
+        }
+    }
+
+    let mut tops = Vec::with_capacity(items.len() + 1);
+    let mut y_acc = 0i32;
+    let mut selected_y = 0i32;
+    for item in &items {
+        tops.push(y_acc);
+        let is_selected = match item {
+            TouchItem::Place(i) => app.index_row == IndexRow::Place && *i == open_place,
+            TouchItem::Phone => app.index_row == IndexRow::Phone,
+            TouchItem::Record(i) => app.index_row == IndexRow::Album && *i == open_record,
+            _ => false,
+        };
+        if is_selected {
+            selected_y = y_acc;
+        }
+        y_acc += item.height();
+    }
+    let total = y_acc;
+    let room = i32::from(area.height);
+    let max_top = (total - room).max(0);
+    let top = if free {
+        scroll.clamp(0, max_top)
+    } else if selected_y < (room * 2) / 3 {
+        0
+    } else {
+        (selected_y - room / 3).clamp(0, max_top)
+    };
+
+    let at = Cells::of(area);
+    let (first, last) = (i32::from(area.y), i32::from(area.bottom()));
+    for (item, item_top) in items.iter().zip(tops) {
+        let y = first + item_top - top;
+        let h = item.height();
+        if y + h <= first {
+            continue;
+        }
+        if y >= last {
+            break;
+        }
+        match item {
+            TouchItem::Place(i) => {
+                if let Some(place) = places.get(*i) {
+                    draw_place_row(c, app, at, y, 2, *i, place, open_place, focused, places.len() > 1);
+                }
+            }
+            TouchItem::Phone => {
+                if let Some(phone) = app.phone.state.as_ref() {
+                    let live = app.phone.is_live();
+                    let badge = if app.phone.connecting() {
+                        "connecting…"
+                    } else {
+                        phone.badge(live)
+                    };
+                    let accent = c.colors.accent(c.colors.now);
+                    let look = if live { bold(accent) } else { c.colors.text.into() };
+                    let badge_style = if live { bold(accent) } else { c.colors.quiet };
+                    let here = active(Focus::Phone);
+                    let (look, badge_style) = if here {
+                        (bold(c.colors.cursor()), c.colors.cursor())
+                    } else {
+                        (look, badge_style)
+                    };
+                    if here {
+                        c.cursor(at, y, 1, at.x + PAD);
+                    } else if live {
+                        c.fill(at, y, 1, c.colors.resting());
+                    }
+                    let taken = width(badge) as u16 + PAD + 1;
+                    c.text(at.within(PAD, taken), y, phone.label(), look);
+                    c.at_right(at.within(0, PAD), y, badge, badge_style);
+                    c.hit(at, y, 2, Hit::Phone);
+                }
+            }
+            TouchItem::Rule { title, count, active } => {
+                let title = heading_name(c, *active, title.clone());
+                let count = vec![Span::styled(count.clone(), c.colors.quiet)];
+                c.rule(area, y, vec![title], count);
+            }
+            TouchItem::Blank => {}
+            TouchItem::Owner(i) => {
+                if let Some(song) = app.browser.song(records[*i].start) {
+                    c.text(at.within(PAD, PAD), y, &song.album_artist, bold(c.colors.bright));
+                }
+            }
+            TouchItem::Record(i) => {
+                record(c, app, *i, *i == open_record, at, y, 2);
+            }
+        }
+    }
+    top
+}
+
+fn draw_desktop(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let active = |which| app.context() == which && app.help.is_none();
     let focused = app.focus == Pane::Index;
     let open_place = app.browser.open_place();
@@ -70,7 +249,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         .skip(start)
         .take(if sources { budget } else { 0 })
     {
-        draw_place_row(c, app, at, y, i, place, open_place, focused, places.len() > 1);
+        draw_place_row(c, app, at, y, 1, i, place, open_place, focused, places.len() > 1);
         y += 1;
     }
 
@@ -132,7 +311,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             .saturating_sub(budget / 2)
             .min(playlists.len().saturating_sub(budget));
         for (i, place) in playlists.iter().enumerate().skip(start).take(budget) {
-            draw_place_row(c, app, at, y, split + i, place, open_place, focused, true);
+            draw_place_row(c, app, at, y, 1, split + i, place, open_place, focused, true);
             y += 1;
         }
         if single {
@@ -170,7 +349,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                 }
             }
             Row::Record(i) => {
-                record(c, app, *i, *i == open, at, y);
+                record(c, app, *i, *i == open, at, y, 1);
             }
         }
     }
@@ -182,6 +361,7 @@ fn draw_place_row(
     app: &App,
     at: Cells,
     y: i32,
+    hit_height: u16,
     i: usize,
     place: &crate::browser::PlaceRow,
     open_place: usize,
@@ -204,10 +384,10 @@ fn draw_place_row(
     }
     c.text(at.within(PAD, COUNT), y, &place.label, look);
     c.at_right(at.within(0, PAD), y, &place.songs.to_string(), count);
-    c.hit(at, y, 1, Hit::Place(i));
+    c.hit(at, y, hit_height, Hit::Place(i));
 }
 
-fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32) {
+fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32, hit_height: u16) {
     let Some(song) = app.browser.song(app.browser.records()[i].start) else {
         return;
     };
@@ -243,7 +423,7 @@ fn record(c: &mut Canvas, app: &App, i: usize, is_open: bool, at: Cells, y: i32)
         false => bold(c.colors.bright),
     };
     c.at_right(at.within(0, PAD), y, &sign, look);
-    c.hit(at, y, 1, Hit::Record(i));
+    c.hit(at, y, hit_height, Hit::Record(i));
 }
 
 /// Every record under its artist, with a free row before the next one.

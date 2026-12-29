@@ -13,6 +13,7 @@ mod lyrics;
 mod menu;
 mod next;
 mod notes;
+mod phone;
 mod records;
 mod stage;
 mod table;
@@ -438,6 +439,8 @@ impl Screen {
             }
             match spot.pane {
                 Pane::Tabs => tabs(&mut canvas, app, spot.area),
+                Pane::Nav => phone::nav(&mut canvas, app, spot.area),
+                Pane::Controls => phone::controls(&mut canvas, app, spot.area),
                 Pane::Line => line(&mut canvas, app, spot.area),
                 Pane::Cover => {
                     if let Some(song) = &subject {
@@ -451,14 +454,20 @@ impl Screen {
                 Pane::Wave => stage::wave(&mut canvas, app, &style, spot.area),
                 Pane::About => about::draw(&mut canvas, app, &style, spot.area),
                 Pane::Tuning => tuning::draw(&mut canvas, app, &style, spot.area),
-                Pane::Index => index::draw(&mut canvas, app, &style, spot.area),
+                Pane::Index => {
+                    let (scroll, free) = (app.index_scroll, app.index_free);
+                    app.index_scroll = index::draw(&mut canvas, app, &style, spot.area, scroll, free);
+                }
                 Pane::Records if search => records::found(&mut canvas, app, &style, spot.area),
                 Pane::Records => {
                     let mut page = app.browser.browsing.scroll;
                     page.draw(&mut canvas, app, &style, spot);
                     app.browser.browsing.scroll = page;
                 }
-                Pane::Queue => next::draw(&mut canvas, app, &style, spot.area),
+                Pane::Queue => {
+                    let (scroll, free) = (app.queue_scroll, app.queue_free);
+                    app.queue_scroll = next::draw(&mut canvas, app, &style, spot.area, scroll, free);
+                }
             }
         }
         canvas.clip = area;

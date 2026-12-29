@@ -17,6 +17,10 @@ const SIDE: u16 = PAD + 1;
 
 pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     let Some(menu) = &app.menu else { return };
+    if app.settings.touch.is_on() && window.width < 76 {
+        draw_sheet(c, app, menu, window);
+        return;
+    }
     let mut first = 0;
     let mut sections = Vec::new();
     for section in &menu.sections {
@@ -48,7 +52,7 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
             for (i, item) in section.items.iter().enumerate() {
                 let text = Cells::of(part).within(PAD, PAD);
                 let y = i32::from(part.y) + top_pad + i as i32;
-                self::item(c, menu, (first + i, item), Cells::of(part), y);
+                self::item(c, menu, (first + i, item), Cells::of(part), y, 1);
                 let look = if first + i == menu.at {
                     c.colors.cursor()
                 } else {
@@ -86,13 +90,63 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
             Row::Free => {}
             Row::Name(name) => c.text(text, y, name, c.colors.quiet),
             Row::Item(i, item) => {
-                self::item(c, menu, (*i, item), whole, y);
+                self::item(c, menu, (*i, item), whole, y, 1);
                 let look = if *i == menu.at {
                     c.colors.cursor()
                 } else {
                     c.colors.quiet
                 };
                 c.at_right(text, y, item.key.as_deref().unwrap_or_default(), look);
+            }
+        }
+    }
+}
+
+/// Full-width bottom sheet for touch screens: spacious 2-row action targets
+/// anchored cleanly at the bottom edge with tap-outside dismissal above.
+fn draw_sheet(c: &mut Canvas, app: &App, menu: &Menu, window: Rect) {
+    c.step_back(&app.placed, None, None);
+    let mut first = 0;
+    let mut rows = Vec::new();
+    for section in &menu.sections {
+        if !section.name.is_empty() {
+            rows.push(Row::Name(&section.name));
+        }
+        for (i, item) in section.items.iter().enumerate() {
+            rows.push(Row::Item(first + i, item));
+            rows.push(Row::Free);
+        }
+        first += section.items.len();
+    }
+    while matches!(rows.last(), Some(Row::Free)) {
+        rows.pop();
+    }
+    if rows.is_empty() || window.height < 4 {
+        return;
+    }
+    let max_height = ((u32::from(window.height) * 3) / 4)
+        .max(8)
+        .min(u32::from(window.height.saturating_sub(2))) as u16;
+    let box_height = (rows.len() as u16 + 2).min(max_height);
+    let y = window.bottom().saturating_sub(box_height + 1).max(window.y);
+    let box_area = Rect {
+        x: window.x,
+        y,
+        width: window.width,
+        height: box_height,
+    };
+    let area = c.open_box(box_area, "");
+    let is_at = |row: &Row| matches!(row, Row::Item(i, _) if *i == menu.at);
+    let at = rows.iter().position(is_at).unwrap_or(0);
+    let top = first_seen(at, rows.len(), area.height);
+    let whole = Cells::of(area);
+    let text = whole.within(PAD, PAD);
+    for (y, row) in (i32::from(area.y)..area.bottom().into()).zip(&rows[top..]) {
+        match row {
+            Row::Free => {}
+            Row::Name(name) => c.text(text, y, name, c.colors.quiet),
+            Row::Item(i, item) => {
+                self::item(c, menu, (*i, item), whole, y, 2);
             }
         }
     }
@@ -177,7 +231,7 @@ enum Row<'a> {
     Free,
 }
 
-fn item(c: &mut Canvas, menu: &Menu, (i, item): (usize, &MenuItem), at: Cells, y: i32) {
+fn item(c: &mut Canvas, menu: &Menu, (i, item): (usize, &MenuItem), at: Cells, y: i32, hit_height: u16) {
     let cursor = c.colors.cursor();
     let label = match i == menu.at {
         true => {
@@ -187,7 +241,7 @@ fn item(c: &mut Canvas, menu: &Menu, (i, item): (usize, &MenuItem), at: Cells, y
         false => c.colors.text.into(),
     };
     c.text(at.within(PAD, PAD), y, item.label, label);
-    c.hit(at, y, 1, Hit::Item(i));
+    c.hit(at, y, hit_height, Hit::Item(i));
 }
 
 /// The first row of what stands right below a row of a list or right above it.

@@ -143,6 +143,9 @@ pub struct Scroll {
     pub top: i32,
     pub open: Option<usize>,
     pub height: u16,
+    /// When set, touch scrolling moves `top` directly without cursor clamping.
+    #[serde(skip)]
+    pub free: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

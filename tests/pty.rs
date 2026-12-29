@@ -267,6 +267,11 @@ impl Term {
         self.keys(&format!("\x1b[<0;{0};{1}M\x1b[<0;{0};{1}m", x + 1, y + 1));
     }
 
+    fn scroll(&mut self, (x, y): (u16, u16), down: bool) {
+        let code = if down { 65 } else { 64 };
+        self.keys(&format!("\x1b[<{code};{0};{1}M", x + 1, y + 1));
+    }
+
     fn resize(&self, columns: u16, rows: u16) {
         let size = libc::winsize {
             ws_row: rows,
@@ -3820,28 +3825,76 @@ mod phone {
 fn portrait_phone_layout_renders_library_and_song_views() {
     let dir = home("portrait-phone");
     let lib = copies(&dir, "music");
+    fs::create_dir_all(dir.join("config/mutty")).unwrap();
+    fs::write(
+        dir.join("config/mutty/config.toml"),
+        "touch = \"on\"\n[audio]\noutput = \"null\"\n",
+    )
+    .unwrap();
     let mut cmd = Command::new(BIN);
     cmd.arg(&lib);
     let mut t = Term::run(dir, cmd);
     t.see("Harbour");
-    // Portrait phone dimensions trigger [view.phone] (< 76 cols).
+    // Portrait phone dimensions trigger [view.phone] (< 76 cols) with nav and controls.
     t.resize(48, 36);
-    t.keys("\r");
-    t.see("Harbour");
-    t.see("Mina");
-    // Full-screen portrait song view ([view.song-phone]).
-    t.keys("f");
-    t.see("Harbour");
+    t.see("Places");
+    t.see("Library");
     t.see("Next");
-    // Soft-keyboard-open height stays readable.
+    t.see("Search");
+    t.see("···");
+
+    // Tapping Places opens the full-height Places / Records browser; tapping a
+    // record jumps back into Library.
+    let places_btn = t.find("Places");
+    t.click(places_btn);
+    t.see("Favorites");
+    t.see("Records");
+    let fields = t.find("Fields");
+    t.click(fields);
+    t.see("Orchard");
+
+    // Tapping a song in touch mode plays immediately on the first tap.
+    let orchard = t.find("Orchard");
+    t.click(orchard);
+    t.see("⏸");
+
+    // Tapping Next shows the dedicated queue page.
+    let next_btn = t.find("Next");
+    t.click(next_btn);
+    t.see("Next");
+
+    // Tapping Search opens search, and tapping a song hit plays it and closes search.
+    let search_btn = t.find("Search");
+    t.click(search_btn);
+    t.see("✕ Search");
+    t.keys("Harbour");
+    t.see("1 song");
+    let prompt = t.find("/Harbour");
+    t.click((prompt.0 + 2, prompt.1 + 1));
+    t.until("search closed", |text| !text.contains("✕ Search"));
+    t.see("⏸");
+
+    // Full-screen portrait song view ([view.song-phone]) with Back and Lyrics.
+    t.keys("f");
+    t.see("‹ Back");
+    t.see("Lyrics");
+    t.see("left");
+    // Soft-keyboard-open height switches to [view.song-phone-short] and stays readable.
     t.resize(48, 20);
-    t.see("Harbour");
-    t.keys("fq");
+    t.until("short song view", |text| {
+        text.contains("‹ Back") && !text.contains("left")
+    });
+    t.resize(48, 36);
+    t.see("left");
+    let back = t.find("‹ Back");
+    t.click(back);
+    t.see("Places");
+    t.keys("q");
     assert!(t.ended().success());
 }
 
 #[test]
-fn touch_mode_plays_selected_row_on_second_tap_and_opens_menu_on_title_tap() {
+fn touch_mode_supports_one_tap_play_row_menu_controls_and_direct_scroll() {
     let dir = home("touch-mode");
     let lib = copies(&dir, "music");
     fs::create_dir_all(dir.join("config/mutty")).unwrap();
@@ -3854,20 +3907,42 @@ fn touch_mode_plays_selected_row_on_second_tap_and_opens_menu_on_title_tap() {
     cmd.arg(&lib);
     let mut t = Term::run(dir, cmd);
     t.see("Orchard");
+    t.resize(48, 36);
+    t.see("···");
+    t.see("Orchard");
+
+    // Single tap on a song row starts playback immediately.
     let orchard = t.find("Orchard");
-    // First tap selects Orchard without playing it.
     t.click(orchard);
-    std::thread::sleep(Duration::from_millis(550));
-    assert!(!t.text().contains('▶'), "first tap should only select:\n{}", t.text());
-    // Second tap after the desktop double-click window still plays in touch mode.
-    t.click(orchard);
-    t.see("▶");
-    // Tapping the playing title opens the context menu in touch mode.
-    let title = t.find("Orchard");
-    t.click(title);
+    t.see("⏸");
+
+    // Single tap on the per-row ⋮ button opens the song bottom sheet without
+    // leaving the current screen; tapping outside dismisses it.
+    let dots = t.find("⋮");
+    t.click(dots);
     t.see("Add to queue");
-    t.keys("\x1b");
-    t.until("menu closed", |text| !text.contains("Add to queue"));
+    t.click((4, 1));
+    t.until("row menu dismissed", |text| !text.contains("Add to queue"));
+
+    // Single tap on ♥ in the bottom transport bar favorites the playing song.
+    let heart = t.find("♥");
+    t.click(heart);
+    t.see("Added to favorites");
+
+    // Single tap on ··· in controls opens the player bottom sheet.
+    let more = t.find("···");
+    t.click(more);
+    t.see("Shuffle");
+    t.see("Quit");
+    t.click((4, 1));
+    t.until("player menu dismissed", |text| !text.contains("Shuffle"));
+
+    // Touch scrolling over chrome does not change volume, and scrolling over the
+    // library list keeps playback intact.
+    t.scroll((4, 1), true);
+    t.scroll((10, 12), true);
+    t.see("⏸");
+
     t.keys("q");
     assert!(t.ended().success());
 }

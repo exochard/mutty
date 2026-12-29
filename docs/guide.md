@@ -212,7 +212,7 @@ pkg install rust mpv clang pkg-config
 cargo build --locked --release
 ```
 
-On Android `mutty` defaults to `~/storage/music`, probes `aaudio,opensles` for audio output, switches to the portrait `phone` and `song-phone` views below 76 columns, turns on `touch` mode (tap a selected row to play, tap the title for the menu), holds `termux-wake-lock` while playing, and listens for `mutty --ctl` commands (`status`, `toggle`, `next`, `previous`, `seek`, `volume`, `tune`).
+On Android `mutty` defaults to `~/storage/music`, probes `aaudio,opensles` for audio output, switches to the portrait `phone` and `song-phone` views below 76 columns, turns on `touch` mode (top `Places`/`Library`/`Next`/`Search` bar, bottom mini-player and transport bar, 1-tap play/open, direct 1:1 list scrolling, per-row `⋮` action sheets and full-screen Now Playing with lyrics), holds `termux-wake-lock` while playing, and listens for `mutty --ctl` commands (`status`, `toggle`, `next`, `previous`, `seek`, `volume`, `tune`).
 
 Set `sync = "~/.local/state/mutty-sync"` on both desktop and phone and share that folder alongside your music folder (for example with Syncthing) to sync playlists, favorites, history and tuning recipes across different music root paths without conflicts.
 

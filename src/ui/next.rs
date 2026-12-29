@@ -35,7 +35,7 @@ struct Places {
 }
 
 impl Places {
-    fn of(parts: &[Coming]) -> Self {
+    fn of(parts: &[Coming], song_step: u16) -> Self {
         let mut places = Places {
             parts: Vec::with_capacity(parts.len()),
             name: None,
@@ -55,7 +55,7 @@ impl Places {
                 places.rows += 1;
             }
             places.parts.push(places.rows);
-            places.rows += i32::from(if part.is_record { RECORD } else { 1 });
+            places.rows += i32::from(if part.is_record { RECORD } else { song_step });
         }
         if let Some(name) = places.name {
             places.rows = places.rows.max(name + i32::from(RECORD));
@@ -69,11 +69,11 @@ pub fn rows(queue: &Queue) -> u16 {
     if queue.len() == 0 {
         return 0;
     }
-    let rows = i32::from(HEAD) + Places::of(queue.coming()).rows;
+    let rows = i32::from(HEAD) + Places::of(queue.coming(), 1).rows;
     rows.try_into().unwrap_or(u16::MAX)
 }
 
-pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
+pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i32, free: bool) -> i32 {
     let parts = app.queue.coming();
     let secs = |part: &Coming| {
         part.songs
@@ -98,8 +98,12 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     } else {
         left
     };
-    let title = called(c, app, Pane::Queue, style.title.clone());
-    let area = c.heading(area, vec![title], vec![Span::styled(left, c.colors.quiet)]);
+    let heading = if app.is_phone_view() {
+        Vec::new()
+    } else {
+        vec![called(c, app, Pane::Queue, style.title.clone())]
+    };
+    let area = c.heading(area, heading, vec![Span::styled(left, c.colors.quiet)]);
     let ground = Cells::of(area);
     let at = ground.within(PAD, PAD);
     let y = i32::from(area.y);
@@ -111,7 +115,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             "Queue empty"
         };
         c.text(at, y + i32::from(area.height > 2), label, c.colors.quiet);
-        return;
+        return 0;
     };
 
     let focused = app.focus == Pane::Queue;
@@ -146,7 +150,9 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             }
         }
     }
-    let places = Places::of(parts);
+    let touch = app.settings.touch.is_on();
+    let song_step = if touch { 2u16 } else { 1 };
+    let places = Places::of(parts, song_step);
     // Keep room for the rows themselves in a short queue. Drop the padding
     // around its timeline before scrolling a neighbouring song out of view.
     let head = (i32::from(area.height) - places.rows.min(i32::from(RECORD)))
@@ -158,22 +164,29 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let first = y + head;
     let room = i32::from(area.bottom()) - first;
     if room < 1 {
-        return;
+        return 0;
     }
     let here = here.min(last);
-    let bottom = places.parts[here] + i32::from(if parts[here].is_record { RECORD } else { 1 });
-    // With room for no more than a part of its row, that begins with its name.
-    let top = (bottom + 1 - room)
-        .min(places.rows - room)
-        .min(places.parts[here])
-        .max(0);
+    let max_top = (places.rows - room).max(0);
+    let top = if free {
+        scroll.clamp(0, max_top)
+    } else {
+        let bottom = places.parts[here] + i32::from(if parts[here].is_record { RECORD } else { song_step });
+        // With room for no more than a part of its row, that begins with its name.
+        (bottom + 1 - room)
+            .min(places.rows - room)
+            .min(places.parts[here])
+            .max(0)
+    };
     c.clip = Rect {
         y: first as u16,
         height: room as u16,
         ..area
     };
     let indent = names;
-    let names = at.within(indent, TIME);
+    let right_pad = if touch && at.width > indent + TIME + 4 { 3 } else { 0 };
+    let entry_at = at.within(0, right_pad);
+    let names = entry_at.within(indent, TIME);
     let plays_on = parts.iter().find(|part| !part.is_added && !part.is_record);
     let song = plays_on.and_then(|part| app.queue.song(part.songs.start));
     if let (Some(song), Some(name)) = (song, places.name) {
@@ -190,19 +203,24 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         if y >= c.clip.bottom().into() {
             break;
         }
-        let height = if part.is_record { RECORD } else { 1 };
+        let height = if part.is_record { RECORD } else { song_step };
+        let fill_height = if part.is_record { RECORD } else { 1 };
         // Half a record would be a name without its artist. Only its sleeve is cut.
         let is_here = focused && i == here;
-        let least = i32::from(height.min(TEXT));
-        if !is_here && (y + least > c.clip.bottom().into() || y < c.clip.y.into()) {
+        let least = i32::from(if part.is_record { TEXT } else { 1 });
+        if !is_here && !free && (y + least > c.clip.bottom().into() || y < c.clip.y.into()) {
             continue;
         }
-        let row = match part.is_record || part.is_added {
+        if y + i32::from(height) <= c.clip.y.into() {
+            continue;
+        }
+        let cursor_area = match part.is_record || part.is_added {
             true => ground,
             false => ground.within(indent, 0),
         };
+        let hit_area = if touch { ground } else { cursor_area };
         if is_here {
-            c.cursor(row, y, height, names.x);
+            c.cursor(cursor_area, y, fill_height, names.x);
         }
         let entry = Entry {
             app,
@@ -212,11 +230,18 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             marks: &marks,
             is_here,
         };
-        entry.draw(c, at, names, y);
+        entry.draw(c, entry_at, names, y);
         if let Some(id) = app.queue.id(part.songs.start) {
-            c.hit(row, y, height, Hit::Queued(id));
+            if touch && right_pad > 0 {
+                let menu_style = if is_here { c.colors.cursor() } else { c.colors.quiet };
+                c.at_right(at, y, "⋮", menu_style);
+                let btn = ground.within(ground.width.saturating_sub(4), 0);
+                c.hit(btn, y, height, Hit::QueuedMenu(id));
+            }
+            c.hit(hit_area, y, height, Hit::Queued(id));
         }
     }
+    top
 }
 
 struct Entry<'a> {
@@ -295,7 +320,7 @@ mod tests {
                 is_added: kind.eq_ignore_ascii_case(&'a'),
                 is_record: kind.is_uppercase(),
             };
-            let places = Places::of(&kinds.chars().enumerate().map(part).collect::<Vec<_>>());
+            let places = Places::of(&kinds.chars().enumerate().map(part).collect::<Vec<_>>(), 1);
             (places.name, places.parts, places.rows)
         };
         assert_eq!(of("sssRR"), (Some(0), vec![1, 2, 3, 5, 10], 14));

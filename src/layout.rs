@@ -10,6 +10,8 @@ use serde::Deserialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Tabs,
+    Nav,
+    Controls,
     Title,
     Notes,
     Lyrics,
@@ -24,8 +26,10 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 12] = [
+    pub const ALL: [Pane; 14] = [
         Pane::Tabs,
+        Pane::Nav,
+        Pane::Controls,
         Pane::Title,
         Pane::Notes,
         Pane::Lyrics,
@@ -42,6 +46,8 @@ impl Pane {
     pub fn name(self) -> &'static str {
         match self {
             Pane::Tabs => "tabs",
+            Pane::Nav => "nav",
+            Pane::Controls => "controls",
             Pane::Title => "title",
             Pane::Notes => "notes",
             Pane::Lyrics => "lyrics",

@@ -323,7 +323,7 @@ pub fn wave(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     }
     let mut place = area.inner(Margin::new(PAD, 0));
     let mut y = area.y;
-    if app.focus == Pane::Wave && app.help.is_none() && place.width > 18 {
+    if app.focus == Pane::Wave && app.help.is_none() && !app.is_phone_view() && place.width > 18 {
         let name = super::called(c, app, Pane::Wave, "Player".into());
         let row = i32::from(area.y + area.height / 2);
         c.line(Cells { x: place.x, width: 8 }, row, name.into());

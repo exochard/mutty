@@ -74,6 +74,17 @@ impl Lines {
         }
     }
 
+    /// Through an area from top to bottom, and into the lines around it.
+    pub fn down(&mut self, area: Rect, x: u16, is_framed: bool) {
+        for y in area.y..area.bottom() {
+            self.join((x, y), UP | DOWN);
+        }
+        if is_framed {
+            self.join((x, area.y.saturating_sub(1)), DOWN);
+            self.join((x, area.bottom()), UP);
+        }
+    }
+
     /// Take away all that is inside an area, and what leads into it.
     pub fn clear(&mut self, area: Rect) {
         for place in area.positions() {

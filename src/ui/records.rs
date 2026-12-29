@@ -39,10 +39,29 @@ struct Shape {
     gap: u16,
     /// Rows from the name to the first song.
     songs: u16,
+    /// Rows per song row (2 in touch mode for thumb targets, 1 on desktop).
+    step: u16,
+    /// Compact top-header card for narrow screens: sleeve sits beside album
+    /// metadata and songs span the full width below.
+    stacked: bool,
 }
 
 impl Shape {
-    fn of(app: &App, style: &PaneStyle) -> Self {
+    fn of(app: &App, style: &PaneStyle, width: u16) -> Self {
+        let step = if app.settings.touch.is_on() { 2 } else { 1 };
+        let stacked = (width < 60 || app.is_phone_view()) && style.sleeve > 0;
+        if stacked {
+            return Shape {
+                sleeve: style.sleeve,
+                name: 1,
+                pad: 1,
+                side: PAD,
+                gap: 2,
+                songs: style.sleeve.max(4) + 1,
+                step,
+                stacked: true,
+            };
+        }
         // Plain names need no more than their row.
         let name = letters::largest("", style.name, u16::MAX, app.settings.pictures.cell());
         let is_airy = style.sleeve >= AIRY;
@@ -55,6 +74,8 @@ impl Shape {
             // Below the name are the artist, a free row, the line, and the
             // headings, which are not to look like a part of it.
             songs: name + 4 + u16::from(is_airy),
+            step,
+            stacked: false,
         }
     }
 
@@ -62,13 +83,22 @@ impl Shape {
     /// none where they would leave too little of it.
     fn held(&self, room: i32) -> i32 {
         let head = i32::from(self.pad + self.songs);
-        if room > head + 2 * AROUND { head } else { 0 }
+        if room > head + 2 * AROUND * i32::from(self.step) {
+            head
+        } else {
+            0
+        }
     }
 
     /// Rows for a record with so many songs.
     fn height(&self, songs: usize) -> i32 {
-        let list = i32::from(self.songs) + songs as i32;
-        list.max(self.sleeve.into()) + 2 * i32::from(self.pad)
+        let trailing = if songs > 0 { i32::from(self.step - 1) } else { 0 };
+        let list = i32::from(self.songs) + songs as i32 * i32::from(self.step) - trailing;
+        if self.stacked {
+            list + 2 * i32::from(self.pad)
+        } else {
+            list.max(self.sleeve.into()) + 2 * i32::from(self.pad)
+        }
     }
 }
 
@@ -79,7 +109,7 @@ pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
     if app.browser.search.is_some() || app.browser.records().is_empty() {
         return room;
     }
-    let shape = Shape::of(app, style);
+    let shape = Shape::of(app, style, u16::MAX);
     if app.browser.list_name().is_some() {
         return shape.height(app.browser.songs().len()).min(i32::from(room)) as u16;
     }
@@ -107,13 +137,18 @@ impl crate::browser::Scroll {
         };
         let name = place.map(|row| row.label.clone()).unwrap_or_default();
         let title = if playlist.is_some() { "Playlist" } else { &style.title };
-        let heading = vec![
-            called(c, app, Pane::Records, title.into()),
-            Span::styled(format!("  {name}"), c.colors.text),
-        ];
+        let heading = if app.is_phone_view() {
+            let label = if name.is_empty() { title.to_string() } else { name };
+            vec![Span::styled(label, bold(c.colors.text))]
+        } else {
+            vec![
+                called(c, app, Pane::Records, title.into()),
+                Span::styled(format!("  {name}"), c.colors.text),
+            ]
+        };
         let area = c.heading(spot.area, heading, vec![Span::styled(count, c.colors.quiet)]);
         c.clip = area;
-        let shape = Shape::of(app, style);
+        let shape = Shape::of(app, style, area.width);
         let whole = 0..app.browser.songs().len();
         let ordered = !whole.is_empty() && app.browser.list_name().is_some();
         let records = if ordered {
@@ -151,29 +186,36 @@ impl crate::browser::Scroll {
             tops.push(tops[tops.len() - 1] + shape.height(songs.len()) + 1);
         }
         let row = app.browser.at() - records[open].start;
-        let cursor = i32::from(shape.pad + shape.songs) + row as i32;
-        // One that the cursor did not walk into begins at the top. So does every
-        // one in a window of a new size, and where the page ends with a record.
-        let is_far = self.open.replace(open).is_none_or(|before| before.abs_diff(open) > 1);
-        let is_new = std::mem::replace(&mut self.height, area.height) != area.height;
-        if is_far || is_new || spot.fits {
-            self.top = tops[open];
-        }
-        let place = (tops[open], shape.height(records[open].len()));
+        let cursor = i32::from(shape.pad + shape.songs) + row as i32 * i32::from(shape.step);
         let room = i32::from(area.height);
-        self.top = scroll(
-            self.top,
-            room,
-            place,
-            (cursor, shape.held(room)),
-            tops[records.len()] - 1,
-        );
+        let max_top = (tops[records.len()] - 1 - room).max(0);
+        if self.free {
+            self.open = Some(open);
+            self.height = area.height;
+            self.top = self.top.clamp(0, max_top);
+        } else {
+            // One that the cursor did not walk into begins at the top. So does every
+            // one in a window of a new size, and where the page ends with a record.
+            let is_far = self.open.replace(open).is_none_or(|before| before.abs_diff(open) > 1);
+            let is_new = std::mem::replace(&mut self.height, area.height) != area.height;
+            if is_far || is_new || spot.fits {
+                self.top = tops[open];
+            }
+            let place = (tops[open], shape.height(records[open].len()));
+            self.top = scroll(
+                self.top,
+                room,
+                place,
+                (cursor, shape.held(room)),
+                tops[records.len()] - 1,
+            );
+        }
         let (first, last) = (i32::from(area.y), i32::from(area.bottom()));
         let marks = Marks::of(app);
         for (i, songs) in records.iter().enumerate() {
             let y = first + tops[i] - self.top;
-            let room = if i == open { 1 } else { SCRAP };
-            if y + shape.height(songs.len()) >= first && y + room <= last {
+            let min_room = if i == open || self.free { 1 } else { SCRAP };
+            if y + shape.height(songs.len()) >= first && y + min_room <= last {
                 if i > 0 {
                     c.rule(area, y - 1, Vec::new(), Vec::new());
                 }
@@ -185,6 +227,7 @@ impl crate::browser::Scroll {
                     cursor: (i == open).then(|| app.browser.at()),
                     marks: &marks,
                     playlist: app.browser.list_name(),
+                    free: self.free,
                 };
                 record.draw(c, Cells::of(area), y);
             }
@@ -220,6 +263,7 @@ struct Record<'a> {
     cursor: Option<usize>,
     marks: &'a Marks<'a>,
     playlist: Option<&'a str>,
+    free: bool,
 }
 
 impl Record<'_> {
@@ -260,34 +304,16 @@ impl Record<'_> {
         let accent = c.accent(cover_song);
         let top = y + i32::from(shape.pad);
         let edge = i32::from(c.clip.y);
-        let held = shape.held(c.clip.height.into());
-        let mut text = at.within(shape.side, shape.side);
-        let wide = c.sleeve_width(shape.sleeve);
-        // Beside a sleeve there has to be room for a title.
-        if shape.sleeve > 0 && text.width > wide * 2 {
-            // It stays in sight while a long list goes by.
-            let lowest = y + height - i32::from(shape.pad + shape.sleeve);
-            let stays = top.max(edge + i32::from(shape.pad)).min(lowest);
-            c.sleeve(cover_song, text.x, stays, shape.sleeve, !is_open);
-            text = text.within(wide + shape.gap, 0);
-        }
+        let held = if self.free { 0 } else { shape.held(c.clip.height.into()) };
         let scrolled = if is_open && held > 0 { (edge - y).max(0) } else { 0 };
         let head = top + scrolled;
-        let name = if is_open { c.colors.bright } else { c.colors.text };
+        let touch = self.app.settings.touch.is_on();
+        let name_ink = if is_open { c.colors.bright } else { c.colors.text };
         let heading = if self.app.browser.collection().is_some() {
             cover_song.album_name()
         } else {
             self.playlist.unwrap_or_else(|| first.album_name())
         };
-        c.standing(text, head, heading, shape.name, bold(name));
-
-        let cols = if self.playlist.is_some() {
-            self.playlist_columns()
-        } else {
-            self.style.columns.clone()
-        };
-        let columns = columns(&cols, text);
-        let below = head + i32::from(shape.name);
         let subtitle: String = if self.app.browser.collection().is_some() {
             cover_song.album_artist.clone()
         } else if self.playlist.is_some() {
@@ -306,25 +332,103 @@ impl Record<'_> {
         } else {
             first.album_artist.clone()
         };
-        let free = self.facts(c, &columns, text, below, width(&subtitle));
         // Records that are not open lie a little further back.
         let artist = if is_open {
             accent
         } else {
             blend(accent, c.colors.ground(), 0.3)
         };
-        c.text(free, below, &subtitle, artist);
-        self.line(c, text, below + 2, accent);
-        let rows = head + i32::from(shape.songs);
-        if is_open {
-            for (field, column) in &columns {
-                c.told(*column, rows - 1, *field, field.heading(), c.colors.quiet);
+        let cols = if self.playlist.is_some() {
+            self.playlist_columns()
+        } else {
+            self.style.columns.clone()
+        };
+        let mut text = at.within(shape.side, shape.side);
+        let wide = c.sleeve_width(shape.sleeve);
+        let columns = if shape.stacked {
+            // Compact top album card: sleeve sits left of the album metadata,
+            // and the song rows span the full pane width underneath.
+            let meta = if shape.sleeve > 0 && text.width > wide + shape.gap + 10 {
+                c.sleeve(cover_song, text.x, head, shape.sleeve, !is_open && !self.free);
+                text.within(wide + shape.gap, 0)
+            } else {
+                text
+            };
+            c.text(meta, head, heading, bold(name_ink));
+            c.text(meta, head + 1, &subtitle, artist);
+            let songs_iter = || self.songs.clone().filter_map(|i| self.app.browser.song(i));
+            let total_secs: f64 = songs_iter().map(|s| s.secs).sum();
+            let year = if self.playlist.is_some() {
+                None
+            } else {
+                songs_iter().next().and_then(|song| song.year())
+            };
+            let mut meta_parts = Vec::new();
+            if let Some(year) = year {
+                meta_parts.push(year.to_string());
             }
+            meta_parts.push(counted(self.songs.len(), "song"));
+            if total_secs >= 1.0 {
+                meta_parts.push(clock(total_secs));
+            }
+            c.text(meta, head + 2, &meta_parts.join("  "), c.colors.quiet);
+            self.line(c, meta, head + 3, accent);
+            let song_area = if touch && text.width > 12 {
+                text.within(0, 3)
+            } else {
+                text
+            };
+            columns(&cols, song_area)
+        } else {
+            // Beside a sleeve there has to be room for a title.
+            if shape.sleeve > 0 && text.width > wide * 2 {
+                // It stays in sight while a long list goes by.
+                let lowest = y + height - i32::from(shape.pad + shape.sleeve);
+                let stays = top.max(edge + i32::from(shape.pad)).min(lowest);
+                c.sleeve(cover_song, text.x, stays, shape.sleeve, !is_open);
+                text = text.within(wide + shape.gap, 0);
+            }
+            c.standing(text, head, heading, shape.name, bold(name_ink));
+            let song_area = if touch && text.width > 12 {
+                text.within(0, 3)
+            } else {
+                text
+            };
+            let columns = columns(&cols, song_area);
+            let below = head + i32::from(shape.name);
+            let free = self.facts(c, &columns, text, below, width(&subtitle));
+            c.text(free, below, &subtitle, artist);
+            self.line(c, text, below + 2, accent);
+            let rows = head + i32::from(shape.songs);
+            if is_open {
+                for (field, column) in &columns {
+                    c.told(*column, rows - 1, *field, field.heading(), c.colors.quiet);
+                }
+            }
+            columns
+        };
+        let rows = head + i32::from(shape.songs);
+        let list_top = y + i32::from(shape.pad + shape.songs);
+        let saved_clip = c.clip;
+        if scrolled > 0 {
+            let clip_y = rows.clamp(edge, i32::from(saved_clip.bottom())) as u16;
+            c.clip = Rect {
+                y: clip_y,
+                height: saved_clip.bottom().saturating_sub(clip_y),
+                ..saved_clip
+            };
         }
-        let songs = self.songs.clone().skip(scrolled as usize);
-        for (y, song) in (rows..c.clip.bottom().into()).zip(songs) {
-            self.song(c, &columns, song, text, y, accent);
+        for (idx, song) in self.songs.clone().enumerate() {
+            let song_y = list_top + idx as i32 * i32::from(shape.step);
+            if song_y + i32::from(shape.step) <= rows {
+                continue;
+            }
+            if song_y >= i32::from(saved_clip.bottom()) {
+                break;
+            }
+            self.song(c, &columns, song, text, at, song_y, accent);
         }
+        c.clip = saved_clip;
         // What is left of it leads to its first song.
         c.hit(at, y, all, Hit::Song(self.songs.start));
     }
@@ -386,13 +490,29 @@ impl Record<'_> {
         c.stretches(at, y, app.settings.symbols.line, &stretches);
     }
 
-    fn song(&self, c: &mut Canvas, columns: &[(Field, Cells)], at: usize, text: Cells, y: i32, accent: Color) {
+    #[allow(clippy::too_many_arguments)]
+    fn song(
+        &self,
+        c: &mut Canvas,
+        columns: &[(Field, Cells)],
+        at: usize,
+        text: Cells,
+        row_area: Cells,
+        y: i32,
+        accent: Color,
+    ) {
         let Some(song) = self.app.browser.song(at) else {
             return;
         };
-        let ground = Cells {
-            x: text.x.saturating_sub(1),
-            width: text.width + 2,
+        let touch = self.app.settings.touch.is_on();
+        let step = self.shape.step;
+        let ground = if touch {
+            row_area
+        } else {
+            Cells {
+                x: text.x.saturating_sub(1),
+                width: text.width + 2,
+            }
         };
         let is_here = self.cursor == Some(at);
         // While searching, the cursor is on what was found.
@@ -463,7 +583,17 @@ impl Record<'_> {
                 field => c.told(*column, y, *field, &told, style),
             }
         }
-        c.hit(ground, y, 1, Hit::Song(at));
+        if touch {
+            if text.width > 12 {
+                let menu_style = if is_chosen { cursor } else { c.colors.quiet };
+                c.at_right(text, y, "⋮", menu_style);
+                let btn = row_area.within(row_area.width.saturating_sub(4), 0);
+                c.hit(btn, y, step, Hit::SongMenu(at));
+            }
+            c.hit(row_area, y, step, Hit::Song(at));
+        } else {
+            c.hit(ground, y, 1, Hit::Song(at));
+        }
     }
 }
 
@@ -491,6 +621,9 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         _ => looked_for(c, area, "/", search.text(), count),
     };
 
+    let touch = app.settings.touch.is_on();
+    let step = if touch { 2u16 } else { 1 };
+    let whole = Cells::of(area);
     let room = usize::from(list.height);
     if search.found.is_empty() {
         let label = app
@@ -511,18 +644,47 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         c.text(text, i32::from(list.y) + i32::from(room > 2), &message, c.colors.quiet);
         return;
     }
-    let first = (search.at + 1 + AROUND as usize).saturating_sub(room);
-    let first = first.min(search.found.len().saturating_sub(room));
-    let columns = columns(&style.found, text);
+    let visible = (room / usize::from(step)).max(1);
+    let first = (search.at + 1 + AROUND as usize).saturating_sub(visible);
+    let first = first.min(search.found.len().saturating_sub(visible));
+    let song_text = if touch && text.width > 12 {
+        text.within(0, 3)
+    } else {
+        text
+    };
+    let mut columns = columns(&style.found, song_text);
+    // On narrow phone widths `table::columns` drops Artist once Title is under
+    // 38 cells; keep a compact Title + Artist split so search hits stay clear.
+    if touch && song_text.width >= 24 && !columns.iter().any(|(f, _)| *f == Field::Artist) {
+        let artist_w = (song_text.width / 3).clamp(8, 16);
+        let title_w = song_text.width.saturating_sub(artist_w + 1);
+        columns = vec![
+            (
+                Field::Title,
+                Cells {
+                    x: song_text.x,
+                    width: title_w,
+                },
+            ),
+            (
+                Field::Artist,
+                Cells {
+                    x: song_text.x + title_w + 1,
+                    width: artist_w,
+                },
+            ),
+        ];
+    }
     let words = search.words();
-    let rows = search.found.iter().enumerate().skip(first).take(room);
+    let rows = search.found.iter().enumerate().skip(first).take(visible);
     let mut y = i32::from(list.y);
     for (row, song) in rows {
         let Some(song) = app.browser.song(*song) else { continue };
         let is_here = row == search.at;
         let cursor = c.colors.cursor();
+        let row_ground = if touch { whole } else { ground };
         if is_here {
-            c.cursor(ground, y, 1, text.x);
+            c.cursor(row_ground, y, 1, text.x);
         }
         let accent = c.colors.accent(c.colors.now);
         let mark = |style: Style| match is_here {
@@ -547,8 +709,8 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             );
             c.line(text, y, marked(&name, &words, style, mark(style)));
             c.at_right(text, y, &size, if is_here { cursor } else { c.colors.quiet });
-            c.hit(ground, y, 1, Hit::Found(row));
-            y += 1;
+            c.hit(row_ground, y, step, Hit::Found(row));
+            y += i32::from(step);
             continue;
         }
         for (field, column) in &columns {
@@ -566,13 +728,22 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
                 c.line(*column, y, marked(&told, &words, style, mark));
             }
         }
-        c.hit(ground, y, 1, Hit::Found(row));
-        y += 1;
+        if touch {
+            if text.width > 12 {
+                c.at_right(text, y, "⋮", if is_here { cursor } else { c.colors.quiet });
+                let btn = whole.within(whole.width.saturating_sub(4), 0);
+                c.hit(btn, y, step, Hit::FoundMenu(row));
+            }
+            c.hit(whole, y, step, Hit::Found(row));
+        } else {
+            c.hit(ground, y, 1, Hit::Found(row));
+        }
+        y += i32::from(step);
     }
 
     // The record of the one under the cursor, and those of the next while there
     // is room.
-    let (shape, marks) = (Shape::of(app, style), Marks::of(app));
+    let (shape, marks) = (Shape::of(app, style, area.width), Marks::of(app));
     let mut shown = Vec::new();
     for song in search.found.iter().skip(search.at) {
         let at = app.browser.record_of(*song);
@@ -593,6 +764,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             cursor: shown.is_empty().then_some(*song),
             marks: &marks,
             playlist: None,
+            free: false,
         };
         record.draw(c, Cells::of(area), y + 1);
         shown.push(at);

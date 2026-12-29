@@ -9,8 +9,8 @@ theme = "cover"
 
 mouse = true
 
-# Touch-friendly taps (tap a selected row to play, tap the title for the menu).
-# auto turns this on in Termux / Android.
+# Touch-friendly taps and direct scrolling (1-tap play/open, spacious rows,
+# on-screen nav and transport controls). auto turns this on in Termux / Android.
 touch = "auto"
 
 # Optional shared folder (e.g. via Syncthing) for syncing favorites, plays and
@@ -58,6 +58,8 @@ show = []
 # queue    what comes next
 # line     messages, and commands while you type them
 # tabs     the names of the screens, when there are several
+# nav      touch navigation bar for narrow phone screens
+# controls touch transport bar for narrow phone screens
 #
 # A pane can have forms of its own: records-small is the records with what
 # [pane.records-small] changes.
@@ -181,38 +183,57 @@ draw = """
 phone-body
 line
 """
+small_under = "1x28"
+small = "phone-kbd"
 
 [view.phone-body]
 lines = true
-rows = "5 1fr"
+rows = "3 1fr 4 3"
 draw = """
-phone-top
-phone-lists
+nav
+phone-stage
+phone-dock
+controls
 """
 
-[view.phone-top]
-lines = true
-columns = "10 1fr"
-draw = "cover phone-head"
+[view.phone-kbd]
+rows = "1fr 1"
+columns = "1fr"
+draw = """
+phone-kbd-body
+line
+"""
 
-[view.phone-head]
+[view.phone-kbd-body]
+lines = true
+rows = "1 1fr 3"
+draw = """
+nav
+phone-stage
+controls
+"""
+
+[view.phone-stage]
+lines = true
+rows = "1fr 1fr 1fr"
+draw = """
+index
+records-phone
+queue
+"""
+
+[view.phone-dock]
+lines = true
+columns = "8 1fr"
+draw = "cover phone-dock-info"
+
+[view.phone-dock-info]
 columns = "1 1fr 1"
-rows = "1 1 3"
+rows = "1 1 2"
 draw = """
 .          title-phone    .
 .          title-by-phone .
 wave-small wave-small     wave-small
-"""
-
-[view.phone-lists]
-lines = true
-columns = "1fr 1fr"
-rows = "fit 1fr 1fr"
-drawers = "index"
-draw = """
-index records-phone
-index lyrics
-index queue
 """
 
 [view.low]
@@ -387,25 +408,62 @@ draw = """
 song-phone-body
 line
 """
+small_under = "1x28"
+small = "song-phone-short"
 
 [view.song-phone-body]
 lines = true
-rows = "square 3 4 1fr 1fr"
+rows = "3 1fr 3 4 3"
 draw = """
-cover
+nav
+song-phone-center
 song-phone-name
 wave
+controls
+"""
+
+[view.song-phone-short]
+rows = "1fr 1"
+columns = "1fr"
+draw = """
+song-phone-short-body
+line
+"""
+
+[view.song-phone-short-body]
+lines = true
+rows = "1 1fr 2 2 3"
+draw = """
+nav
+song-phone-center
+song-phone-name-short
+wave-small
+controls
+"""
+
+[view.song-phone-center]
+lines = true
+rows = "1fr 1fr"
+draw = """
+cover
 lyrics
-queue
 """
 
 [view.song-phone-name]
 columns = "1 1fr 1"
 rows = "1 1 1"
 draw = """
+. title-phone      .
+. title-by-phone   .
+. title-phone-meta .
+"""
+
+[view.song-phone-name-short]
+columns = "1 1fr 1"
+rows = "1 1"
+draw = """
 . title-phone    .
 . title-by-phone .
-. title-state    .
 """
 
 [view.song-short]
@@ -489,7 +547,10 @@ text = "^{favorite}^  *^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{s
 text = "*{title}* | ~{elapsed}~"
 
 [pane.title-by-phone]
-text = "^{favorite}^ *^{artist}^*  {album} | *{state}* ~{length}~"
+text = "*^{artist}^*  ~{album}~ | ~{length}~"
+
+[pane.title-phone-meta]
+text = "~{year}  {format}~ | ~{shuffle}  {repeat}~  *{state}*"
 
 # In the line above the wave, or in one row without lines at both of its ends.
 [pane.wave]
@@ -527,7 +588,7 @@ sleeve = 9
 [pane.records-phone]
 columns = "mark:3 title:1fr time:5"
 found = "title:2fr artist:1fr"
-sleeve = 6
+sleeve = 4
 name = 1
 
 [pane.about]

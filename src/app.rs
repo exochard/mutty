@@ -105,25 +105,65 @@ pub enum Typing {
     Command,
 }
 
+/// Which top-level page is shown on narrow phone screens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhonePage {
+    Places,
+    #[default]
+    Library,
+    Queue,
+}
+
+/// Buttons in the phone top navigation bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneNav {
+    Places,
+    Library,
+    Queue,
+    Search,
+    Back,
+    Lyrics,
+    Compare,
+}
+
+/// Buttons in the phone bottom transport bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneControl {
+    Previous,
+    PlayPause,
+    Next,
+    Tune,
+    Favorite,
+    Menu,
+}
+
 /// What a click on a part of the screen means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Tab(usize),
+    Nav(PhoneNav),
+    Control(PhoneControl),
     Place(usize),
     Record(usize),
     /// A song of the open place.
     Song(usize),
+    /// The per-row action button on a song in touch mode.
+    SongMenu(usize),
     /// One that the search has found, by its row.
     Found(usize),
+    /// The per-row action button on a search hit in touch mode.
+    FoundMenu(usize),
     /// A part of what comes next, by the number of its first song.
     Queued(u32),
+    /// The per-row action button on a queued row in touch mode.
+    QueuedMenu(u32),
     /// A row of the menu, or of the names that are edited.
     Item(usize),
     /// A row of the list of commands.
     Choice(usize),
     /// The cover of the song that plays.
     Cover,
-    /// The playing title header (tapping opens the menu in touch mode).
+    /// The playing title header (tapping opens Now Playing in touch mode).
     Title,
     /// What is told of it.
     About,
@@ -141,6 +181,11 @@ impl Hit {
         !matches!(
             self,
             Hit::Tab(_)
+                | Hit::Nav(_)
+                | Hit::Control(_)
+                | Hit::SongMenu(_)
+                | Hit::FoundMenu(_)
+                | Hit::QueuedMenu(_)
                 | Hit::Item(_)
                 | Hit::Choice(_)
                 | Hit::Cover
@@ -351,6 +396,13 @@ pub struct App {
     pub tab: usize,
     /// While the screen of the song that plays is open, the list to go back to.
     pub song: Option<Pane>,
+    /// Active top-level page on narrow phone layouts (< 76 cols).
+    pub phone_page: PhonePage,
+    /// Free touch scroll offsets for Places (`index`) and Next (`queue`).
+    pub index_scroll: i32,
+    pub index_free: bool,
+    pub queue_scroll: i32,
+    pub queue_free: bool,
     pub hidden: Hidden,
     pub focus: Pane,
     pub typing: Option<(Typing, Typed)>,
@@ -498,6 +550,11 @@ impl App {
             resting: None,
             tab: 0,
             song: None,
+            phone_page: PhonePage::Library,
+            index_scroll: 0,
+            index_free: false,
+            queue_scroll: 0,
+            queue_free: false,
             hidden,
             focus: Pane::Records,
             typing: None,
@@ -1622,6 +1679,30 @@ impl App {
         }
     }
 
+    fn favorite_subject(&mut self) {
+        let Some(song) = self.subject().cloned() else {
+            return self.say("Nothing plays");
+        };
+        if song.on_phone() {
+            return self.say("Choose local songs for favorites");
+        }
+        let paths = [song.path.as_path()];
+        match self.browser.listening.toggle(&paths) {
+            Ok(added) => {
+                if let Some(dir) = &self.settings.sync {
+                    let _ = crate::sync::record_favorites(dir, &self.settings.folders, &paths, added);
+                }
+                self.browser.refresh_collections();
+                self.say(if added {
+                    "Added to favorites"
+                } else {
+                    "Removed from favorites"
+                });
+            }
+            Err(why) => self.complain(format!("{why:#}")),
+        }
+    }
+
     fn favorite(&mut self) {
         let (songs, _) = self.chosen(Scope::Chosen);
         if songs.is_empty() || songs.iter().any(|song| song.on_phone()) {
@@ -2701,6 +2782,74 @@ impl App {
         });
     }
 
+    /// Compact player menu opened from the phone bottom transport bar.
+    fn open_phone_menu(&mut self) {
+        let item = |(label, command): (&'static str, Command)| MenuItem {
+            label,
+            key: self.key_of(&command),
+            act: Act::Run(command),
+        };
+        let mut items = Vec::new();
+        if self.song.is_none() && self.queue.current().is_some() {
+            items.push(("Now playing", Command::Song));
+        }
+        if self.queue.current().is_some() {
+            items.push(("Go to album", Command::Locate));
+        }
+        items.push((
+            if self.queue.shuffled {
+                "Shuffle: on"
+            } else {
+                "Shuffle: off"
+            },
+            Command::Shuffle,
+        ));
+        items.push((
+            match self.queue.repeat {
+                crate::queue::Repeat::Off => "Repeat: off",
+                crate::queue::Repeat::All => "Repeat: all",
+                crate::queue::Repeat::One => "Repeat: one",
+            },
+            Command::Repeat,
+        ));
+        if self.tuning.is_on {
+            items.push((
+                if self.tuning.is_raw {
+                    "Use tuned sound"
+                } else {
+                    "Compare raw"
+                },
+                Command::Compare,
+            ));
+        }
+        if self.song.is_some() {
+            items.push((
+                if self.hidden.contains(Pane::Lyrics.name()) {
+                    "Show lyrics"
+                } else {
+                    "Hide lyrics"
+                },
+                Command::Lyrics(false),
+            ));
+        }
+        items.push(("Rescan library", Command::Rescan));
+        items.push(("Quit", Command::Quit));
+        let name = self
+            .subject()
+            .map(|song| song.title.clone())
+            .unwrap_or_else(|| "Player".into());
+        self.menu = Some(Menu {
+            sections: vec![Section {
+                name,
+                kind: "",
+                items: items.into_iter().map(item).collect(),
+            }],
+            at: 0,
+            pointer: None,
+            part: self.queued_row(),
+        });
+    }
+
     /// The part of the queue under the cursor, by its first song.
     fn queued_row(&self) -> Option<u32> {
         let part = self.coming_at().filter(|_| self.focus == Pane::Queue)?;
@@ -3102,10 +3251,12 @@ impl App {
         }
         match self.focus {
             Pane::Records => {
+                self.browser.browsing.scroll.free = false;
                 let songs = self.browser.songs().len();
                 self.browser.go_to(browser::step(self.browser.at(), by, songs));
             }
             Pane::Index => {
+                self.index_free = false;
                 // The device sits between folders and playlists and is never
                 // passed to the browser as a folder number.
                 let places = self.browser.places();
@@ -3131,6 +3282,7 @@ impl App {
             }
             Pane::Lyrics => self.move_lyric(by),
             Pane::Queue => {
+                self.queue_free = false;
                 let parts = self.queue.coming();
                 let here = self
                     .coming_at()
@@ -3179,12 +3331,14 @@ impl App {
     fn open_place(&mut self, place: usize) {
         self.awaited_place = None;
         self.index_row = IndexRow::Place;
+        self.browser.browsing.scroll.free = false;
         self.browser.go_to_place(place);
     }
 
     fn open_record(&mut self, record: usize) {
         self.awaited_place = None;
         self.index_row = IndexRow::Album;
+        self.browser.browsing.scroll.free = false;
         if let Some(songs) = self.browser.records().get(record) {
             self.browser.go_to(songs.start);
         }
@@ -3235,6 +3389,7 @@ impl App {
         self.tab = tab;
         self.hidden = hidden;
         self.focus = pane;
+        self.sync_phone_page();
         match to {
             Focus::Phone => self.index_row = IndexRow::Phone,
             Focus::Albums => self.index_row = IndexRow::Album,
@@ -3293,7 +3448,36 @@ impl App {
         };
         if let Some((pane, _)) = found {
             self.focus = *pane;
+            self.sync_phone_page();
         }
+    }
+
+    /// Whether the narrow phone single-page layout (`< 76` columns) is active.
+    pub fn is_phone_view(&self) -> bool {
+        self.screen.width > 0 && self.screen.width < 76
+    }
+
+    fn sync_phone_page(&mut self) {
+        match self.focus {
+            Pane::Index => self.phone_page = PhonePage::Places,
+            Pane::Records => self.phone_page = PhonePage::Library,
+            Pane::Queue => self.phone_page = PhonePage::Queue,
+            _ => {}
+        }
+    }
+
+    fn set_phone_page(&mut self, page: PhonePage) {
+        self.help = None;
+        self.menu = None;
+        if self.browser.search.is_some() {
+            self.end_search(false);
+        }
+        self.phone_page = page;
+        self.focus = match page {
+            PhonePage::Places => Pane::Index,
+            PhonePage::Library => Pane::Records,
+            PhonePage::Queue => Pane::Queue,
+        };
     }
 
     /// Keep the cursor in a list that is on screen, and out of one that is not.
@@ -3347,11 +3531,41 @@ impl App {
     pub fn place(&self, tab: usize, hidden: &Hidden, cursor: Option<Pane>) -> Placed {
         // Of a sound that is left alone there is nothing to show.
         let is_alone = !self.tuning.is_on && !hidden.contains(Pane::Tuning.name());
-        let more = is_alone.then(|| {
+        let mut extra = Vec::new();
+        if is_alone {
+            extra.push(Pane::Tuning.name());
+        }
+        if cursor.is_some() && self.is_phone_view() {
+            if self.song.is_some() {
+                // On the phone song screen, lyrics take the cover's full center
+                // slot while active instead of squeezing both panes.
+                if !hidden.contains(Pane::Lyrics.name()) {
+                    extra.push(Pane::Cover.name());
+                }
+            } else {
+                let page = if self.browser.search.is_some() {
+                    PhonePage::Library
+                } else {
+                    self.phone_page
+                };
+                match page {
+                    PhonePage::Places => {
+                        extra.extend([Pane::Records.name(), Pane::Queue.name()]);
+                    }
+                    PhonePage::Library => {
+                        extra.extend([Pane::Index.name(), Pane::Queue.name()]);
+                    }
+                    PhonePage::Queue => {
+                        extra.extend([Pane::Index.name(), Pane::Records.name()]);
+                    }
+                }
+            }
+        }
+        let more = (!extra.is_empty()).then(|| {
             hidden
                 .iter()
                 .cloned()
-                .chain([Pane::Tuning.name().to_string()])
+                .chain(extra.into_iter().map(String::from))
                 .collect()
         });
         let hidden = more.as_ref().unwrap_or(hidden);
@@ -3382,6 +3596,7 @@ impl App {
             self.tab = tab;
         }
         self.focus = pane;
+        self.sync_phone_page();
     }
 
     /// Open the screen of the song that plays, or close it.
@@ -3411,6 +3626,7 @@ impl App {
 
     fn locate(&mut self) {
         if let Some(song) = self.queue.current().cloned() {
+            self.browser.browsing.scroll.free = false;
             self.browser.locate(&song);
             self.index_row = IndexRow::Album;
             self.show_pane(Pane::Records);
@@ -3633,6 +3849,7 @@ impl App {
         self.typing = None;
         let search = self.browser.search.take();
         if let Some(song) = search.and_then(|search| search.hit()).filter(|_| go) {
+            self.browser.browsing.scroll.free = false;
             self.browser.go_to(song);
         }
     }
@@ -3646,19 +3863,89 @@ impl App {
         self.end_search(false);
     }
 
+    fn tap_nav(&mut self, nav: PhoneNav) {
+        match nav {
+            PhoneNav::Places => {
+                self.leave_song();
+                self.set_phone_page(PhonePage::Places);
+            }
+            PhoneNav::Library => {
+                self.leave_song();
+                self.set_phone_page(PhonePage::Library);
+            }
+            PhoneNav::Queue => {
+                self.leave_song();
+                self.set_phone_page(PhonePage::Queue);
+            }
+            PhoneNav::Search => {
+                if self.browser.search.is_some() {
+                    self.cancel_search();
+                } else {
+                    self.run(&Command::Search);
+                }
+            }
+            PhoneNav::Back => self.leave_song(),
+            PhoneNav::Lyrics => {
+                self.toggle_lyrics(false);
+                if !self.hidden.contains(Pane::Lyrics.name()) {
+                    self.focus = Pane::Lyrics;
+                }
+            }
+            PhoneNav::Compare => {
+                if self.tuning.is_on {
+                    self.compare();
+                } else {
+                    self.tune();
+                }
+            }
+        }
+    }
+
+    fn tap_control(&mut self, control: PhoneControl) {
+        match control {
+            PhoneControl::Previous => self.skip(Step::Previous),
+            PhoneControl::PlayPause => {
+                if self.playback.is_on() || self.phone.is_live() {
+                    self.pause();
+                } else {
+                    self.play_row();
+                }
+            }
+            PhoneControl::Next => self.skip(Step::Next),
+            PhoneControl::Tune => self.tune(),
+            PhoneControl::Favorite => self.favorite_subject(),
+            PhoneControl::Menu => self.open_phone_menu(),
+        }
+    }
+
     fn mouse(&mut self, mouse: MouseEvent) -> Next {
         let at = Position::new(mouse.column, mouse.row);
         let hit = self.hits.iter().find(|(r, _)| r.contains(at)).copied();
-        if self.menu.is_some() && matches!(mouse.kind, MouseEventKind::Down(_)) {
-            self.catch_up();
-            self.settle_menu();
-            return match hit {
-                Some((_, Hit::Item(row))) => self.choose(row),
-                _ => {
-                    self.menu = None;
-                    Next::Go
+        if let Some(menu) = &mut self.menu {
+            match mouse.kind {
+                MouseEventKind::Down(_) => {
+                    self.catch_up();
+                    self.settle_menu();
+                    return match hit {
+                        Some((_, Hit::Item(row))) => self.choose(row),
+                        _ => {
+                            self.menu = None;
+                            Next::Go
+                        }
+                    };
                 }
-            };
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                    let count = menu.items().count();
+                    let by = if mouse.kind == MouseEventKind::ScrollDown {
+                        1
+                    } else {
+                        -1
+                    };
+                    menu.at = browser::step(menu.at, by, count);
+                    return Next::Go;
+                }
+                _ => return Next::Go,
+            }
         }
         if let Some(form) = &mut self.form {
             if let (MouseEventKind::Down(MouseButton::Left), Some((_, Hit::Item(row)))) = (mouse.kind, hit) {
@@ -3679,12 +3966,13 @@ impl App {
                     return row.map_or(Next::Go, |row| self.obey_typed(&row.line));
                 }
                 (MouseEventKind::Down(_), _) => self.typing = None,
-                (MouseEventKind::ScrollDown, _) => self.step_typing(3),
-                (MouseEventKind::ScrollUp, _) => self.step_typing(-3),
+                (MouseEventKind::ScrollDown, _) => self.step_typing(if self.settings.touch.is_on() { 1 } else { 3 }),
+                (MouseEventKind::ScrollUp, _) => self.step_typing(if self.settings.touch.is_on() { -1 } else { -3 }),
                 _ => {}
             }
             return Next::Go;
         }
+        let touch = self.settings.touch.is_on();
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) if self.help.is_none() => {
                 // On its own screen the cover stands for the song.
@@ -3720,48 +4008,89 @@ impl App {
                     self.toggle_phone(false);
                 }
                 Some((_, Hit::Tab(tab))) => self.open_view(&ViewChoice::Number(tab + 1)),
-                Some((_, Hit::Cover)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => self.turn_song(),
-                Some((_, Hit::Title))
-                    if !matches!(mouse.kind, MouseEventKind::Drag(_))
-                        && self.settings.touch.is_on()
-                        && self.subject().is_some() =>
-                {
-                    self.focus = Pane::About;
+                Some((_, Hit::Nav(nav))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => self.tap_nav(nav),
+                Some((_, Hit::Control(control))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.tap_control(control)
+                }
+                Some((_, Hit::SongMenu(song))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.end_search(false);
+                    self.go_to_row(Hit::Song(song));
                     self.open_menu();
                 }
+                Some((_, Hit::FoundMenu(row))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.go_to_row(Hit::Found(row));
+                    self.open_menu();
+                }
+                Some((_, Hit::QueuedMenu(id))) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
+                    self.end_search(false);
+                    self.go_to_row(Hit::Queued(id));
+                    self.open_menu();
+                }
+                Some((_, Hit::Cover)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => self.turn_song(),
+                Some((_, Hit::Title)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) && touch => {
+                    self.turn_song();
+                }
                 Some((_, hit)) if !matches!(mouse.kind, MouseEventKind::Drag(_)) => {
-                    // The first click may have moved the page. The second is
-                    // meant for the row that the first one chose. In touch mode
-                    // tapping an already-selected row activates it without a
-                    // double-click timing window.
-                    let touch_again = self.settings.touch.is_on() && self.is_selected(hit);
-                    let before = self.clicked.replace((at, Instant::now(), hit));
-                    let again = before
-                        .filter(|(place, when, _)| *place == at && when.elapsed() < DOUBLE)
-                        .map(|(_, _, row)| row)
-                        .or_else(|| touch_again.then_some(hit));
-                    match again {
-                        Some(row) => {
-                            self.clicked = None;
-                            if matches!(row, Hit::Found(_)) {
-                                self.go_to_row(row);
-                                self.end_search(true);
-                            } else {
+                    if touch {
+                        self.clicked = None;
+                        match hit {
+                            Hit::Place(_) | Hit::Record(_) => {
+                                self.go_to_row(hit);
+                                if self.is_phone_view() {
+                                    self.set_phone_page(PhonePage::Library);
+                                }
+                            }
+                            Hit::Found(row) => {
+                                let is_artist = self
+                                    .browser
+                                    .search
+                                    .as_ref()
+                                    .is_some_and(|s| s.artists.get(row).is_some());
+                                self.go_to_row(Hit::Found(row));
+                                if is_artist {
+                                    self.end_search(true);
+                                } else {
+                                    self.play_row();
+                                }
+                            }
+                            Hit::Song(_) | Hit::Queued(_) => {
                                 self.end_search(false);
-                                self.go_to_row(row);
+                                self.go_to_row(hit);
                                 self.play_row();
                             }
+                            _ => self.go_to_row(hit),
                         }
-                        None => self.go_to_row(hit),
+                    } else {
+                        // The first click may have moved the page. The second is
+                        // meant for the row that the first one chose.
+                        let before = self.clicked.replace((at, Instant::now(), hit));
+                        let again = before
+                            .filter(|(place, when, _)| *place == at && when.elapsed() < DOUBLE)
+                            .map(|(_, _, row)| row);
+                        match again {
+                            Some(row) => {
+                                self.clicked = None;
+                                if matches!(row, Hit::Found(_)) {
+                                    self.go_to_row(row);
+                                    self.end_search(true);
+                                } else {
+                                    self.end_search(false);
+                                    self.go_to_row(row);
+                                    self.play_row();
+                                }
+                            }
+                            None => self.go_to_row(hit),
+                        }
                     }
                 }
                 _ => {}
             },
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if self.menu.is_none() => {
+                let step = if touch { 1 } else { 3 };
                 let by = if mouse.kind == MouseEventKind::ScrollDown {
-                    3
+                    step
                 } else {
-                    -3
+                    -step
                 };
                 if let Some(top) = self.help {
                     self.help = Some(top.saturating_add_signed(by as isize));
@@ -3777,37 +4106,32 @@ impl App {
                     // A search has the cursor until it ends.
                     Some(pane) if self.browser.search.is_some() && pane != Pane::Records => {}
                     Some(pane) if !self.has_rows(pane) => {}
+                    Some(Pane::Records) if touch && self.browser.search.is_none() => {
+                        self.focus = Pane::Records;
+                        self.browser.browsing.scroll.free = true;
+                        self.browser.browsing.scroll.top = (self.browser.browsing.scroll.top + by).max(0);
+                    }
+                    Some(Pane::Index) if touch => {
+                        self.focus = Pane::Index;
+                        self.index_free = true;
+                        self.index_scroll = (self.index_scroll + by).max(0);
+                    }
+                    Some(Pane::Queue) if touch => {
+                        self.focus = Pane::Queue;
+                        self.queue_free = true;
+                        self.queue_scroll = (self.queue_scroll + by).max(0);
+                    }
                     Some(pane) => {
                         self.focus = pane;
                         self.step(by);
                     }
+                    None if touch => {}
                     None => self.turn_volume(Volume::By(f64::from(-by))),
                 }
             }
             _ => {}
         }
         Next::Go
-    }
-
-    fn is_selected(&self, hit: Hit) -> bool {
-        match hit {
-            Hit::Found(row) => self.browser.search.as_ref().is_some_and(|s| s.at == row),
-            Hit::Place(row) => {
-                self.focus == Pane::Index && self.index_row == IndexRow::Place && self.browser.open_place() == row
-            }
-            Hit::Record(row) => {
-                self.focus == Pane::Index
-                    && self.index_row == IndexRow::Album
-                    && self
-                        .browser
-                        .records()
-                        .get(row)
-                        .is_some_and(|r| r.contains(&self.browser.at()))
-            }
-            Hit::Song(song) => self.focus == Pane::Records && self.browser.at() == song,
-            Hit::Queued(id) => self.focus == Pane::Queue && self.queue_at == id,
-            _ => false,
-        }
     }
 
     /// Put the cursor on a row. One outside of what a search has found ends the
@@ -3845,6 +4169,11 @@ impl App {
             }
             Hit::About => Pane::About,
             Hit::Tab(_)
+            | Hit::Nav(_)
+            | Hit::Control(_)
+            | Hit::SongMenu(_)
+            | Hit::FoundMenu(_)
+            | Hit::QueuedMenu(_)
             | Hit::Item(_)
             | Hit::Choice(_)
             | Hit::Cover
@@ -3855,6 +4184,7 @@ impl App {
                 return;
             }
         };
+        self.sync_phone_page();
     }
 
     /// The page of keys covers the lists, so commands for them turn the page or
@@ -3958,7 +4288,8 @@ impl App {
             Command::Rows(by) => self.step(*by),
             Command::Pages(by) => self.step(by * self.page()),
             Command::Artist(step) | Command::Album(step) => {
-                self.browser.jump(*step, matches!(command, Command::Artist(_)))
+                self.browser.browsing.scroll.free = false;
+                self.browser.jump(*step, matches!(command, Command::Artist(_)));
             }
             Command::Top => self.step(i32::MIN),
             Command::Bottom => self.step(i32::MAX),
