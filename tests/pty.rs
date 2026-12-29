@@ -388,6 +388,9 @@ fn blind_comparison_writes_aligned_level_matched_audio_and_preserves_prior_trial
     let done = run("0..1");
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
     let levels = ["A.wav", "B.wav"].map(|file| {
+        let bytes = fs::read(trial.join(file)).unwrap();
+        assert_eq!(&bytes[36..40], b"fact");
+        assert_eq!(u32::from_le_bytes(bytes[44..48].try_into().unwrap()), 48000);
         let out = Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(trial.join(file))
@@ -526,22 +529,39 @@ impl Sound {
         let kept = heard.clone();
         std::thread::spawn(move || {
             // mpv opens it anew for each kind of samples.
-            while let Ok(mut pipe) = File::open(&pipe) {
-                let mut header = [0u8; 68];
-                if pipe.read_exact(&mut header).is_err() || header[34] != 32 {
-                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-                    continue;
+            while let Ok(pipe) = File::open(&pipe) {
+                let mut pipe = std::io::BufReader::new(pipe);
+                let mut integer = false;
+                let mut frame = [0; 8];
+                let mut samples = Vec::with_capacity(Sound::RATE / 50);
+                while pipe.read_exact(&mut frame).is_ok() {
+                    // A second writer may open the FIFO before the reader
+                    // sees EOF. Its WAVE header is not a stereo sample.
+                    if &frame[..4] == b"RIFF" {
+                        let mut header = [0; 60];
+                        if pipe.read_exact(&mut header).is_err() {
+                            break;
+                        }
+                        assert_eq!(&header[..4], b"WAVE");
+                        if header[26] != 32 {
+                            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                            break;
+                        }
+                        integer = header[36] == 1;
+                        continue;
+                    }
+                    let bytes = frame[..4].try_into().unwrap();
+                    samples.push(if integer {
+                        i32::from_le_bytes(bytes) as f32 / 2147483648.
+                    } else {
+                        f32::from_le_bytes(bytes)
+                    });
+                    if samples.len() == Sound::RATE / 50 {
+                        kept.lock().unwrap().append(&mut samples);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
-                let mut bytes = vec![0u8; Sound::RATE / 50 * 8];
-                while pipe.read_exact(&mut bytes).is_ok() {
-                    let left = bytes
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|both| both[..4].try_into().unwrap());
-                    kept.lock().unwrap().extend(left.map(f32::from_ne_bytes));
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                kept.lock().unwrap().append(&mut samples);
             }
         });
         Sound(heard)
@@ -594,6 +614,10 @@ impl Sound {
 /// mutty playing songs of two tones over and over, tuned, and with much more bass
 /// than they have. Each runs on into the next.
 fn tuned(test: &str, songs: &[&str], secs: u32) -> (Term, Sound) {
+    tones(test, songs, secs, "[tuning]\non = true\nbass = 9", "")
+}
+
+fn tones(test: &str, songs: &[&str], secs: u32, tuning: &str, audio: &str) -> (Term, Sound) {
     let home = home(test);
     let mut command = Command::new(BIN);
     for (at, name) in songs.iter().enumerate() {
@@ -606,20 +630,90 @@ fn tuned(test: &str, songs: &[&str], secs: u32) -> (Term, Sound) {
                 Sound::RATE
             ))
             .args(["-metadata", "album=Tones", "-metadata", &format!("track={}", at + 1)])
+            .args(
+                (!audio.is_empty())
+                    .then_some(["-metadata", "REPLAYGAIN_TRACK_GAIN=-12.00 dB"])
+                    .into_iter()
+                    .flatten(),
+            )
             .arg(&song)
             .status();
         assert!(made.unwrap().success());
         command.arg(song);
     }
-    settings(&home, "[tuning]\non = true\nbass = 9");
+    settings(&home, tuning);
     let config = home.join("config/mutty/config.toml");
     let text = fs::read_to_string(&config).unwrap();
-    fs::write(config, text.replace("\"null\"", "\"pcm\"")).unwrap();
+    fs::write(config, text.replace("\"null\"", &format!("\"pcm\"\n{audio}"))).unwrap();
     let sound = Sound::of(&home);
     let mut t = Term::run(home, command);
     t.see("0:0");
-    t.keys("r");
+    if audio.is_empty() {
+        t.keys("r");
+    }
     (t, sound)
+}
+
+#[test]
+fn live_replaygain_follows_the_tuning_switch() {
+    let (mut t, sound) = tones(
+        "live-rg",
+        &["1.flac"],
+        60,
+        "[tuning]\non = false",
+        "volume = 100\nreplaygain = \"track\"",
+    );
+    let peak = || {
+        sound
+            .0
+            .lock()
+            .unwrap()
+            .last_chunk::<{ Sound::STRETCH }>()
+            .map(|s| s.iter().map(|v| v.abs()).fold(0., f32::max))
+            .unwrap_or_default()
+    };
+    sound.until("tag gain", &|_| peak() > 0. && peak() < 0.06);
+    t.keys("S");
+    t.see("Tuned");
+    sound.until("live gain removed", &|_| peak() > 0.10);
+    t.keys("S");
+    sound.until("live gain restored", &|_| peak() < 0.06);
+}
+
+#[test]
+fn live_tuning_reload_reaches_the_playing_song() {
+    let (t, sound) = tuned("live-taste", &["1.flac"], 60);
+    sound.until("bass", &|d| d > 5.);
+    let path = t.home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("bass = 9", "bass = -9");
+    fs::write(t.home.join("next"), text).unwrap();
+    fs::rename(t.home.join("next"), path).unwrap();
+    t.see("Settings loaded");
+    sound.until("new bass", &|d| d < -4.);
+}
+
+#[test]
+fn headphones_carry_over_to_the_next_song_and_survive_reload() {
+    let (mut t, sound) = tones(
+        "live-profile",
+        &["1.flac", "2.flac"],
+        30,
+        "views = [\"meter\"]\n[view.meter]\nrows = \"1 1fr\"\ndraw = \"title-small\\ntuning\"\n[tuning]\non = true\nbass = 9",
+        "",
+    );
+    sound.until("bass", &|d| d > 5.);
+    fs::write(t.home.join("phones.txt"), "GraphicEQ: 20 -15; 150 -15; 500 0; 10000 0").unwrap();
+    t.keys(":headphones phones.txt\r");
+    t.see("Headphones: phones.txt");
+    sound.until("profile", &|d| d < 0.);
+    let path = t.home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(t.home.join("next"), format!("{text}\n# reload")).unwrap();
+    fs::rename(t.home.join("next"), path).unwrap();
+    t.see("Settings loaded");
+    assert!(t.see("2/2").contains("phones"));
+    sound.goes_on();
+    assert!(sound.difference().unwrap() < 0.);
 }
 
 #[test]
@@ -2261,6 +2355,31 @@ fn the_open_place_is_open_the_next_time() {
     let t = t.again(&[]);
     t.see("Orchard");
     t.until("the second folder", one);
+}
+
+#[test]
+fn headphone_choice_survives_restart_until_the_file_changes() {
+    let dir = home("remember-phones");
+    let config = dir.join("config/mutty/config.toml");
+    let text = format!(
+        "folders = [{:?}]\nviews=[\"meter\"]\n[view.meter]\nrows=\"1 1fr\"\ndraw=\"title-small\\ntuning\"\n[tuning]\non=true\n[audio]\noutput=\"null\"\n",
+        music()
+    );
+    fs::write(&config, &text).unwrap();
+    let mut t = Term::run(dir.clone(), Command::new(BIN));
+    t.see("Harbour");
+    t.keys(":headphones cmf-buds-pro-2\r");
+    t.see("EQ + cmf-buds-pro-2");
+    let t = t.again(&[]);
+    t.see("EQ + cmf-buds-pro-2");
+    fs::write(dir.join("new.txt"), "GraphicEQ: 20 -3; 1000 0").unwrap();
+    fs::write(
+        dir.join("changed"),
+        text.replace("on=true", "on=true\nheadphones=\"new.txt\""),
+    )
+    .unwrap();
+    fs::rename(dir.join("changed"), config).unwrap();
+    t.see("EQ + new");
 }
 
 #[test]

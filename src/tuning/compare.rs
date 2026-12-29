@@ -13,7 +13,7 @@ use mutty_filter::chain::{Chain, heard};
 use super::measure::Loudness;
 use super::{RATE, Taste, find};
 use crate::analysis::listen_range;
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+const HEADER: u32 = 56;
 
 struct Passage {
     meter: Loudness,
@@ -24,7 +24,7 @@ struct Passage {
 impl Passage {
     fn new(path: &Path) -> Result<Self> {
         let mut audio = BufWriter::new(File::create_new(path)?);
-        audio.write_all(&[0; 44])?;
+        audio.write_all(&[0; HEADER as usize])?;
         Ok(Self {
             meter: Loudness::new(),
             peak: 0.0,
@@ -52,22 +52,24 @@ impl Passage {
     fn finish(mut self, target: f64) -> Result<()> {
         let gain = 10_f32.powf(((target - self.level()?) / 20.0) as f32);
         self.audio.flush()?;
-        let size = u32::try_from(self.audio.stream_position()? - 44)?;
+        let size = u32::try_from(self.audio.stream_position()? - u64::from(HEADER))?;
         self.audio.rewind()?;
         let mut out = self.audio;
         out.write_all(b"RIFF")?;
-        out.write_all(&(size + 36).to_le_bytes())?;
+        out.write_all(&(size + HEADER - 8).to_le_bytes())?;
         out.write_all(b"WAVEfmt \x10\0\0\0\x03\0\x02\0")?;
         out.write_all(&(RATE as u32).to_le_bytes())?;
         out.write_all(&(RATE as u32 * 8).to_le_bytes())?;
-        out.write_all(b"\x08\0\x20\0data")?;
+        out.write_all(b"\x08\0\x20\0fact\x04\0\0\0")?;
+        out.write_all(&(size / 8).to_le_bytes())?;
+        out.write_all(b"data")?;
         out.write_all(&size.to_le_bytes())?;
         out.flush()?;
         // Positional reads leave the writer's offset alone.
-        let mut offset = 44;
+        let mut offset = u64::from(HEADER);
         let mut bytes = [0; 65536];
-        while offset < u64::from(size) + 44 {
-            let count = bytes.len().min((u64::from(size) + 44 - offset) as usize);
+        while offset < u64::from(size + HEADER) {
+            let count = bytes.len().min((u64::from(size + HEADER) - offset) as usize);
             out.get_ref().read_exact_at(&mut bytes[..count], offset)?;
             for frame in bytes[..count].as_chunks_mut::<4>().0 {
                 *frame = (f32::from_le_bytes(*frame) * gain).to_le_bytes();
@@ -91,7 +93,7 @@ pub fn render(file: &Path, out: &Path, range: &str, taste: &Taste) -> Result<Str
     };
     let (start, end) = (frame(a)?, frame(b)?);
     ensure!(
-        start < end && end - start <= u64::from(u32::MAX - 36) / 8,
+        start < end && end - start <= u64::from(u32::MAX - HEADER) / 8,
         "Invalid range for a stereo WAV file"
     );
     ensure!(file.is_file(), "Choose a local song");
@@ -103,7 +105,7 @@ pub fn render(file: &Path, out: &Path, range: &str, taste: &Taste) -> Result<Str
         .create(&staging)
         .with_context(|| format!("Cannot prepare {}", out.display()))?;
     let result = trial(&file, &staging, start, end, taste).and_then(|report| {
-        renameat_with(CWD, &staging, CWD, out, RenameFlags::NOREPLACE)?;
+        crate::files::rename_new(&staging, out)?;
         Ok(report)
     });
     if result.is_err() {
@@ -140,7 +142,9 @@ fn trial(file: &Path, out: &Path, start: u64, end: u64, taste: &Taste) -> Result
         Ok(())
     };
     // Play in from the beginning so dynamics and filters are already warm.
-    let until = ((end as f64 + delay as f64) / RATE as f64).to_string();
+    // mpv stops on packet boundaries. Decode beyond the requested window
+    // and let the frame counters above select the exact interval.
+    let until = (1. + (end as f64 + delay as f64) / RATE as f64).to_string();
     listen_range(file, RATE, None, Some(&until), &cancel, |pairs| {
         for &pair in pairs {
             if result.is_err() {

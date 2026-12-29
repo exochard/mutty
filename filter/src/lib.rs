@@ -106,6 +106,19 @@ static FILTER: Descriptor = Descriptor {
 /// mutty plays, and only that one has the filter.
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
+// Only the serial travels through mpv during playback. A superseded
+// command can see either its own complete recipe or none at all.
+static PENDING: Mutex<Option<(f32, Recipe)>> = Mutex::new(None);
+
+/// # Safety
+/// The caller supplies NUMBERS readable floats for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mutty_publish(serial: f32, values: *const [f32; NUMBERS]) {
+    // SAFETY: the player owns the array until we return.
+    let recipe = Recipe::from_numbers(unsafe { *values });
+    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some((serial, recipe));
+}
+
 struct Kept {
     chain: Chain,
     song: f32,
@@ -124,13 +137,21 @@ impl Kept {
     /// one that was sent since holds.
     fn hear(&mut self, controls: [f32; CONTROLS], is_new: bool) {
         let (song, sent) = (controls[SONG], controls[SENT]);
+        let had_chain = self.song.is_finite();
         let is_another = song != self.song;
         let mut recipe = self.chain.recipe();
-        if is_another || sent > self.sent {
+        if is_another {
             recipe = Recipe::from_numbers(std::array::from_fn(|i| controls[i]));
-            (self.song, self.sent) = (song, sent);
+            (self.song, self.sent) = (song, 0.);
         }
-        let runs_on = !is_new || is_another && controls[JOINED] != 0.0;
+        if sent > self.sent
+            && let Some((id, update)) = *PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+            && id == sent
+        {
+            recipe = update;
+            self.sent = sent;
+        }
+        let runs_on = !is_new || is_another && controls[JOINED] != 0.0 && had_chain;
         if runs_on {
             self.chain.follow(recipe);
         } else {
@@ -232,7 +253,8 @@ mod tests {
 
         fn send(&mut self, level: f32, sent: f32) {
             let recipe = Recipe { level, ..Recipe::PLAIN };
-            self.controls[..NUMBERS].copy_from_slice(&recipe.to_numbers());
+            // SAFETY: the array is copied during this call.
+            unsafe { mutty_publish(sent, &recipe.to_numbers()) };
             self.controls[SENT] = sent;
         }
 
@@ -256,6 +278,11 @@ mod tests {
     fn the_last_recipe_sent_holds_until_the_next_song() {
         let mut host = Host::new(-3.0, [1.0, 0.0, 0.0]);
         assert_eq!(host.run(), (-3.0, 0.0));
+        // An incomplete update must never enter a running chain.
+        host.controls[SENT] = 0.5;
+        host.controls[0] = 7.;
+        host.run();
+        assert_eq!(KEPT.lock().unwrap().as_ref().unwrap().chain.recipe().tone[0], 0.);
         host.send(5.0, 1.0);
         assert_eq!(host.run().0, 5.0);
         // After a seek mpv makes it anew, as it was made for this song.
@@ -267,6 +294,14 @@ mod tests {
         // A song that this one runs into goes on with the end of it.
         let (level, first) = Host::new(1.0, [2.0, 0.0, 1.0]).run();
         assert!(level == 1.0 && first > 0.05, "{first}");
+        let mut changed = Host::new(-8., [4., 0., 1.]);
+        // SAFETY: this test owns the live host instance.
+        unsafe {
+            (*changed.instance.cast::<Instance>()).rate = 44100.;
+        }
+        changed.controls[NUMBERS - 1] = 0.6;
+        changed.run();
+        assert!((changed.sound[2][470] - 0.03981).abs() < 0.0001);
         // One that is chosen does not.
         assert_eq!(Host::new(2.0, [3.0, 0.0, 0.0]).run(), (2.0, 0.0));
     }

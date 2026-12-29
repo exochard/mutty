@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analysis::listen;
 use crate::engine;
-use crate::library::{Song, pack, read_kept, write_whole};
+use crate::library::{Song, read_kept};
 use crate::mpv::{EndReason, Event, Load};
 
 pub mod compare;
@@ -41,7 +41,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -94,10 +94,8 @@ impl Tuning {
         if !self.is_on {
             return None;
         }
-        // Within a record the change is not to be noticed.
-        let is_same = before.is_some_and(|before| !song.album.is_empty() && before.record() == song.record());
         let recipe = Recipe {
-            glide: if is_same { EASE } else { 0.0 },
+            glide: if before.is_some() { EASE } else { 0.0 },
             ..self.recipe(song, taste).unwrap_or(Recipe::PLAIN)
         };
         // Without memory for it the song plays as it is.
@@ -106,12 +104,14 @@ impl Tuning {
 
     /// What the filter of a song that plays is sent, so that it goes over to the
     /// recipe that holds by now.
-    pub fn sent(&self, song: &Song, taste: &Taste) -> Option<impl Iterator<Item = (usize, f32)> + use<>> {
+    pub fn sent(&self, song: &Song, taste: &Taste) -> Option<f32> {
         let recipe = self.recipe(song, taste).filter(|_| self.is_on)?;
-        let recipe = Recipe { glide: EASE, ..recipe };
-        let controls = controls(recipe, 0.0, self.next_number(), false).into_iter().enumerate();
-        // The number of this recipe comes last, when all of it is there.
-        Some(controls.filter(|(at, _)| *at < SONG || *at == SENT))
+        let serial = self.next_number();
+        let publish = PUBLISH.get()?;
+        // SAFETY: both sides are built from the same chain module. The
+        // library copies this array before returning.
+        unsafe { publish(serial, &Recipe { glide: EASE, ..recipe }.to_numbers()) };
+        Some(serial)
     }
 
     /// Hear the first song that is not known, and `tell` when it is. Those needed
@@ -180,8 +180,9 @@ impl Tuning {
 
 /// Recipes by song. One that could not be heard has none, and is not tried again
 /// before its disk comes back.
+type Snapshot = Vec<(Vec<u8>, Entry, Vec<f32>)>;
 struct Known {
-    kept: PathBuf,
+    writer: crate::cache::Writer<Snapshot>,
     songs: HashMap<PathBuf, (Entry, Option<[f32; NUMBERS]>)>,
 }
 
@@ -200,7 +201,7 @@ impl Entry {
 
 impl Known {
     fn read(kept: PathBuf) -> Self {
-        let songs: Vec<(Vec<u8>, Entry, Vec<f32>)> = read_kept(&kept, VERSION).unwrap_or_default();
+        let songs: Snapshot = read_kept(&kept, VERSION).unwrap_or_default();
         let songs = songs.into_iter().filter_map(|(path, entry, numbers)| {
             Some((
                 PathBuf::from(OsString::from_vec(path)),
@@ -209,7 +210,7 @@ impl Known {
         });
         Known {
             songs: songs.collect(),
-            kept,
+            writer: crate::cache::Writer::new(kept, VERSION),
         }
     }
 
@@ -239,11 +240,9 @@ impl Known {
             if !path.is_absolute() {
                 return None;
             }
-            Some((path.as_os_str().as_bytes(), entry, numbers.as_ref()?.as_slice()))
+            Some((path.as_os_str().as_bytes().to_vec(), *entry, numbers.as_ref()?.to_vec()))
         });
-        let songs: Vec<_> = songs.collect();
-        // Not kept, it is only found again the next time.
-        let _ = pack(VERSION, &songs).and_then(|bytes| write_whole(&self.kept, &bytes));
+        self.writer.save(songs.collect());
     }
 }
 
@@ -310,7 +309,7 @@ pub fn tone_at(recipe: &Recipe, at: f64) -> f64 {
         .iter()
         .enumerate()
         .filter(|(_, gain)| gain.abs() > 1e-4)
-        .map(|(band, gain)| Filter::tone(rate, band, (*gain).into()).gain(rate, at))
+        .map(|(band, gain)| recipe.bands[band].filter(rate, band, (*gain).into()).gain(rate, at))
         .sum();
     stage1 + stage2
 }
@@ -337,15 +336,39 @@ fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
     ))
 }
 
+type Publish = unsafe extern "C" fn(f32, *const [f32; NUMBERS]);
+static PUBLISH: OnceLock<Publish> = OnceLock::new();
+
+fn publisher() -> Result<Publish> {
+    let path = std::ffi::CString::new(format!("/proc/self/fd/{}", library()?.as_raw_fd()))?;
+    // SAFETY: this is our embedded library, kept loaded by -z nodelete.
+    // The exported symbol has exactly the Publish ABI in filter/src/lib.rs.
+    unsafe {
+        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW);
+        ensure!(!handle.is_null(), "Cannot open tuning filter");
+        let symbol = libc::dlsym(handle, c"mutty_publish".as_ptr());
+        libc::dlclose(handle);
+        ensure!(!symbol.is_null(), "Missing tuning control");
+        Ok(std::mem::transmute::<*mut libc::c_void, Publish>(symbol))
+    }
+}
+
 /// Whether this mpv can load the filter: it needs an ffmpeg with LADSPA.
 pub fn check() -> Result<()> {
+    if PUBLISH.get().is_some() {
+        return Ok(());
+    }
+    let publish = publisher()?;
     let filter = written(controls(Recipe::PLAIN, 0.0, 0.0, false))?;
     // Into a file it goes faster than through an output that keeps time.
     let core = engine::core(&[("ao", "pcm"), ("ao-pcm-file", "/dev/null"), ("af", &filter)])?;
     core.load(Path::new("av://lavfi:anullsrc=d=0.05"), Load::Now, &[])?;
     loop {
         match core.wait_event(-1.0) {
-            Event::EndFile(_, EndReason::Eof) => return Ok(()),
+            Event::EndFile(_, EndReason::Eof) => {
+                PUBLISH.get_or_init(|| publish);
+                return Ok(());
+            }
             Event::EndFile(..) | Event::Shutdown => bail!("no LADSPA in the ffmpeg of this mpv"),
             _ => {}
         }
@@ -442,6 +465,7 @@ mod tests {
             found: OnceLock::from(Some(recipe)),
             cancelled: AtomicBool::new(false),
         });
+        drop(known);
         let known = Known::read(kept);
         assert_eq!(known.find(&song, even.key()), Some(Some(recipe)));
         assert_eq!(
@@ -458,6 +482,17 @@ mod tests {
         song.size += 1;
         assert_eq!(known.find(&song, even.key()), None);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn unretained_phone_lookahead_never_starts_a_decoder() {
+        let mut tuning = Tuning::new(PathBuf::from("/nowhere/tuning"));
+        tuning.is_on = true;
+        let song = by_place(Path::new("mutty-phone://88/42"), Path::new("/"));
+        tuning.listen([], [&song], &even(), || {});
+        assert!(tuning.at_work.is_none());
+        tuning.listen([&song], [], &even(), || {});
+        assert!(tuning.at_work.is_none());
     }
 
     #[test]
@@ -485,17 +520,6 @@ mod tests {
         listen(&mut tuning);
         assert!(tuning.is_listening(&song));
         let _ = std::fs::remove_file(kept);
-    }
-
-    #[test]
-    fn unretained_phone_lookahead_never_starts_a_decoder() {
-        let mut tuning = Tuning::new(PathBuf::from("/nowhere/tuning"));
-        tuning.is_on = true;
-        let song = by_place(Path::new("mutty-phone://88/42"), Path::new("/"));
-        tuning.listen([], [&song], &even(), || {});
-        assert!(tuning.at_work.is_none());
-        tuning.listen([&song], [], &even(), || {});
-        assert!(tuning.at_work.is_none());
     }
 
     #[test]
@@ -554,6 +578,7 @@ mod tests {
         tuning.known.save();
         let keep = HashSet::from([kept_song.path.as_path()]);
         tuning.prune_folder(Path::new("/lib/a"), &keep);
+        drop(tuning);
         let reloaded = Known::read(kept.clone());
         assert!(reloaded.find(&kept_song, even.key()).is_some());
         assert!(reloaded.find(&gone_song, even.key()).is_none());

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use mutty_filter::chain::Filter;
+use mutty_filter::chain::{Band, CENTRES, Shape};
 
 use super::measure::{RATE, STEPS, frequency};
 
@@ -16,6 +16,8 @@ pub struct Headphones {
     pub curve: [f64; STEPS],
     /// Stable hash of `curve`, kept in recipe caches instead of the array.
     pub id: u64,
+    pub filters: Vec<(Band, f32)>,
+    pub preamp: f32,
 }
 
 /// Built-in headphone profiles.
@@ -83,13 +85,28 @@ impl Headphones {
             );
             return Ok(Self::from_points(&points));
         }
-        let filters = parse_parametric(text).with_context(|| name.display().to_string())?;
+        let (filters, preamp) = parse_parametric(text).with_context(|| name.display().to_string())?;
         ensure!(
             !filters.is_empty(),
             "{}: expected an AutoEq GraphicEQ.txt or ParametricEQ.txt file",
             name.display()
         );
-        Ok(Self::from_filters(&filters))
+        ensure!(
+            filters.len() <= CENTRES.len(),
+            "{}: more filters than the {} headphone bands",
+            name.display(),
+            CENTRES.len()
+        );
+        let mut hp = Self::from_filters(&filters);
+        hp.filters = filters;
+        hp.preamp = preamp;
+        for (band, gain) in &hp.filters {
+            for v in [band.hz, band.q, band.kind as u8 as f32, *gain] {
+                hp.id = (hp.id ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hp.id = (hp.id ^ u64::from(preamp.to_bits())).max(1);
+        Ok(hp)
     }
 
     fn from_points(points: &[(f64, f64)]) -> Self {
@@ -99,9 +116,14 @@ impl Headphones {
         Self::new(curve)
     }
 
-    fn from_filters(filters: &[Filter]) -> Self {
+    fn from_filters(filters: &[(Band, f32)]) -> Self {
         let rate = RATE as f64;
-        let at = |freq: f64| filters.iter().map(|f| f.gain(rate, freq)).sum::<f64>();
+        let at = |freq: f64| {
+            filters
+                .iter()
+                .map(|(band, g)| band.filter(rate, 0, (*g).into()).gain(rate, freq))
+                .sum::<f64>()
+        };
         let anchor = at(1000.0);
         let curve = std::array::from_fn(|step| (at(frequency(step)) - anchor).clamp(-15.0, 15.0));
         Self::new(curve)
@@ -119,7 +141,12 @@ impl Headphones {
             }
         }
         // 0 is reserved for "no headphone correction".
-        Headphones { curve, id: hash.max(1) }
+        Headphones {
+            curve,
+            id: hash.max(1),
+            filters: Vec::new(),
+            preamp: 0.,
+        }
     }
 }
 
@@ -169,11 +196,26 @@ fn parse_graphic(rest: &str) -> Result<Vec<(f64, f64)>> {
     Ok(points)
 }
 
-fn parse_parametric(text: &str) -> Result<Vec<Filter>> {
+fn parse_parametric(text: &str) -> Result<(Vec<(Band, f32)>, f32)> {
+    let mut preamp = 0f32;
     let rate = RATE as f64;
     let mut filters = Vec::new();
     for line in text.lines() {
         let line = line.trim();
+        if let Some(value) = line.strip_prefix("Preamp:") {
+            preamp = value
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches("dB")
+                .parse()
+                .context("invalid Preamp")?;
+            ensure!(
+                preamp.is_finite() && mutty_filter::chain::factor(preamp.into()).is_normal(),
+                "invalid Preamp"
+            );
+            continue;
+        }
         if !line.starts_with("Filter ") {
             continue;
         }
@@ -187,7 +229,12 @@ fn parse_parametric(text: &str) -> Result<Vec<Filter>> {
         let Some(&kind) = tokens.get(1) else { continue };
         let value = |key: &str| -> Option<f64> {
             let pos = tokens.iter().position(|t| *t == key)?;
-            tokens.get(pos + 1)?.parse().ok()
+            tokens
+                .get(pos + 1)?
+                .trim_end_matches("Hz")
+                .trim_end_matches("dB")
+                .parse()
+                .ok()
         };
         let Some(fc) = value("Fc").filter(|f| *f > 0.0 && *f < rate / 2.0) else {
             bail!("missing or invalid Fc in {line:?}");
@@ -195,17 +242,33 @@ fn parse_parametric(text: &str) -> Result<Vec<Filter>> {
         let Some(gain) = value("Gain").filter(|g| g.is_finite()) else {
             bail!("missing or invalid Gain in {line:?}");
         };
-        let q = value("Q").unwrap_or(std::f64::consts::FRAC_1_SQRT_2);
+        let q = if tokens.contains(&"Q") {
+            value("Q").context("invalid Q")?
+        } else {
+            std::f64::consts::FRAC_1_SQRT_2
+        };
         ensure!(q > 0.0 && q.is_finite(), "invalid Q in {line:?}");
-        let filter = match kind {
-            "PK" | "PEQ" => Filter::peak(rate, fc, q, gain),
-            "LSC" | "LS" => Filter::shelf(rate, fc, q, gain, false),
-            "HSC" | "HS" => Filter::shelf(rate, fc, q, gain, true),
+        let kind = match kind {
+            "PK" | "PEQ" => Shape::Peak,
+            "LSC" | "LS" | "LSQ" => Shape::Low,
+            "HSC" | "HS" | "HSQ" => Shape::High,
             _ => continue,
         };
-        filters.push(filter);
+        let band = Band {
+            hz: fc as f32,
+            q: q as f32,
+            kind,
+        };
+        ensure!(
+            band.hz.is_normal()
+                && band.q.is_normal()
+                && band.filter(rate, 0, gain).gain(rate, fc).is_finite()
+                && mutty_filter::chain::factor(gain).is_normal(),
+            "invalid filter in {line:?}"
+        );
+        filters.push((band, gain as f32));
     }
-    Ok(filters)
+    Ok((filters, preamp))
 }
 
 #[cfg(test)]

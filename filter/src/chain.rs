@@ -52,6 +52,36 @@ const DETAIL_MOST: [f64; 3] = [0.0, 2.2, 2.8];
 /// pressed once more to stay as loud as they are.
 const CEILING: f64 = 0.966;
 
+/// Parametric bands use their original centre and Q. A zero centre selects
+/// the corresponding fixed band for graphic curves.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Band {
+    pub hz: f32,
+    pub q: f32,
+    pub kind: Shape,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shape {
+    #[default]
+    Peak,
+    Low,
+    High,
+}
+
+impl Band {
+    pub fn filter(self, rate: f64, index: usize, gain: f64) -> Filter {
+        if self.hz == 0. {
+            return Filter::tone(rate, index, gain);
+        }
+        let (hz, q) = (self.hz.into(), self.q.into());
+        match self.kind {
+            Shape::Peak => Filter::peak(rate, hz, q, gain),
+            Shape::Low | Shape::High => Filter::shelf(rate, hz, q, gain, self.kind == Shape::High),
+        }
+    }
+}
+
 /// How one song is treated.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recipe {
@@ -59,6 +89,8 @@ pub struct Recipe {
     pub tone: [f32; CENTRES.len()],
     /// Stage 2: decibels of hardware / headphone calibration at each of the
     /// `CENTRES`, applied after Stage 1 dynamics and staging.
+    pub bands: [Band; CENTRES.len()],
+    pub preamp: f32,
     pub hp_tone: [f32; CENTRES.len()],
     /// How much of a sudden rise is lifted on dynamic recordings.
     pub strike: f32,
@@ -89,7 +121,9 @@ pub const NUMBERS: usize = MIX + 2;
 
 /// Where they stand, behind `tone` and `hp_tone`. The last one is the glide.
 const HP_TONE: usize = CENTRES.len();
-const STRIKE: usize = HP_TONE + CENTRES.len();
+const PREAMP: usize = HP_TONE + CENTRES.len();
+const SHAPES: usize = PREAMP + 1;
+const STRIKE: usize = SHAPES + 3 * CENTRES.len();
 const CONTRAST: usize = STRIKE + 1;
 const UNMASK: usize = STRIKE + 2;
 const DETAIL: usize = STRIKE + 3;
@@ -103,6 +137,12 @@ impl Recipe {
     /// The song as it is, but for the limiter.
     pub const PLAIN: Recipe = Recipe {
         tone: [0.0; CENTRES.len()],
+        bands: [Band {
+            hz: 0.,
+            q: 0.,
+            kind: Shape::Peak,
+        }; CENTRES.len()],
+        preamp: 0.,
         hp_tone: [0.0; CENTRES.len()],
         strike: 0.0,
         contrast: 0.0,
@@ -119,7 +159,16 @@ impl Recipe {
     pub fn to_numbers(self) -> [f32; NUMBERS] {
         let mut numbers = [0.0; NUMBERS];
         numbers[..CENTRES.len()].copy_from_slice(&self.tone);
-        numbers[HP_TONE..STRIKE].copy_from_slice(&self.hp_tone);
+        numbers[HP_TONE..PREAMP].copy_from_slice(&self.hp_tone);
+        numbers[PREAMP] = self.preamp;
+        for (fields, band) in numbers[SHAPES..STRIKE]
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(self.bands)
+        {
+            fields.copy_from_slice(&[band.hz, band.q, band.kind as u8 as f32]);
+        }
         numbers[STRIKE..].copy_from_slice(&[
             self.strike,
             self.contrast,
@@ -139,7 +188,19 @@ impl Recipe {
         let mut tone = [0.0; CENTRES.len()];
         tone.copy_from_slice(&numbers[..CENTRES.len()]);
         let mut hp_tone = [0.0; CENTRES.len()];
-        hp_tone.copy_from_slice(&numbers[HP_TONE..STRIKE]);
+        hp_tone.copy_from_slice(&numbers[HP_TONE..PREAMP]);
+        let bands = std::array::from_fn(|i| {
+            let at = SHAPES + 3 * i;
+            Band {
+                hz: numbers[at],
+                q: numbers[at + 1],
+                kind: match numbers[at + 2] {
+                    1. => Shape::Low,
+                    2. => Shape::High,
+                    _ => Shape::Peak,
+                },
+            }
+        });
         let [
             strike,
             contrast,
@@ -155,6 +216,8 @@ impl Recipe {
         Recipe {
             tone,
             hp_tone,
+            bands,
+            preamp: numbers[PREAMP],
             strike,
             contrast,
             unmask,
@@ -185,6 +248,10 @@ pub struct Filter {
 }
 
 impl Filter {
+    const IDENTITY: Self = Self {
+        ahead: [1., 0., 0.],
+        back: [0.; 2],
+    };
     pub fn new(ahead: [f64; 3], back: [f64; 3]) -> Self {
         Filter {
             ahead: ahead.map(|v| v / back[0]),
@@ -194,18 +261,24 @@ impl Filter {
 
     /// The cosine of the angle and the width that all of them are made from.
     fn angle(rate: f64, at: f64, q: f64) -> (f64, f64) {
-        let angle = TAU * (at / rate).min(0.49);
+        let angle = TAU * at / rate;
         (angle.cos(), angle.sin() / (2.0 * q))
     }
 
     pub fn low_pass(rate: f64, at: f64, q: f64) -> Self {
         let (cos, width) = Self::angle(rate, at, q);
+        if at >= rate * 0.49 {
+            return Self::IDENTITY;
+        }
         let half = (1.0 - cos) / 2.0;
         Self::new([half, 2.0 * half, half], [1.0 + width, -2.0 * cos, 1.0 - width])
     }
 
     pub fn high_pass(rate: f64, at: f64, q: f64) -> Self {
         let (cos, width) = Self::angle(rate, at, q);
+        if at >= rate * 0.49 {
+            return Self::default();
+        }
         let half = (1.0 + cos) / 2.0;
         Self::new([half, -2.0 * half, half], [1.0 + width, -2.0 * cos, 1.0 - width])
     }
@@ -213,18 +286,27 @@ impl Filter {
     /// Constant 0 dB peak gain band-pass (exact unity gain and 0 phase at `at`).
     /// Subtracting `g * bp(x)` from `x` forms a smooth, zipper-free dynamic cut.
     pub fn band_pass_unity(rate: f64, at: f64, q: f64) -> Self {
+        if at >= 0.49 * rate {
+            return Self::default();
+        }
         let (cos, width) = Self::angle(rate, at, q);
         Self::new([width, 0.0, -width], [1.0 + width, -2.0 * cos, 1.0 - width])
     }
 
     /// Low and high pass of the first order. The two add up to what went in.
     fn gentle(rate: f64, at: f64) -> [Self; 2] {
-        let width = (TAU / 2.0 * (at / rate).min(0.49)).tan();
+        if at >= rate * 0.49 {
+            return [Self::IDENTITY, Self::default()];
+        }
+        let width = (TAU / 2.0 * at / rate).tan();
         let back = [1.0 + width, width - 1.0, 0.0];
         [Self::new([width, width, 0.0], back), Self::new([1.0, -1.0, 0.0], back)]
     }
 
     pub fn peak(rate: f64, at: f64, q: f64, gain: f64) -> Self {
+        if at >= 0.49 * rate {
+            return Self::IDENTITY;
+        }
         let (cos, width) = Self::angle(rate, at, q);
         let a = factor(gain / 2.0);
         Self::new(
@@ -235,6 +317,9 @@ impl Filter {
 
     /// Everything above `at`, or below it, up or down.
     pub fn shelf(rate: f64, at: f64, q: f64, gain: f64, above: bool) -> Self {
+        if at >= 0.49 * rate {
+            return Self::IDENTITY;
+        }
         let (cos, width) = Self::angle(rate, at, q);
         let a = factor(gain / 2.0);
         let slope = 2.0 * a.sqrt() * width;
@@ -478,6 +563,7 @@ struct Rise {
     recent: [f64; Rise::LONGEST],
     now: f64,
     before: f64,
+    elapsed: usize,
     /// Its level over the last quarter of a second, and over the last seconds.
     lately: f64,
     usual: f64,
@@ -500,16 +586,23 @@ impl Rise {
     /// Take in the power of a millisecond, and tell how many decibels it rose.
     fn hear(&mut self, power: f64, band: usize) -> f64 {
         self.recent.rotate_right(1);
-        self.recent[0] = power + 1e-10;
+        self.recent[0] = power;
+        // A slow envelope starting from zero mistakes even a fade-in for
+        // a drum. Grow its averaging window from the first audible block.
+        if self.elapsed == 0 && power < 1e-10 {
+            return 0.;
+        }
+        self.elapsed += 1;
+        let follow = (2. / (self.elapsed as f64 + 1.)).max(0.03);
         let peak = self.recent[..Self::SPANS[band]].iter().copied().fold(0.0, f64::max);
         let toward = |level: &mut f64, up: f64, down: f64| {
             *level += (peak - *level) * if peak > *level { up } else { down };
         };
         toward(&mut self.now, 0.7, 0.03);
-        toward(&mut self.before, 0.03, 0.03);
+        toward(&mut self.before, follow, follow);
         toward(&mut self.lately, 0.004, 0.004);
         toward(&mut self.usual, 0.0005, 0.0005);
-        decibels(self.now) - decibels(self.before)
+        decibels(self.now.max(1e-10)) - decibels(self.before.max(1e-10))
     }
 
     /// The gain in decibels: strike lift, peak-safe sustain contrast, and quiet
@@ -545,13 +638,13 @@ impl Rise {
 }
 
 /// How far left and right stand apart, plus Mid/Side tonal clarity.
-/// Operates strictly on the stereo difference (`side = (L - R) / 2`), so
-/// anything shared by both channels (lead vocal, kick, bass, mono recordings)
-/// stays bit-exact and uncoloured.
+/// The side energy controls how much crosses. A mono recording stays untouched.
 struct Room {
     /// Head-shadow low-pass (~750 Hz) + ~220 us ITD delay for crossfeed (`room < 0`).
     low: Filter,
     itd: Delay,
+    energy: Pair,
+    decay: f64,
     /// Sub-bass mono anchor (< 105 Hz).
     sub: Filter,
     /// Upper stereo widener (> 450 Hz, when `room > 0`).
@@ -571,7 +664,9 @@ impl Room {
     fn new(rate: f64) -> Self {
         let itd_samples = ((rate * Self::ITD_SECS).round() as usize).max(1);
         Room {
-            low: Filter::low_pass(rate, 750.0, 0.5),
+            low: Filter::gentle(rate, 750.)[0],
+            energy: [0.; 2],
+            decay: (-1.0 / (0.02 * rate)).exp(),
             itd: Delay::new(itd_samples),
             // First-order complementary filters avoid 2nd-order phase-cancellation
             // dips when added/subtracted in parallel against `apart`.
@@ -587,33 +682,35 @@ impl Room {
     #[inline(always)]
     fn pass(&mut self, [left, right]: Pair, room: f64, stage: f64) -> Pair {
         let apart = (left - right) / 2.0;
-        let low = self.memories[0].pass(&self.low, [apart, 0.0])[0];
-        let delayed_low = self.itd.pass([low, 0.0])[0];
+        // A first-order low pass has a complementary high pass. Attenuate
+        // locally without delay and delay only what travels to the far ear.
+        let low = self.memories[0].pass(&self.low, [left, right]);
+        let far = self.itd.pass(low);
+        self.energy[0] = self.decay * self.energy[0] + (left - right).powi(2);
+        self.energy[1] = self.decay * self.energy[1] + left * left + right * right;
+        let cross = (-room).max(0.) * 0.5 * (self.energy[0] / self.energy[1].max(1e-20)).min(1.);
         let sub = self.memories[1].pass(&self.sub, [apart, 0.0])[0];
         let high = self.memories[2].pass(&self.high, [apart, 0.0])[0];
         let mud = self.memories[3].pass(&self.side_mud, [apart, 0.0])[0];
         let space = self.memories[4].pass(&self.side_space, [apart, 0.0])[0];
         let air = self.memories[5].pass(&self.side_air, [apart, 0.0])[0];
 
-        let mut change = if room < 0.0 {
-            // Delayed head-shadow crossfeed on the stereo difference.
-            delayed_low * room
-        } else {
-            high * room - sub * (room * 0.5).min(0.6)
-        };
+        let widen = room.max(0.);
+        let mut change = high * widen - sub * (widen * 0.5).min(0.6);
         if stage > 0.0 {
             // Lock sub-bass (< 105 Hz) cleanly to center, keep a light touch on
             // side mud, and open broadband stereo space (> 380 Hz) + top air
             // (> 5.5 kHz) so instruments bloom outward while center stays solid.
             let sub_cut = (stage * 0.60).min(0.72);
-            if room <= 0.0 {
-                change -= sub * sub_cut;
-            }
+            change -= sub * sub_cut;
             change -= mud * (stage * 0.09).min(0.12);
             change += space * (stage * 0.32).min(0.42);
             change += air * (stage * 0.28).min(0.38);
         }
-        [left + change, right - change]
+        [
+            left + change + cross * (far[1] - low[0]),
+            right - change + cross * (far[0] - low[1]),
+        ]
     }
 }
 
@@ -680,6 +777,7 @@ struct Limiter {
     hold_slow: f64,
     smooth: VecDeque<f64>,
     sum: f64,
+    window_sum: f64,
     delay: Delay,
 }
 
@@ -699,6 +797,7 @@ impl Limiter {
             hold_slow: 1.0 - (-1.0 / (0.120 * rate)).exp(),
             smooth: VecDeque::from(vec![1.0; ahead]),
             sum: ahead as f64,
+            window_sum: 0.,
             // A peak between samples is only known once those after it are in.
             delay: Delay::new(ahead + Between::REACH),
         }
@@ -726,6 +825,11 @@ impl Limiter {
         let target = self.fast.min(self.slow);
         self.smooth.push_back(target);
         self.sum += target - self.smooth.pop_front().unwrap_or(1.0);
+        // Each complete window replaces the running difference, bounding roundoff.
+        self.window_sum += target;
+        if self.time.is_multiple_of(self.smooth.len() as u64) {
+            self.sum = std::mem::take(&mut self.window_sum);
+        }
         let gain = (self.sum / self.smooth.len() as f64).min(1.0);
         self.delay.pass(input).map(|v| (v * gain).clamp(-1.0, 1.0))
     }
@@ -755,8 +859,9 @@ pub struct Chain {
     rate: f64,
     recipe: Recipe,
     values: [Glide; NUMBERS],
-    /// The two levels as factors: the treated song, and the song as it is.
-    levels: [f64; 2],
+    /// Gains on the treated and raw paths, and Stage 2 preamp.
+    levels: [f64; 3],
+    level_steps: [f64; 3],
     /// Samples in a millisecond, and how many of this one have passed.
     millisecond: usize,
     passed: usize,
@@ -764,6 +869,7 @@ pub struct Chain {
     tone: [(Filter, Memory); CENTRES.len()],
     /// Stage 2: hardware / headphone calibration bank (after dynamics & staging).
     hp_tone: [(Filter, Memory); CENTRES.len()],
+    bands: [Band; CENTRES.len()],
     hp_active: bool,
     unmask: Unmask,
     split: Split,
@@ -799,11 +905,13 @@ impl Chain {
                 now: value.into(),
                 goal: value.into(),
             }),
-            levels: [1.0; 2],
+            levels: [recipe.level, recipe.bare_level, recipe.preamp].map(|v| factor(v.into())),
+            level_steps: [0.; 3],
             millisecond,
             passed: 0,
             tone: [(Filter::default(), Memory::default()); CENTRES.len()],
             hp_tone: [(Filter::default(), Memory::default()); CENTRES.len()],
+            bands: recipe.bands,
             hp_active: false,
             unmask: Unmask::new(rate),
             split: Split::new(rate),
@@ -850,11 +958,11 @@ impl Chain {
 
     /// Set Stage 2 hardware calibration filters to where their gains are now.
     fn tune_hp(&mut self) {
-        self.hp_active = self.values[HP_TONE..STRIKE]
+        self.hp_active = self.values[HP_TONE..PREAMP]
             .iter()
             .any(|v| v.now.abs() > 1e-4 || v.goal.abs() > 1e-4);
         for (band, (filter, _)) in self.hp_tone.iter_mut().enumerate() {
-            *filter = Filter::tone(self.rate, band, self.values[HP_TONE + band].now);
+            *filter = self.bands[band].filter(self.rate, band, self.values[HP_TONE + band].now);
         }
     }
 
@@ -865,9 +973,26 @@ impl Chain {
         let mut retune = false;
         let mut retune_hp = false;
         for (at, value) in self.values.iter_mut().enumerate() {
-            let moved = value.step(if at == MIX { 20.0 } else { glide.max(4.0) });
+            if (SHAPES..STRIKE).contains(&at) {
+                continue;
+            }
+            if (HP_TONE..PREAMP).contains(&at) {
+                let i = at - HP_TONE;
+                if self.bands[i] != self.recipe.bands[i] {
+                    // Change the poles only after the old band has faded away.
+                    if value.now.abs() < 1e-4 {
+                        self.hp_tone[i].1 = Memory::default();
+                        self.bands[i] = self.recipe.bands[i];
+                        value.goal = self.recipe.hp_tone[i].into();
+                        retune_hp = true;
+                    } else {
+                        value.goal = 0.;
+                    }
+                }
+            }
+            let moved = value.step(if at == MIX { 20.0 } else { glide.max(80.0) });
             retune |= moved && at < HP_TONE;
-            retune_hp |= moved && (HP_TONE..STRIKE).contains(&at);
+            retune_hp |= moved && (HP_TONE..PREAMP).contains(&at);
         }
         if retune {
             self.tune();
@@ -877,7 +1002,9 @@ impl Chain {
         }
         let [strike, contrast, unmask, detail, level, bare_level] =
             [STRIKE, CONTRAST, UNMASK, DETAIL, LEVEL, BARE_LEVEL].map(|at| self.values[at].now);
-        self.levels = [factor(level), factor(bare_level)];
+        self.level_steps = std::array::from_fn(|i| {
+            (factor([level, bare_level, self.values[PREAMP].now][i]) - self.levels[i]) / self.millisecond as f64
+        });
         self.mix.1 = (self.values[MIX].now - self.mix.0) / self.millisecond as f64;
 
         self.unmask.tick(self.millisecond, unmask);
@@ -899,10 +1026,14 @@ impl Chain {
 
     #[inline(always)]
     pub fn pass(&mut self, input: Pair) -> Pair {
-        if self.passed == 0 {
+        if self.passed == self.millisecond {
             self.tick();
+            self.passed = 0;
         }
-        self.passed = (self.passed + 1) % self.millisecond;
+        self.passed += 1;
+        for (level, step) in self.levels.iter_mut().zip(self.level_steps) {
+            *level += step;
+        }
         let room = self.values[ROOM].now;
         let stage = self.values[STAGE].now;
         let unmask_active = self.values[UNMASK].now > 1e-4 || self.values[UNMASK].goal > 1e-4;
@@ -928,6 +1059,7 @@ impl Chain {
 
         // Stage 2: hardware calibration (after dynamics so detection always
         // responds to the music, never to headphone EQ).
+        sound = sound.map(|v| v * self.levels[2]);
         if self.hp_active {
             for (filter, memory) in &mut self.hp_tone {
                 sound = memory.pass(filter, sound);
@@ -947,6 +1079,86 @@ mod tests {
     use super::*;
 
     const RATE: f64 = 48_000.0;
+
+    #[test]
+    fn opening_silence_and_a_soft_note_have_no_strike() {
+        for size in [0.0, 0.00001, 0.001, 0.03] {
+            let mut chain = Chain::new(
+                RATE,
+                Recipe {
+                    strike: 1.,
+                    contrast: 1.,
+                    ..Recipe::PLAIN
+                },
+            );
+            for (i, v) in tone(440., size, 0.1).enumerate() {
+                let v = v * (i as f64 / 2400.).min(1.);
+                chain.pass([v; 2]);
+                assert!(chain.rises.iter().all(|r| r.lift == 0. && r.hit_fast == 0.));
+            }
+        }
+    }
+
+    #[test]
+    fn hard_pan_has_no_delayed_notch_on_the_near_side() {
+        let mut previous = 0.;
+        for at in [100., 500., 750., 1000., 2000., 4000.] {
+            let mut room = Room::new(RATE);
+            let samples: Vec<_> = tone(at, 1., 0.2)
+                .map(|v| room.pass([v, 0.], -0.35, 0.)[0])
+                .skip(4800)
+                .collect();
+            let gain = found(&samples, at).0;
+            assert!(gain >= previous && gain <= 1., "{at} {gain}");
+            previous = gain;
+        }
+    }
+
+    #[test]
+    fn widening_keeps_the_sub_anchor() {
+        let at = |width| {
+            let mut r = Room::new(RATE);
+            (0..4800).map(|_| r.pass([1., -1.], width, 1.)[0]).last().unwrap()
+        };
+        assert!((at(0.) - at(1e-8)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn high_bands_drop_out_on_low_rate_sources() {
+        for rate in [8000., 16000., 22050.] {
+            for (i, &at) in CENTRES.iter().enumerate() {
+                if at >= rate * 0.49 {
+                    assert_eq!(Memory::default().pass(&Filter::tone(rate, i, 6.), [1.; 2]), [1.; 2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_join_ramps_the_level_between_samples() {
+        let mut c = Chain::new(RATE, Recipe::PLAIN);
+        c.follow(Recipe {
+            level: 6.,
+            ..Recipe::PLAIN
+        });
+        let mut last = 1.;
+        for _ in 0..200 {
+            c.pass([0.; 2]);
+            assert!((c.levels[0] - last).abs() < 0.01);
+            last = c.levels[0];
+        }
+        assert!(last > 1.);
+    }
+
+    #[test]
+    fn limiter_rebases_after_a_window() {
+        let mut l = Limiter::new(RATE);
+        l.sum -= 1e-8;
+        for _ in 0..l.smooth.len() {
+            l.pass([0.; 2]);
+        }
+        assert_eq!(l.sum, l.smooth.len() as f64);
+    }
 
     fn tone(at: f64, size: f64, seconds: f64) -> impl Iterator<Item = f64> {
         (0..(RATE * seconds) as usize).map(move |i| (TAU * at * i as f64 / RATE).sin() * size)
@@ -1150,6 +1362,7 @@ mod tests {
             ..Recipe::PLAIN
         };
         let with_hp = Recipe {
+            preamp: -6.,
             hp_tone: [-10.0, -8.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             ..base
         };
@@ -1162,6 +1375,7 @@ mod tests {
             let v = amp * ((TAU * 60.0 * i as f64 / RATE).sin() + (TAU * 2000.0 * i as f64 / RATE).sin()) * 0.5;
             let o1 = c1.pass([v, v])[0];
             let o2 = c2.pass([v, v])[0];
+            assert_eq!(c1.powers, c2.powers);
             if (24_000..26_000).contains(&i) {
                 // Compare the 2 kHz component via high-passed difference isn't needed;
                 // check c1.rises[0].lift vs c2.rises[0].lift directly!

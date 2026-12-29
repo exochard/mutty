@@ -39,6 +39,10 @@ const CREST: [f64; 2] = [7.5, 13.5];
 pub const STEPS: usize = 54;
 const LOWEST: f64 = 30.0;
 
+fn bin_index(at: f64) -> usize {
+    (at * WINDOW as f64 / RATE as f64).round() as usize
+}
+
 pub fn frequency(step: usize) -> f64 {
     LOWEST * 2f64.powf(step as f64 / 6.0)
 }
@@ -173,7 +177,22 @@ impl Parts {
     }
 
     fn iter(&self) -> impl Iterator<Item = Pair> {
-        self.kept.iter().flatten().map(|pair| pair.map(f64::from))
+        // Taper only artificial boundaries, leaving the true opening intact.
+        self.kept.iter().enumerate().flat_map(move |(index, part)| {
+            part.iter().enumerate().map(move |(i, pair)| {
+                let fade = |n: usize| {
+                    let x = (n as f64 / (RATE as f64 * 0.02)).min(1.);
+                    x * x * (3. - 2. * x)
+                };
+                let head = if index == 0 { 1. } else { fade(i) };
+                let tail = if index + 1 == self.kept.len() {
+                    1.
+                } else {
+                    fade(part.len() - 1 - i)
+                };
+                pair.map(|v| f64::from(v) * head * tail)
+            })
+        })
     }
 }
 
@@ -264,7 +283,7 @@ impl Measure {
         } else {
             &self.all_powers
         };
-        let bin = |at: f64| (at * WINDOW as f64 / RATE as f64).round() as usize;
+        let bin = bin_index;
         let from = bin(low).min(powers.len() - 1);
         &powers[from..bin(high).clamp(from + 1, powers.len())]
     }
@@ -277,7 +296,14 @@ impl Measure {
             // Half an octave to each side: the shape, and not the key.
             let bins = self.between(at / 1.41, at * 1.41);
             let power: f64 = bins.iter().map(|[left, right, ..]| left + right).sum();
-            decibels(power / bins.len() as f64) - reference(at)
+            let first = bin_index(at / 1.41);
+            let expected: f64 = (first..first + bins.len())
+                .map(|i| {
+                    let hz = i as f64 * RATE as f64 / WINDOW as f64;
+                    10f64.powf(reference(hz) / 10.)
+                })
+                .sum();
+            decibels(power / bins.len() as f64) - decibels(expected / bins.len() as f64)
         });
         let middle: Vec<f64> = (0..STEPS)
             .filter(|s| (250.0..2500.0).contains(&frequency(*s)))
@@ -359,21 +385,28 @@ impl Measure {
         let unmask = 0.75 * like * strength;
         let detail = 0.22 * strength;
 
-        let hp_tone = taste.headphones.as_ref().map_or([0.0; CENTRES.len()], |hp| {
-            let hp_curve = hp.curve.map(|g| g * taste.headphones_strength);
-            fit(&hp_curve).map(|g| g as f32)
-        });
-
+        let mut recipe = Recipe::PLAIN;
+        if let Some(hp) = &taste.headphones {
+            let strength = taste.headphones_strength;
+            if hp.filters.is_empty() {
+                recipe.hp_tone = fit(&hp.curve.map(|g| g * strength)).map(|g| g as f32);
+            } else {
+                for (i, &(band, gain)) in hp.filters.iter().enumerate() {
+                    recipe.bands[i] = band;
+                    recipe.hp_tone[i] = gain * strength as f32;
+                }
+                recipe.preamp = hp.preamp * strength as f32;
+            }
+        }
         Recipe {
             tone: fit(&self.curve(taste)).map(|gain| gain as f32),
-            hp_tone,
             strike: strike as f32,
             contrast: contrast as f32,
             unmask: unmask as f32,
             detail: detail as f32,
             room: (room * strength) as f32,
             stage: stage as f32,
-            ..Recipe::PLAIN
+            ..recipe
         }
     }
 
@@ -436,28 +469,33 @@ impl Measure {
         // Closed-loop post-limiter verification: measure actual output LUFS of
         // both treated and bare through the real limiter and trim any residual
         // loudness mismatch without driving further into the limiter.
-        let candidate = Recipe {
-            level: level as f32,
-            bare_level: bare_level as f32,
-            ..recipe
-        };
-        let mut c_treated = Chain::new(RATE as f64, Recipe { mix: 1.0, ..candidate });
-        let mut c_bare = Chain::new(RATE as f64, Recipe { mix: 0.0, ..candidate });
-        let [mut l_treated, mut l_bare] = [Loudness::new(), Loudness::new()];
-        for sound in self.parts.iter() {
-            l_treated.hear(c_treated.pass(sound));
-            l_bare.hear(c_bare.pass(sound));
-        }
-        if let (Some(at), Some(ab)) = (l_treated.total(), l_bare.total()) {
-            let diff = ab - at;
-            if diff > 0.05 {
-                // Treated came out slightly quieter (e.g. limiter catch): match
-                // `bare_level` down so `c` A/B is exact without pushing harder into limiter.
-                bare_level -= diff.min(1.5);
-            } else if diff < -0.05 {
-                // Treated came out slightly louder: trim `level` down cleanly.
-                level += diff.max(-1.5);
+        let mut best = (f64::INFINITY, level, bare_level);
+        loop {
+            let candidate = Recipe {
+                level: level as f32,
+                bare_level: bare_level as f32,
+                ..recipe
+            };
+            let [mut treated, mut bare] = [1., 0.].map(|mix| Chain::new(RATE as f64, Recipe { mix, ..candidate }));
+            let [mut lt, mut lb] = [Loudness::new(), Loudness::new()];
+            for sound in self.parts.iter() {
+                lt.hear(treated.pass(sound));
+                lb.hear(bare.pass(sound));
             }
+            let (Some(at), Some(ab)) = (lt.total(), lb.total()) else {
+                break;
+            };
+            let diff = ab - at;
+            if diff.abs() >= best.0 {
+                (level, bare_level) = (best.1, best.2);
+                break;
+            }
+            if diff.abs() <= 0.05 {
+                break;
+            }
+            best = (diff.abs(), level, bare_level);
+            bare_level -= diff.max(0.);
+            level += diff.min(0.);
         }
 
         Recipe {
@@ -489,63 +527,7 @@ impl Measure {
             let there = ((off + 18.0) / 10.0).clamp(0.0, 1.0);
             let bass_there = ((off + 11.0) / 8.0).clamp(0.0, 1.0);
 
-            let wanted = if at < 120.0 {
-                // Sub & deep bass: never cut in Stage 1. Give full-band tracks
-                // authoritative, tight sub-bass depth below 90 Hz and restore
-                // missing low-end foundation on thin/vintage recordings, while
-                // gating off where solo acoustic instruments have no real sub.
-                let lift = if off < 0.0 {
-                    (-0.58 * off).min(4.2) * bass_there
-                } else {
-                    0.0
-                };
-                let sub_weight = (1.0 - (at / 95.0).log2().max(0.0)).clamp(0.0, 1.0);
-                let floor = (1.1 + 2.4 * sub_weight) * bass_there;
-                (lift + floor).min(5.8) * boost_room
-            } else if at < 420.0 {
-                // Low-mid body: keep natural warmth and weight intact; only trim
-                // genuine local boxiness sticking out above the song's own slope.
-                let local_cut = -((residual - 1.4).max(0.0) * 0.45).min(1.6);
-                let global_cut = -((off - 4.0).max(0.0) * 0.35).min(1.5);
-                let cut = local_cut.min(global_cut);
-                let fill = ((-off - 2.0).max(0.0) * 0.38).min(2.0) * there * boost_room;
-                if cut < 0.0 { cut } else { fill }
-            } else if at < 3800.0 {
-                // Midrange & vocal/guitar clarity: never dull forward mixes;
-                // add clean upper-mid articulation (1.8–3.8 kHz) where recessed
-                // or flat so vocals and snare step clearly into focus.
-                let spike_cut = if off > 5.0 && residual > 2.8 {
-                    -((residual - 2.8) * 0.35).min(1.2)
-                } else {
-                    0.0
-                };
-                let clarity = if at > 1700.0 && off < 3.5 {
-                    1.2 * ((at / 1700.0).log2()).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let lift = (((-residual - 0.5).max(0.0) * 0.45) + ((-off - 1.5).max(0.0) * 0.35) + clarity).min(3.0)
-                    * there
-                    * boost_room;
-                if spike_cut < 0.0 { spike_cut } else { lift }
-            } else if at < 8000.0 {
-                // Brilliance & presence: open the veil on compressed audio and
-                // preserve crisp guitar/cymbal bite; tame only extreme spikes.
-                let harsh_cut = -(((residual - 3.2).max(0.0) * 0.35) + ((off - 6.5).max(0.0) * 0.25)).min(1.5);
-                let open_lift =
-                    (((-off).max(0.0) * 0.40) + if off < 4.5 { 2.0 } else { 0.0 }).min(3.8) * there * boost_room;
-                if harsh_cut < 0.0 { harsh_cut } else { open_lift }
-            } else {
-                // Silky top air (> 8 kHz): unmistakable open-air sheen where real
-                // upper harmonics exist, without exaggerating codec cutoff noise.
-                let bright_cut = -((off - 7.0).max(0.0) * 0.30).min(1.4);
-                let air_lift = if off < 5.0 {
-                    (((-off).max(0.0) * 0.35 + 2.8).min(4.5)) * there * boost_room
-                } else {
-                    0.0
-                };
-                if bright_cut < 0.0 { bright_cut } else { air_lift }
-            };
+            let wanted = contour(at, off, residual, boost_room, there, bass_there);
 
             // Preserve 35 Hz sub-bass shelf while tapering sub-22 Hz rumble and >16 kHz.
             let edge = ((at / 22.0).log2() * 1.6).clamp(0.0, 1.0) * ((18_000.0 / at).log2() * 2.0).clamp(0.0, 1.0);
@@ -554,6 +536,30 @@ impl Measure {
             wanted * edge * share + own
         })
     }
+}
+
+/// Crossfade on the log-frequency axis. Positive correction recedes as
+/// the band comes forward, before a local peak needs attenuation.
+fn contour(at: f64, off: f64, residual: f64, headroom: f64, energy: f64, bass_energy: f64) -> f64 {
+    let smooth = |x: f64| {
+        let x = x.clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    };
+    let blend = |a: f64, b: f64, hz: f64| a + (b - a) * smooth((at / hz).log2() + 0.5);
+    let lift = headroom * energy * smooth((3. - off) / 3.) * smooth((3. - residual) / 2.);
+    let deficit = (-off).max(0.);
+    let bass = (0.95 + (0.58 * deficit).min(4.2)) * bass_energy * headroom;
+    let body = ((deficit - 2.).max(0.) * 0.38).min(2.) * lift
+        - ((residual - 1.4).max(0.) * 0.45)
+            .min(1.6)
+            .max(((off - 4.).max(0.) * 0.35).min(1.5));
+    let mid = (((-residual - 0.5).max(0.) * 0.45 + (deficit - 1.5).max(0.) * 0.35).min(3.)) * lift
+        - ((residual - 2.8).max(0.) * 0.35).min(1.2) * smooth((off - 4.) / 2.);
+    let high = (0.25 + deficit * 0.4).min(3.8) * lift
+        - ((residual - 3.2).max(0.) * 0.35 + (off - 6.5).max(0.) * 0.25).min(1.5);
+    let air = (0.45 + deficit * 0.35).min(4.5) * lift - ((off - 7.).max(0.) * 0.30).min(1.4);
+    let low = blend(bass, body, 155.);
+    blend(blend(blend(low, mid, 420.), high, 3800.), air, 8000.)
 }
 
 /// Triangular-weighted 2-octave local smoothed spectral envelope.
@@ -653,10 +659,10 @@ fn fit(curve: &[f64; STEPS]) -> [f64; CENTRES.len()] {
                 .fold((0.0, 0.0), |(sum, weight), (missing, say)| {
                     (sum + missing * say, weight + say * say)
                 });
-            *gain += 0.5 * sum / weight;
+            *gain = (*gain + 0.5 * sum / weight).clamp(-12., 12.);
         }
     }
-    gains.map(|gain| gain.clamp(-12.0, 12.0))
+    gains
 }
 
 #[cfg(test)]
@@ -678,6 +684,61 @@ mod tests {
 
     fn sound(seconds: usize, wave: impl Fn(f64) -> Pair) -> impl Iterator<Item = Pair> {
         (0..seconds * RATE).map(move |i| wave(i as f64 / RATE as f64 * std::f64::consts::TAU))
+    }
+
+    #[test]
+    fn reference_bins_have_no_bias_and_only_subtle_warmth() {
+        let mut m = Measure::new();
+        for (i, bin) in m.all_powers.iter_mut().enumerate().skip(1) {
+            bin[0] = factor(reference(i as f64 * RATE as f64 / WINDOW as f64)).powi(2);
+        }
+        let curve = m.curve(&even());
+        assert!(
+            curve[6] > 0. && curve[6] < 1.5 && curve.windows(2).all(|p| (p[1] - p[0]).abs() < 0.4),
+            "{curve:?}"
+        );
+        assert!(m.balance().iter().all(|b| b.abs() < 1e-6));
+    }
+
+    #[test]
+    fn contour_is_continuous_across_frequency_and_brightness_boundaries() {
+        for hz in [120., 420., 3800., 8000., 10000.] {
+            for off in [0., 3.2, 3.5, 4.5, 5., 6.5, 7.] {
+                let at = |d: f64| contour(hz + d, off + d, off + d, 1., 1., 1.);
+                assert!((at(0.00001) - at(-0.00001)).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn saturated_bands_leave_the_residual_for_neighbours() {
+        let curve = std::array::from_fn(|i| Filter::tone(RATE as f64, 6, 24.).gain(RATE as f64, frequency(i)));
+        let g = fit(&curve);
+        assert!(g[6] == 12. && g[5] > 1. && g[7] > 1., "{g:?}");
+    }
+
+    #[test]
+    fn retained_parts_do_not_meet_in_a_step() {
+        let parts = Parts {
+            kept: vec![vec![[1.; 2]; RATE], vec![[-1.; 2]; RATE]],
+            every: 3,
+            heard: 0,
+        };
+        let samples: Vec<_> = parts.iter().collect();
+        assert!(samples.windows(2).all(|p| (p[1][0] - p[0][0]).abs() < 0.01));
+    }
+
+    #[test]
+    fn apo_keeps_narrow_peaks_and_understands_shelf_variants() {
+        let hp=Headphones::parse("Preamp: -3dB\nFilter 1: ON LSQ Fc 105Hz Gain -7.7dB Q 0.7\nFilter 2: ON HSQ Fc 10000Hz Gain 2dB Q 0.7\nFilter 3: ON PK Fc 4321Hz Gain -10dB Q 15",std::path::Path::new("test")).unwrap();
+        let r = Measure::new().treatment(&Taste {
+            headphones: Some(Arc::new(hp)),
+            headphones_strength: 1.,
+            ..even()
+        });
+        assert_eq!(r.preamp, -3.);
+        assert_eq!(Recipe::from_numbers(r.to_numbers()), r);
+        assert!((tone_at(&r, 4321.) - tone_at(&r, 3000.)) < -9.);
     }
 
     #[test]

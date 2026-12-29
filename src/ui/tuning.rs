@@ -34,10 +34,17 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         notes.push("raw".to_string());
     }
     if let Some(hp) = app.settings.tuning.headphone_name() {
-        notes.push(hp.to_string());
+        notes.push(format!("EQ + {hp}"));
     }
     match recipe {
-        Some(recipe) => notes.push(format!("{:+.1} dB", recipe.level)),
+        Some(recipe) => notes.push(format!(
+            "{:+.1} dB",
+            if app.tuning.is_raw {
+                recipe.bare_level
+            } else {
+                recipe.level
+            }
+        )),
         None if app.is_listening() => notes.push("listening".into()),
         None => {}
     }

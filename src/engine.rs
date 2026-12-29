@@ -119,6 +119,8 @@ pub struct Play<'a> {
 
 pub struct Engine {
     mpv: Arc<Mpv>,
+    pipe: Option<OwnedFd>,
+    replaygain: ReplayGain,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -151,6 +153,8 @@ impl Engine {
         };
         Ok(Engine {
             mpv,
+            pipe: None,
+            replaygain: audio.replaygain,
             stop,
             thread: Some(thread),
         })
@@ -158,28 +162,31 @@ impl Engine {
 
     /// Open a file at some second and through a filter, in place of the song that
     /// plays. A paused player stays so.
-    pub fn open(&self, play: Play<'_>) -> Result<EntryId, mpv::Error> {
+    pub fn open(&mut self, play: Play<'_>) -> Result<EntryId, mpv::Error> {
         let start = play.start.filter(|s| *s > 0.0).map(|s| s.to_string());
         let end = play.end.map(|e| e.to_string());
         let options = [
             ("start", start.as_deref()),
             ("end", end.as_deref()),
             ("af", play.filter),
+            ("replaygain", Some(self.replaygain.name())),
         ];
-        self.mpv.load(play.file, Load::Now, &given(options))
+        let entry = self.mpv.load(play.file, Load::Now, &given(options))?;
+        self.pipe = None;
+        Ok(entry)
     }
 
-    /// Open a live audio stream from an OS pipe (`fdclose://`), transferring
-    /// descriptor ownership to mpv on success.
-    pub fn open_fd(&self, fd: OwnedFd, filter: Option<&str>) -> Result<EntryId, mpv::Error> {
-        let uri = format!("fdclose://{}", fd.as_raw_fd());
+    /// Keep ownership until the entry is replaced or stopped. mpv opens
+    /// its own descriptor and may discard the entry without opening it.
+    pub fn open_fd(&mut self, fd: OwnedFd, filter: Option<&str>) -> Result<EntryId, mpv::Error> {
+        let uri = format!("/proc/self/fd/{}", fd.as_raw_fd());
         let options = [
             ("af", filter),
             ("cache", Some("no")),
             ("demuxer-lavf-o", Some("probesize=32768")),
         ];
         let entry = self.mpv.load(Path::new(&uri), Load::Now, &given(options))?;
-        std::mem::forget(fd);
+        self.pipe = Some(fd);
         Ok(entry)
     }
 
@@ -199,6 +206,7 @@ impl Engine {
                 ("start", start.as_deref()),
                 ("end", end.as_deref()),
                 ("af", play.filter),
+                ("replaygain", Some(self.replaygain.name())),
             ];
             self.mpv.load(play.file, Load::After, &given(options))
         })
@@ -218,18 +226,17 @@ impl Engine {
             .command(&["set", "file-local-options/af", filter.unwrap_or_default()])
     }
 
-    /// Give a LADSPA filter other numbers, by their places, if there is one that
-    /// runs. A song that still opens has none yet.
-    pub fn adjust(&self, label: &str, numbers: impl IntoIterator<Item = (usize, f32)>) -> Result<(), mpv::Error> {
-        for (place, number) in numbers {
-            let (place, number) = (format!("c{place}"), number.to_string());
-            self.mpv.send(&["af-command", label, &place, &number, "ladspa"])?;
-        }
-        Ok(())
+    /// One serial selects the complete recipe published to the running filter.
+    pub fn adjust(&self, label: &str, serial: f32) -> Result<(), mpv::Error> {
+        let place = format!("c{}", mutty_filter::SENT);
+        self.mpv
+            .send(&["af-command", label, &place, &serial.to_string(), "ladspa"])
     }
 
-    pub fn stop(&self) -> Result<(), mpv::Error> {
-        self.mpv.command(&["stop"])
+    pub fn stop(&mut self) -> Result<(), mpv::Error> {
+        self.mpv.command(&["stop"])?;
+        self.pipe = None;
+        Ok(())
     }
 
     pub fn pause(&self, on: bool) -> Result<(), mpv::Error> {
@@ -258,8 +265,14 @@ impl Engine {
         self.mpv.command(&["set", "ao", name])
     }
 
-    pub fn replaygain(&self, how: ReplayGain) -> Result<(), mpv::Error> {
-        self.mpv.command(&["set", "replaygain", how.name()])
+    pub fn replaygain(&mut self, how: ReplayGain) -> Result<(), mpv::Error> {
+        self.mpv.command(&["set", "replaygain", how.name()])?;
+        self.replaygain = how;
+        if self.entry().is_some() && self.pipe.is_none() {
+            self.mpv
+                .command(&["set", "file-local-options/replaygain", how.name()])?;
+        }
+        Ok(())
     }
 }
 

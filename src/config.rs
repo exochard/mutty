@@ -188,11 +188,11 @@ pub struct Tune {
     bass: f64,
     treble: f64,
     /// Built-in headphone name (e.g. `cmf-buds-pro-2`) or path to an AutoEq file.
-    headphones: String,
+    pub headphones: String,
     /// Percent of the headphone correction curve to apply, 0 to 100.
     headphones_strength: f64,
     #[serde(skip)]
-    profile: Option<Arc<Headphones>>,
+    pub profile: Option<Arc<Headphones>>,
 }
 
 impl Tune {

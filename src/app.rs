@@ -323,6 +323,7 @@ pub struct App {
     pub muted: bool,
     /// A theme chosen with `:theme` (or remembered), apart from `--theme`.
     chosen_theme: Option<String>,
+    chosen_headphones: Option<Chosen<String>>,
     pub tuning: Tuning,
     edges: Edges,
     verdicts: HashMap<PathBuf, Verdict>,
@@ -475,6 +476,7 @@ impl App {
             volume,
             muted: false,
             chosen_theme: None,
+            chosen_headphones: None,
             tuning: Tuning::new(cache_folder().join("tuning")),
             edges: Edges::new(cache_folder().join("edges")),
             verdicts: HashMap::new(),
@@ -551,18 +553,22 @@ impl App {
         }
         self.browser
             .resume(saved.browsing, stand.song.clone(), self.awaited_place.as_deref());
-        self.apply_choices(stand);
+        self.apply_choices(stand, saved.headphones);
     }
 
     /// Take over the volume and switches from the last time, without touching
     /// what was kept for the library.
     pub fn resume_choices(&mut self) {
         if self.settings.resume {
-            self.apply_choices(Keeper::new().choices());
+            let saved = Keeper::new().choices();
+            self.apply_choices(saved.stand, saved.headphones);
         }
     }
 
-    fn apply_choices(&mut self, stand: Stand) {
+    fn apply_choices(&mut self, stand: Stand, headphones: Option<Chosen<String>>) {
+        if let Some(name) = headphones.and_then(|c| c.apply(&self.settings.tuning.headphones)) {
+            self.set_headphones(&name);
+        }
         if let Some(volume) = stand
             .volume
             .and_then(|c| c.apply(&self.settings.audio.volume))
@@ -634,6 +640,7 @@ impl App {
         };
         Saved {
             stand,
+            headphones: self.chosen_headphones.clone(),
             browsing: self.browser.positions(),
             queue_at: self.queue_at,
             lyric_row: self.queue.current().and(self.lyric_row),
@@ -927,17 +934,26 @@ impl App {
         let (old, new) = (before.audio, self.settings.audio.clone());
         if new.replaygain != old.replaygain {
             self.even_out();
+            self.follow();
         }
         if new.output != old.output {
             let set = self.engine.output(&new.output);
             self.check(set);
         }
+        if let Some(chosen) = &self.chosen_headphones {
+            if self.settings.tuning.headphones == chosen.from {
+                self.settings
+                    .tuning
+                    .set_headphones(chosen.value.clone(), before.tuning.profile.clone());
+            } else {
+                self.chosen_headphones = None;
+            }
+        }
         let (is_on, taste) = (self.settings.tuning.on, self.settings.tuning.taste());
         if is_on != before.tuning.on && is_on != self.tuning.is_on {
             self.set_tuning(is_on);
         } else if taste != before.tuning.taste() {
-            // Songs are heard again, and go over to the new taste.
-            self.follow();
+            self.refresh_tuning();
         }
         if self.source.theme.is_none() {
             if self.settings.theme_name != before.theme_name {
@@ -1530,28 +1546,32 @@ impl App {
     }
 
     fn set_headphones(&mut self, spec: &str) {
-        let trimmed = spec.trim();
-        if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
-            self.settings.tuning.set_headphones(String::new(), None);
-            if self.tuning.is_on {
-                self.tend_tuning();
-                self.put_filter();
-            }
-            self.say("Headphones: off");
-            return;
-        }
-        match tuning::Headphones::load(trimmed) {
-            Ok(profile) => {
-                self.settings
-                    .tuning
-                    .set_headphones(trimmed.to_string(), Some(Arc::new(profile)));
-                if self.tuning.is_on {
-                    self.tend_tuning();
-                    self.put_filter();
+        let name = spec.trim();
+        let (name, profile) =
+            if name.is_empty() || name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("none") {
+                ("", None)
+            } else {
+                match tuning::Headphones::load(name) {
+                    Ok(hp) => (name, Some(Arc::new(hp))),
+                    Err(e) => return self.complain(format!("{e:#}")),
                 }
-                self.say(format!("Headphones: {trimmed}"));
-            }
-            Err(e) => self.complain(format!("{e:#}")),
+            };
+        let configured = self
+            .chosen_headphones
+            .take()
+            .map_or_else(|| self.settings.tuning.headphones.clone(), |choice| choice.from);
+        self.chosen_headphones = Chosen::new(configured, name.to_string());
+        self.settings.tuning.set_headphones(name.to_string(), profile);
+        self.refresh_tuning();
+        self.say(format!("Headphones: {}", if name.is_empty() { "off" } else { name }));
+    }
+
+    fn refresh_tuning(&mut self) {
+        if self.tuning.is_on {
+            self.catch_up();
+            self.tend_tuning();
+            self.adjust();
+            self.follow();
         }
     }
 
@@ -2672,7 +2692,7 @@ impl App {
         match command {
             Command::Rows(by) | Command::Pages(by) => menu.at = browser::step(menu.at, *by, count),
             Command::Top => menu.at = 0,
-            Command::Bottom => menu.at = count - 1,
+            Command::Bottom => menu.at = count.saturating_sub(1),
             Command::Pane(
                 PaneMove::To(Side::Left) | PaneMove::Across(Side::Left) | PaneMove::Cycle(Step::Previous),
             ) => menu.go_beside(false),

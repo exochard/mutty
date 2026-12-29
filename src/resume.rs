@@ -20,7 +20,7 @@ use crate::queue::Queue;
 /// counts too.
 const QUEUE_VERSION: u32 = library::SONG_VERSION * 1000 + 1;
 const PREVIOUS_STAND: u32 = library::SONG_VERSION * 1000 + 2;
-const STAND_VERSION: u32 = PREVIOUS_STAND + 1;
+const STAND_VERSION: u32 = PREVIOUS_STAND + 2;
 /// Between two writings while something changes, for the day the power goes.
 const PACE: Duration = Duration::from_secs(10);
 
@@ -72,6 +72,7 @@ pub struct Saved {
     pub browsing: Browsing,
     pub queue_at: u32,
     pub lyric_row: Option<usize>,
+    pub headphones: Option<Chosen<String>>,
 }
 
 /// Keeps them in two files: the queue, which may be long, only when it has
@@ -85,6 +86,7 @@ pub struct Keeper {
     at: Instant,
     /// There is a queue in a form that is not read, as from a newer mutty.
     is_foreign: bool,
+    pending: Option<std::thread::JoinHandle<Result<()>>>,
 }
 
 impl Keeper {
@@ -96,6 +98,7 @@ impl Keeper {
             stand: Saved::default(),
             at: Instant::now(),
             is_foreign: false,
+            pending: None,
         }
     }
 
@@ -114,13 +117,26 @@ impl Keeper {
         (self.queue.clone(), self.stand.clone())
     }
 
-    pub fn choices(&self) -> Stand {
-        self.read_stand().1.stand
+    pub fn choices(&self) -> Saved {
+        self.read_stand().1
     }
 
     fn read_stand(&self) -> (u64, Saved) {
         let path = self.folder.join("stand");
         read_kept(&path, STAND_VERSION).unwrap_or_else(|| {
+            // Earlier snapshots ended immediately after the lyric row.
+            if let Some((number, stand, browsing, queue_at, lyric_row)) = read_kept(&path, STAND_VERSION - 1) {
+                return (
+                    number,
+                    Saved {
+                        stand,
+                        browsing,
+                        queue_at,
+                        lyric_row,
+                        headphones: None,
+                    },
+                );
+            }
             let (number, stand) = read_kept(&path, PREVIOUS_STAND).unwrap_or_default();
             (
                 number,
@@ -150,19 +166,35 @@ impl Keeper {
             return Ok(());
         }
         self.is_foreign = false;
-        if all || !self.has(queue) {
+        if let Some(pending) = &self.pending
+            && !all
+            && !pending.is_finished()
+        {
+            return Ok(());
+        }
+        if let Some(pending) = self.pending.take() {
+            pending.join().map_err(|_| anyhow::anyhow!("resume writer stopped"))??;
+        }
+        let changed = all || !self.has(queue);
+        if changed {
             self.number = RandomState::new().hash_one(0);
-            write_whole(
-                &self.folder.join("queue"),
-                &pack(QUEUE_VERSION, &(self.number, queue.local()))?,
-            )?;
             self.queue = queue.clone();
         }
-        write_whole(
-            &self.folder.join("stand"),
-            &pack(STAND_VERSION, &(self.number, &stand))?,
-        )?;
-        self.stand = stand;
+        self.stand = stand.clone();
+        let queue = changed.then(|| queue.clone());
+        let folder = self.folder.clone();
+        let number = self.number;
+        let save = move || -> Result<()> {
+            if let Some(queue) = queue {
+                write_whole(&folder.join("queue"), &pack(QUEUE_VERSION, &(number, queue.local()))?)?;
+            }
+            write_whole(&folder.join("stand"), &pack(STAND_VERSION, &(number, &stand))?)
+        };
+        if all {
+            save()?;
+        } else {
+            self.pending = Some(std::thread::Builder::new().name("resume".into()).spawn(save)?);
+        }
         Ok(())
     }
 }
