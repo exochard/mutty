@@ -140,6 +140,7 @@ struct Parts {
     /// How many stretches lie from the start of one part to that of the next.
     every: usize,
     heard: usize,
+    keeping: bool,
 }
 
 impl Parts {
@@ -151,28 +152,29 @@ impl Parts {
             kept: Vec::new(),
             every: 3,
             heard: 0,
+            keeping: false,
         }
     }
 
     fn hear(&mut self, sound: Pair) {
-        let (stretch, at) = (self.heard / Self::STRETCH, self.heard % Self::STRETCH);
-        self.heard += 1;
-        if stretch % self.every != 0 {
-            return;
-        }
-        if at == 0 {
-            if self.kept.len() == Self::MOST {
+        if self.heard.is_multiple_of(Self::STRETCH) {
+            let stretch = self.heard / Self::STRETCH;
+            if stretch.is_multiple_of(self.every) && self.kept.len() == Self::MOST {
                 let mut place = 0..;
                 self.kept.retain(|_| place.next().is_some_and(|place| place % 2 == 0));
                 self.every *= 2;
-                if stretch % self.every != 0 {
-                    return;
-                }
             }
-            self.kept.push(Vec::with_capacity(Self::STRETCH));
+            self.keeping = stretch.is_multiple_of(self.every);
+            if self.keeping {
+                self.kept.push(Vec::with_capacity(Self::STRETCH));
+            }
         }
-        if let Some(part) = self.kept.last_mut() {
-            part.push(sound.map(|v| v as f32));
+        self.heard += 1;
+        if self.keeping {
+            self.kept
+                .last_mut()
+                .expect("started stretch")
+                .push(sound.map(|v| v as f32));
         }
     }
 
@@ -180,8 +182,12 @@ impl Parts {
         // Taper only artificial boundaries, leaving the true opening intact.
         self.kept.iter().enumerate().flat_map(move |(index, part)| {
             part.iter().enumerate().map(move |(i, pair)| {
+                const FADE: usize = RATE / 50;
+                if i >= FADE && i + FADE < part.len() {
+                    return pair.map(f64::from);
+                }
                 let fade = |n: usize| {
-                    let x = (n as f64 / (RATE as f64 * 0.02)).min(1.);
+                    let x = (n as f64 / FADE as f64).min(1.);
                     x * x * (3. - 2. * x)
                 };
                 let head = if index == 0 { 1. } else { fade(i) };
@@ -407,13 +413,7 @@ impl Measure {
     /// The recipe with levels at which the treated song and the raw song are
     /// equally loud without slamming the limiter.
     fn levelled(&self, recipe: Recipe) -> Recipe {
-        /// Low enough for the limiter to stay out of it during open-loop probe.
-        const QUIET: f64 = -30.0;
-        let quiet = Recipe {
-            level: QUIET as f32,
-            ..recipe
-        };
-        let mut chain = Chain::new(RATE as f64, quiet);
+        let mut chain = Chain::new(RATE as f64, recipe);
         let [mut treated_l, mut bare_l] = [Loudness::new(), Loudness::new()];
         let mut treated_peak = 0.0f64;
         let mut ms_peaks = Vec::new();
@@ -421,7 +421,7 @@ impl Measure {
         let mut n = 0usize;
         let ms_len = RATE / 1000;
         for sound in self.parts.iter() {
-            let changed = chain.pass(sound);
+            let changed = chain.process_wet(sound);
             let p = changed[0].abs().max(changed[1].abs());
             treated_peak = treated_peak.max(p);
             ms_now = ms_now.max(p);
@@ -440,14 +440,14 @@ impl Measure {
             return recipe;
         };
         let peak_db = |p: f64| decibels(p * p);
-        let treated = whole + treated_open - bare_open - QUIET;
-        let treated_pk = peak_db(treated_peak) - QUIET;
+        let treated = whole + treated_open - bare_open;
+        let treated_pk = peak_db(treated_peak);
 
         let treated_p999 = if ms_peaks.is_empty() {
             treated_pk
         } else {
             let idx = ((ms_peaks.len() - 1) as f64 * 0.999) as usize;
-            peak_db(*ms_peaks.select_nth_unstable_by(idx, f64::total_cmp).1) - QUIET
+            peak_db(*ms_peaks.select_nth_unstable_by(idx, f64::total_cmp).1)
         };
 
         // Bring quiet songs up toward -14 LUFS (respecting raw peak room), keep
@@ -759,6 +759,7 @@ mod tests {
             kept: vec![vec![[1.; 2]; RATE], vec![[-1.; 2]; RATE]],
             every: 3,
             heard: 0,
+            keeping: false,
         };
         let samples: Vec<_> = parts.iter().collect();
         assert!(samples.windows(2).all(|p| (p[1][0] - p[0][0]).abs() < 0.01));
@@ -936,22 +937,36 @@ mod tests {
     }
 
     #[test]
-    fn fourteen_bands_fit_cmf_buds_pro_2_closely() {
-        let hp = Headphones::load("cmf-buds-pro-2").unwrap();
-        let gains = fit(&hp.curve);
-        let rate = RATE as f64;
-        let mut sq = 0.0;
-        let mut count = 0;
-        for (step, &wanted) in hp.curve.iter().enumerate().take(STEPS - 2).skip(3) {
-            let at = frequency(step);
-            let got: f64 = (0..CENTRES.len())
-                .map(|b| Filter::tone(rate, b, gains[b]).gain(rate, at))
-                .sum();
-            sq += (got - wanted).powi(2);
-            count += 1;
+    fn cmf_calibration_follows_the_target_between_the_fixed_centres() {
+        let hp = Arc::new(Headphones::load("cmf-buds-pro-2").unwrap());
+        for strength in [0.5, 0.85, 1.] {
+            let r = Measure::new().treatment(&Taste {
+                headphones: Some(hp.clone()),
+                headphones_strength: strength,
+                ..even()
+            });
+            for rate in [44100., 48000., 96000.] {
+                let mut sq = 0.;
+                let mut peak = 0_f64;
+                for i in 0..=2000 {
+                    let hz = 20. * (19871_f64 / 20.).powf(i as f64 / 2000.);
+                    let gain: f64 = r
+                        .hp_tone
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &g)| r.bands[i].filter(rate, i, g.into()).gain(rate, hz))
+                        .sum();
+                    let error = gain - strength * super::super::headphones::cmf_target(hz);
+                    sq += error * error;
+                    peak = peak.max(error.abs());
+                }
+                let rms = (sq / 2001.).sqrt();
+                assert!(
+                    rms < 0.04 && peak < 0.24,
+                    "{rate} Hz, {strength}: RMS {rms:.5}, max {peak:.5}"
+                );
+            }
         }
-        let rms = (sq / f64::from(count)).sqrt();
-        assert!(rms < 0.7, "CMF Buds Pro 2 14-band RMS fit error = {rms:.2} dB");
     }
 
     #[test]

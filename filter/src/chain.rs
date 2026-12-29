@@ -611,12 +611,12 @@ impl Rise {
     /// The gain in decibels: strike lift, peak-safe sustain contrast, and quiet
     /// micro-detail. It moves no faster than one hears as loudness: any faster
     /// would sound rough.
-    fn gain(&mut self, strike: f64, hit: f64, band: usize, contrast: f64, detail: f64) -> f64 {
+    fn gain(&mut self, strike: f64, hit: f64, band: usize, contrast: f64, detail: f64, headroom: f64) -> f64 {
         // Ease into the boost ceiling so the sharpest hits leave room
         // for the headphone filters before reaching the limiter.
         let limit = STRIKE_MOST[band];
         let lift = limit * (strike.max(0.) / limit).tanh();
-        self.lift = lift.max(self.lift * (-1.0 / STRIKE_LASTS).exp());
+        self.lift = lift.min(headroom).max(self.lift * (-1.0 / STRIKE_LASTS).exp());
         let quiet = decibels(self.usual) - decibels(self.lately);
         // What is far below the music is its end, or noise.
         let is_music = ((36.0 - quiet) / 12.0).clamp(0.0, 1.0);
@@ -723,7 +723,8 @@ impl Room {
 /// Finds the peaks of the wave between the samples, at four times the rate.
 struct Between {
     active: usize,
-    held: [Pair; Between::REACH],
+    held: [Pair; 2 * Between::REACH],
+    cursor: usize,
     shares: [[f64; Between::REACH]; 3],
 }
 
@@ -744,14 +745,17 @@ impl Between {
         });
         Between {
             active: 0,
-            held: [[0.0; 2]; Self::REACH],
+            held: [[0.0; 2]; Self::REACH * 2],
+            cursor: 0,
             shares,
         }
     }
 
     fn peak(&mut self, input: Pair) -> f64 {
-        self.held.copy_within(1.., 0);
-        self.held[Self::REACH - 1] = input;
+        // Mirror the ring so the interpolation window is always contiguous.
+        self.held[self.cursor] = input;
+        self.held[self.cursor + Self::REACH] = input;
+        self.cursor = (self.cursor + 1) % Self::REACH;
         let mut peak = input[0].abs().max(input[1].abs());
         // Each phase has absolute weights summing to less than two.
         // Keep checking until the last large sample has left the FIR.
@@ -762,9 +766,10 @@ impl Between {
             return peak;
         }
         self.active -= 1;
+        let window = &self.held[self.cursor..self.cursor + Self::REACH];
         for shares in &self.shares {
             let mut wave = [0.0; 2];
-            for (pair, share) in self.held.iter().zip(shares) {
+            for (pair, share) in window.iter().zip(shares) {
                 wave[0] += pair[0] * share;
                 wave[1] += pair[1] * share;
             }
@@ -901,6 +906,7 @@ pub struct Chain {
     rate: f64,
     recipe: Recipe,
     values: [Glide; NUMBERS],
+    gliding: bool,
     /// Gains on the treated and raw paths, and Stage 2 preamp.
     levels: [f64; 3],
     level_steps: [f64; 3],
@@ -917,6 +923,7 @@ pub struct Chain {
     split: Split,
     rises: [Rise; 3],
     powers: [f64; 3],
+    peak: f64,
     /// The gain of each band at the last millisecond, and its step per sample.
     gains: [(f64, f64); 3],
     /// The same for the mix, which goes over fast enough to be heard as steps.
@@ -947,6 +954,7 @@ impl Chain {
         let mut chain = Chain {
             rate,
             recipe,
+            gliding: false,
             values: recipe.to_numbers().map(|value| Glide {
                 now: value.into(),
                 goal: value.into(),
@@ -963,6 +971,7 @@ impl Chain {
             split: Split::new(rate),
             rises: Default::default(),
             powers: [0.0; 3],
+            peak: 0.,
             gains: [(1.0, 0.0); 3],
             mix: (recipe.mix.into(), 0.0),
             waiting: Delay::new(ahead),
@@ -989,6 +998,7 @@ impl Chain {
         if recipe == self.recipe {
             return;
         }
+        self.gliding = true;
         self.recipe = recipe;
         for (value, goal) in self.values.iter_mut().zip(recipe.to_numbers()) {
             value.goal = goal.into();
@@ -1012,9 +1022,9 @@ impl Chain {
         }
     }
 
-    /// What is worked out once in a millisecond: the way to a new recipe, and
-    /// how much each band is lifted or unmasked.
-    fn tick(&mut self) {
+    // Most songs spend almost their entire duration at fixed settings.
+    fn advance_recipe(&mut self) {
+        self.gliding = false;
         let glide = f64::from(self.recipe.glide) * 1000.0;
         let mut retune = false;
         let mut retune_hp = false;
@@ -1037,6 +1047,7 @@ impl Chain {
                 }
             }
             let moved = value.step(if at == MIX { 20.0 } else { glide.max(80.0) });
+            self.gliding |= moved;
             retune |= moved && at < HP_TONE;
             retune_hp |= moved && (HP_TONE..PREAMP).contains(&at);
         }
@@ -1046,13 +1057,23 @@ impl Chain {
         if retune_hp {
             self.tune_hp();
         }
-        let [strike, contrast, unmask, detail, level, bare_level] =
-            [STRIKE, CONTRAST, UNMASK, DETAIL, LEVEL, BARE_LEVEL].map(|at| self.values[at].now);
-        self.level_steps = std::array::from_fn(|i| {
-            (factor([level, bare_level, self.values[PREAMP].now][i]) - self.levels[i]) / self.millisecond as f64
-        });
-        self.mix.1 = (self.values[MIX].now - self.mix.0) / self.millisecond as f64;
+        let levels = [LEVEL, BARE_LEVEL, PREAMP].map(|i| factor(self.values[i].now));
+        if self.gliding {
+            self.level_steps = std::array::from_fn(|i| (levels[i] - self.levels[i]) / self.millisecond as f64);
+            self.mix.1 = (self.values[MIX].now - self.mix.0) / self.millisecond as f64;
+        } else {
+            // The final sample ramp has arrived. Discard its rounding error.
+            self.levels = levels;
+            self.level_steps = [0.; 3];
+            self.mix = (self.values[MIX].now, 0.);
+        }
+    }
 
+    fn tick(&mut self) {
+        if self.gliding {
+            self.advance_recipe();
+        }
+        let [strike, contrast, unmask, detail] = [STRIKE, CONTRAST, UNMASK, DETAIL].map(|at| self.values[at].now);
         self.unmask.tick(self.millisecond, unmask);
 
         let powers = std::mem::take(&mut self.powers).map(|power| power / self.millisecond as f64);
@@ -1063,41 +1084,50 @@ impl Chain {
         let second = a.min(b).max(a.max(b).min(c));
         let hit = ((second - STRIKE_FROM) / 2.8).clamp(0.0, 1.0);
         let pulse = ((second - CONTRAST_FROM) / 2.4).clamp(0.0, 1.0);
+        // Preserve the attack of a hit that already fills the available
+        // range. Adding gain here only forces the limiter to take it back.
+        let headroom = (-decibels((self.peak / CEILING).powi(2))).max(0.);
+        self.peak *= (-1. / STRIKE_LASTS).exp();
         let total: f64 = self.rises.iter().map(|rise| rise.lately).sum();
         for band in 0..3 {
             // A bass note can leave a brief trace in the upper detectors.
             // As it decays, lifting that empty band modulates the note.
             let share = self.rises[band].lately / total.max(1e-12);
             let detail = detail * ((decibels(share) + 36.) / 12.).clamp(0., 1.);
-            let gain = factor(self.rises[band].gain(strike * hit * rises[band], pulse, band, contrast, detail));
+            let gain =
+                factor(self.rises[band].gain(strike * hit * rises[band], pulse, band, contrast, detail, headroom));
             let (now, step) = &mut self.gains[band];
             *step = (gain - *now) / self.millisecond as f64;
         }
     }
 
+    /// Wet signal before output trim and limiting. Use a separate chain
+    /// for this measurement because the dry path and limiter do not advance.
     #[inline(always)]
-    pub fn pass(&mut self, input: Pair) -> Pair {
+    pub fn process_wet(&mut self, input: Pair) -> Pair {
         if self.passed == self.millisecond {
             self.tick();
             self.passed = 0;
         }
         self.passed += 1;
-        for (level, step) in self.levels.iter_mut().zip(self.level_steps) {
-            *level += step;
+        if self.gliding {
+            for (level, step) in self.levels.iter_mut().zip(self.level_steps) {
+                *level += step;
+            }
+            self.mix.0 += self.mix.1;
         }
         let room = self.values[ROOM].now;
         let stage = self.values[STAGE].now;
         let unmask_active = self.values[UNMASK].now > 1e-4 || self.values[UNMASK].goal > 1e-4;
-        self.mix.0 += self.mix.1;
-        let mix = self.mix.0;
 
         // Stage 1: universal musical refinement (tone -> dynamic unmasking ->
         // transient/sustain dynamics -> ITD+ILD staging & M/S clarity).
-        let mut sound = input.map(|v| v * self.levels[0]);
+        let mut sound = input;
         for (filter, memory) in &mut self.tone {
             sound = memory.pass(filter, sound);
         }
         sound = self.unmask.pass(sound, unmask_active);
+        self.peak = self.peak.max(sound[0].abs()).max(sound[1].abs());
         for (power, band) in self.powers.iter_mut().zip(self.split.pass(sound)) {
             *power += band[0] * band[0] + band[1] * band[1];
         }
@@ -1117,10 +1147,20 @@ impl Chain {
             }
         }
 
+        sound
+    }
+
+    #[inline(always)]
+    pub fn pass(&mut self, input: Pair) -> Pair {
+        // The loudness trim includes Stage 2. Applying it before Stage 1
+        // would change the detectors every time the headphones changed.
+        let wet = self.process_wet(input);
+        let wet_gain = self.levels[0] * self.mix.0;
+        let dry_gain = 1. - self.mix.0;
         let bare = self.bare.pass(input.map(|v| v * self.levels[1]));
         self.limiter.pass([
-            sound[0] * mix + bare[0] * (1.0 - mix),
-            sound[1] * mix + bare[1] * (1.0 - mix),
+            wet[0] * wet_gain + bare[0] * dry_gain,
+            wet[1] * wet_gain + bare[1] * dry_gain,
         ])
     }
 }
@@ -1370,6 +1410,25 @@ mod tests {
     }
 
     #[test]
+    fn a_full_scale_attack_gets_no_extra_strike() {
+        let mut chain = Chain::new(
+            RATE,
+            Recipe {
+                strike: 1.,
+                ..Recipe::PLAIN
+            },
+        );
+        for i in 0..24000 {
+            chain.pass([(i as f64 * 0.07).sin() * 0.001; 2]);
+        }
+        chain.pass([1.; 2]);
+        for _ in 0..48 {
+            chain.pass([0.; 2]);
+        }
+        assert!(chain.rises.iter().all(|rise| rise.lift == 0.));
+    }
+
+    #[test]
     fn a_hit_is_lifted_alike_when_quiet_and_when_loud() {
         let lift = |size: f64| {
             let recipe = Recipe {
@@ -1485,6 +1544,8 @@ mod tests {
             ..Recipe::PLAIN
         };
         let with_hp = Recipe {
+            // The final loudness trim includes the headphone response.
+            level: -3.,
             preamp: -6.,
             hp_tone: [-10.0, -8.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             ..base
@@ -1499,6 +1560,7 @@ mod tests {
             let o1 = c1.pass([v, v])[0];
             let o2 = c2.pass([v, v])[0];
             assert_eq!(c1.powers, c2.powers);
+            assert_eq!(c1.unmask.env, c2.unmask.env);
             if (24_000..26_000).contains(&i) {
                 // Compare the 2 kHz component via high-passed difference isn't needed;
                 // check c1.rises[0].lift vs c2.rises[0].lift directly!
@@ -1599,6 +1661,27 @@ mod tests {
             "sustain tail not breathed: {:.2} dB",
             decibels(tail_t / tail_p)
         );
+    }
+
+    #[test]
+    fn a_settled_chain_can_switch_headphone_shapes_again() {
+        let mut chain = Chain::new(RATE, all());
+        let mut target = all();
+        target.bands[0] = Band {
+            hz: 100.,
+            q: 1.,
+            kind: Shape::Peak,
+        };
+        for recipe in [target, Recipe::PLAIN, all()] {
+            chain.follow(recipe);
+            for _ in 0..48000 {
+                chain.pass([0.; 2]);
+            }
+            assert!(!chain.gliding);
+            assert_eq!(chain.bands, recipe.bands);
+            assert_eq!(chain.values[HP_TONE].now, f64::from(recipe.hp_tone[0]));
+            assert_eq!(chain.hp_active, recipe != Recipe::PLAIN);
+        }
     }
 
     #[test]

@@ -55,12 +55,52 @@ const CMF_BUDS_PRO_2: &[(f64, f64)] = &[
     (19871.0, 1.5),
 ];
 
+// Joint least-squares fit to the points above at 44.1, 48 and 96 kHz.
+// Only the two outer filters are shelves. The dense response test checks
+// the cascade at playback strengths against the original interpolation.
+const CMF_FILTERS: [(f32, f32, f32); CENTRES.len()] = [
+    (26.15, 1.0529, -1.1169),
+    (49.40, 0.6623, -1.7758),
+    (114.77, 1.1535, -1.1598),
+    (154.09, 4.0000, -0.3245),
+    (194.19, 0.7752, -2.8313),
+    (510.15, 1.1446, 0.2543),
+    (973.07, 2.5926, -0.1140),
+    (1928.06, 1.1881, 0.5411),
+    (2382.57, 3.7912, 0.1501),
+    (3846.32, 1.2704, 3.6398),
+    (6156.92, 1.2879, -1.9282),
+    (7776.90, 1.3664, -1.8848),
+    (13366.33, 1.5200, 1.2211),
+    (14819.02, 1.1617, 1.3720),
+];
+
+#[cfg(test)]
+pub(super) fn cmf_target(hz: f64) -> f64 {
+    interpolate(CMF_BUDS_PRO_2, hz)
+}
+
 impl Headphones {
     /// Load a built-in profile by name or parse an AutoEq file from disk.
     pub fn load(spec: &str) -> Result<Self> {
         let spec = spec.trim();
         match spec.to_ascii_lowercase().as_str() {
-            "cmf-buds-pro-2" => Ok(Self::from_points(CMF_BUDS_PRO_2)),
+            "cmf-buds-pro-2" => {
+                let mut hp = Self::from_points(CMF_BUDS_PRO_2);
+                hp.filters = CMF_FILTERS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(hz, q, gain))| {
+                        let kind = match i {
+                            0 => Shape::Low,
+                            _ if i + 1 == CMF_FILTERS.len() => Shape::High,
+                            _ => Shape::Peak,
+                        };
+                        (Band { hz, q, kind }, gain)
+                    })
+                    .collect();
+                Ok(hp.with_filter_id())
+            }
             _ => {
                 let path = expand_home(spec);
                 let text = std::fs::read_to_string(&path).with_context(|| {
@@ -98,13 +138,17 @@ impl Headphones {
             hp.filters = filters;
         }
         hp.preamp = preamp;
-        for (band, gain) in &hp.filters {
+        Ok(hp.with_filter_id())
+    }
+
+    fn with_filter_id(mut self) -> Self {
+        for (band, gain) in &self.filters {
             for v in [band.hz, band.q, band.kind as u8 as f32, *gain] {
-                hp.id = (hp.id ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+                self.id = (self.id ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
-        hp.id = (hp.id ^ u64::from(preamp.to_bits())).max(1);
-        Ok(hp)
+        self.id = (self.id ^ u64::from(self.preamp.to_bits())).max(1);
+        self
     }
 
     fn from_points(points: &[(f64, f64)]) -> Self {
@@ -272,6 +316,14 @@ fn parse_parametric(text: &str) -> Result<(Vec<(Band, f32)>, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_and_graphic_fits_of_the_same_curve_use_distinct_recipes() {
+        let native = Headphones::load("cmf-buds-pro-2").unwrap();
+        let graphic = Headphones::from_points(CMF_BUDS_PRO_2);
+        assert_eq!(native.curve, graphic.curve);
+        assert_ne!(native.id, graphic.id);
+    }
 
     #[test]
     fn cmf_buds_pro_2_cuts_bloated_bass_and_lifts_presence() {

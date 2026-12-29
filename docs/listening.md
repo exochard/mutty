@@ -79,3 +79,33 @@ A release-mode probe timed Smells Like Teen Spirit on an x86-64 desktop. It deco
 The dry loudness check now runs just the gain, delay and limiter. When a level changes, only that path needs another pass. Live bypass keeps the effects running for a smooth return to tuning. Analysis reuses its FFT buffers.
 
 One complete render of the 16 pairs took 35.0 seconds before and 20.7 seconds after, including decoding and file writes. Those times depend on system load. Android playback can use a separate FFmpeg equalizer when LADSPA is unavailable. These measurements cover the Rust chain.
+
+## Direct comparison with `acca056`, 29 December 2026
+
+The same eight passages now compare two versions of the tuning engine. Both runs started at the beginning of each song and used the recipe for the whole recording. Playback copies keep the output gain. Matched copies use one constant attenuation per excerpt. FFmpeg measured at most 0.02 LU between versions in the 16 matched pairs, with a highest true peak of −1.05 dBTP.
+
+### CMF Buds Pro 2
+
+The profile keeps its original target. A least-squares fit now chooses the centre frequency, Q and gain of each of the 14 filters together across 44.1, 48 and 96 kHz. Previously the player fitted gains at the same fixed centres used for the music. The new coefficients are stored with the profile. No song needs to fit them again.
+
+At 85% strength and 48 kHz, RMS error fell from 0.190 to 0.024 dB. The largest error fell from 1.012 to 0.128 dB. This checks 2,001 logarithmically spaced frequencies from 20 to 19,871 Hz against the stored correction. The actual sound at the eardrum depends on the fit of the buds and their response.
+
+### Attacks and loudness
+
+A peak near the ceiling now leaves less room for extra strike. The room returns as the peak decays. Output trim follows both stages, so gain chosen for a headphone profile cannot change what the strike and unmasking detectors hear.
+
+With CMF, the attack residual on Time Limit fell from −37.50 to −45.22 dB and on Playing God from −45.02 to −49.55 dB. Enter Sandman moved from −43.30 to −43.25 dB. Across the eight full songs the largest loudness loss against the decoder fell from 2.23 to 1.04 LU with CMF, and from 1.41 to 0.57 LU with tuning alone.
+
+There is an exact bound on the initial gain for a fixed processed signal. Let D be desired loudness, T the estimated treated loudness, P the highest sample peak in dB and Q the 99.9th percentile of one-millisecond peaks in dB on the retained passages. The initial gain must satisfy all three inequalities.
+
+```
+g ≤ D − T
+g ≤ 2.5 − Q
+g ≤ 5.5 − P
+```
+
+The minimum of the three right-hand sides satisfies all three. Any larger gain violates at least one. On Playing God with CMF, the bounds were 0.974, 0.813 and 1.551 dB. That leaves 0.161 dB of the desired boost unavailable even before limiting. The final loudness check can lower gain further. This bound applies only to the chosen waveform and peak allowances. Changing the waveform changes the bound.
+
+### Cost
+
+On the same desktop, median recipe time across the eight already decoded songs fell from 637 to 480 ms without CMF and from 741 to 607 ms with it. The playback probe included loudness metering and passage capture. Its median cost per stereo frame fell from 65.0 to 60.5 ns without CMF and from 84.5 to 80.1 ns with it. These are separate runs from the single-song timing above.
