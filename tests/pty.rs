@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use folder::Folder;
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mutty");
 const LIMIT: Duration = Duration::from_secs(10);
@@ -319,32 +320,40 @@ impl Term {
     }
 }
 
-/// Who runs in the session of this leader, the leader last.
-fn session(leader: u32) -> Vec<i32> {
+/// Who still runs in the session of this leader.
+fn session(leader: u32) -> Vec<OwnedFd> {
     let of = |process: fs::DirEntry| {
         let number: i32 = process.file_name().to_str()?.parse().ok()?;
+        // Taken before the look at it: the number may pass to another process.
+        let handle = pidfd_open(Pid::from_raw(number)?, PidfdFlags::empty()).ok()?;
         let stat = fs::read_to_string(process.path().join("stat")).ok()?;
         // Behind the name, which may hold anything: state, parent, group, session.
         let mut facts = stat.rsplit_once(") ")?.1.split(' ');
         let (state, session) = (facts.next()?, facts.nth(2)?);
-        (state != "Z" && session == leader.to_string()).then_some(number)
+        (state != "Z" && session == leader.to_string()).then_some(handle)
     };
-    let mut members: Vec<i32> = fs::read_dir("/proc").unwrap().flatten().filter_map(of).collect();
-    members.sort_by_key(|number| *number == leader as i32);
-    members
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(of).collect()
 }
 
 impl Drop for Term {
     fn drop(&mut self) {
-        // A shell's player would save its place after the shell, and make its
-        // home anew. Until the shell is waited for, the session is its own.
-        while let Ok(None) = self.child.try_wait() {
-            for member in session(self.child.id()) {
-                // SAFETY: kill takes any number. One that has just ended is no harm.
-                unsafe { libc::kill(member, libc::SIGKILL) };
+        // A player outlives its shell long enough to save its place, which
+        // would make its home anew.
+        loop {
+            let members = session(self.child.id());
+            if members.is_empty() {
+                break;
+            }
+            for member in members {
+                // It may have ended by itself.
+                let _ = pidfd_send_signal(member, Signal::KILL);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Waited for last, which keeps its number from passing to another.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
