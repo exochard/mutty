@@ -66,7 +66,7 @@ Added songs play after the current one, in the order added, and stay queued when
 
 ### Library
 
-`*` gives a song, a record or your marked songs a heart and lists them under Favorites; press it again to take the heart back. `:favorites`, `:history`, `:recent` and `:added` are also listed under Places. History shows every play, Recent shows each song once, and Added is newest first. They remember local files while their folders are away. [See how the heart sits beside the play and queue indicators](favorites.png).
+`*` gives a song, a record or your marked songs a heart and lists them under Favorites; press it again to take the heart back. `:favorites`, `:history`, `:recent` and `:added` are also listed under Places. History shows every play, Recent shows each song once, and Added is newest first. They remember local files while their folders are away. [See how the heart sits beside the play and queue indicators](favorites.webp).
 
 ### Playlists
 
