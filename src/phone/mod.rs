@@ -21,25 +21,29 @@ use crate::mpv::EntryId;
 use adb::{AdbDevice, DeviceState};
 pub use live::{AudioSource, LiveLevels, LiveSession, MediaKey, PhoneTrack};
 
-static CLEANUP: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+/// A disconnected device can still have a blocked ADB transport. Only the
+/// current connection should hold up exit while its helper is removed.
+#[derive(Clone, Default)]
+struct Cleanup(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
-fn finish_later(worker: JoinHandle<()>) {
-    let mut pending = CLEANUP.lock().unwrap_or_else(PoisonError::into_inner);
-    pending.retain(|t| !t.is_finished());
-    pending.push(worker);
-}
+impl Cleanup {
+    fn track(&self, worker: JoinHandle<()>) {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|t| !t.is_finished());
+        pending.push(worker);
+    }
 
-/// Called once the terminal is restored. A cancelled start may still create
-/// a session whose drop schedules another round of cleanup.
-pub fn finish_cleanup() {
-    loop {
-        let workers = std::mem::take(&mut *CLEANUP.lock().unwrap_or_else(PoisonError::into_inner));
-        if workers.is_empty() {
-            break;
-        }
-        for worker in workers {
-            // A worker that panicked has already reported through the panic hook.
-            let _ = worker.join();
+    fn finish(&self) {
+        // A cancelled start can drop a session and enqueue its cleanup.
+        loop {
+            let workers = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+            if workers.is_empty() {
+                break;
+            }
+            for worker in workers {
+                // A worker that panicked has already reported through the panic hook.
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -111,7 +115,7 @@ pub struct Phone {
     pub levels: Option<LiveLevels>,
     session: Option<LiveSession>,
     capture: Option<Arc<AtomicBool>>,
-    workers: Vec<JoinHandle<()>>,
+    cleanup: Cleanup,
     pub entry: Option<EntryId>,
 }
 
@@ -142,7 +146,7 @@ impl Phone {
             levels: None,
             session: None,
             capture: None,
-            workers: Vec::new(),
+            cleanup: Cleanup::default(),
             entry: None,
         }
     }
@@ -232,13 +236,13 @@ impl Phone {
             bail!("ADB is disabled (ANDROID_ADB_SERVER_PORT=0)");
         };
         let serial = serial.to_string();
-        self.workers.retain(|t| !t.is_finished());
+        let cleanup = self.cleanup.clone();
         let flag = Arc::new(AtomicBool::new(false));
         let stop = flag.clone();
         let worker = thread::Builder::new().name("phone-start".into()).spawn(move || {
             let start = || -> Result<(LiveSession, OwnedFd, LiveLevels)> {
                 let version = live::detect_scrcpy_version()?;
-                LiveSession::start(addr, &serial, &scrcpy_server, &version, source, stop.clone())
+                LiveSession::start(addr, &serial, &scrcpy_server, &version, source, stop.clone(), cleanup)
             };
             let ev = match start() {
                 Ok((session, fd, levels)) => PhoneEvent::LiveReady {
@@ -251,7 +255,7 @@ impl Phone {
             };
             let _ = tx.send(ev.into());
         })?;
-        self.workers.push(worker);
+        self.cleanup.track(worker);
         self.capture = Some(flag);
         Ok(())
     }
@@ -287,6 +291,11 @@ impl Phone {
                 }
             });
         }
+    }
+
+    /// Pending work keeps its old connection even if the same serial returns.
+    pub fn disconnected(&mut self) {
+        self.cleanup = Cleanup::default();
     }
 
     /// Stop live playback, optionally pausing the phone first.
@@ -343,9 +352,7 @@ impl Drop for Phone {
         copy::retain(None, None);
         self.stop_live(true);
         self.stop.store(true, Ordering::SeqCst);
-        for worker in self.workers.drain(..) {
-            finish_later(worker);
-        }
+        self.cleanup.finish();
         // Passive watcher thread checks `stop` and exits cleanly without delaying quit.
         let _ = self.watcher.take();
     }

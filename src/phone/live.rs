@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::pipe::pipe;
 
-use super::adb;
+use super::{Cleanup, adb};
 use crate::text::clean;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -293,6 +293,7 @@ pub struct LiveSession {
     addr: SocketAddr,
     pub(super) serial: String,
     jar: String,
+    cleanup: Cleanup,
     stop: Arc<AtomicBool>,
     pause: bool,
     server_thread: Option<JoinHandle<()>>,
@@ -301,13 +302,14 @@ pub struct LiveSession {
 
 impl LiveSession {
     /// Push scrcpy server, start raw audio capture, and return `(session, read_fd, levels)`.
-    pub fn start(
+    pub(super) fn start(
         addr: SocketAddr,
         serial: &str,
         scrcpy_server_path: &Path,
         version: &str,
         source: AudioSource,
         stop: Arc<AtomicBool>,
+        cleanup: Cleanup,
     ) -> Result<(Self, OwnedFd, LiveLevels)> {
         let jar = fs::read(scrcpy_server_path)
             .with_context(|| format!("could not read scrcpy server at {}", scrcpy_server_path.display()))?;
@@ -321,6 +323,7 @@ impl LiveSession {
             addr,
             serial: serial.to_string(),
             jar: remote.clone(),
+            cleanup,
             stop: stop.clone(),
             pause: false,
             server_thread: None,
@@ -389,7 +392,7 @@ impl Drop for LiveSession {
             }
         };
         if let Ok(worker) = thread::Builder::new().name("phone-cleanup".into()).spawn(cleanup) {
-            super::finish_later(worker);
+            self.cleanup.track(worker);
         }
     }
 }
@@ -568,6 +571,7 @@ Sessions Stack - have 2 sessions:
                 addr,
                 serial: "FAKE1".into(),
                 jar: "/data/local/tmp/mutty-test.jar".into(),
+                cleanup: Cleanup::default(),
                 stop: stop.clone(),
                 pause: false,
                 server_thread: None,
@@ -704,8 +708,16 @@ Sessions Stack - have 2 sessions:
             drop(s_srv);
         });
 
-        let (session, read_fd, levels) =
-            LiveSession::start(addr, "FAKE1", &fake_jar, "5.2", AudioSource::Output, Arc::default()).unwrap();
+        let (session, read_fd, levels) = LiveSession::start(
+            addr,
+            "FAKE1",
+            &fake_jar,
+            "5.2",
+            AudioSource::Output,
+            Arc::default(),
+            Cleanup::default(),
+        )
+        .unwrap();
         let mut reader = fs::File::from(read_fd);
         let mut wav = [0u8; 44];
         reader.read_exact(&mut wav).unwrap();

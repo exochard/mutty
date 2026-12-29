@@ -1780,6 +1780,7 @@ impl App {
                 if changed {
                     if old.is_some() {
                         self.stop_phone_live(false);
+                        self.phone.disconnected();
                         self.catch_up();
                         let gone = paths(self.phone.catalog.songs.iter());
                         self.marked.retain(|s| !s.on_phone());

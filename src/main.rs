@@ -311,7 +311,6 @@ fn run(source: Source, paths: &[PathBuf]) -> Result<()> {
     let result = shown.and(app.keep_stand(true));
     drop(rx);
     drop(app);
-    phone::finish_cleanup();
     result
 }
 

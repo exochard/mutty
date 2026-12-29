@@ -3439,6 +3439,14 @@ mod phone {
             s.write_all(b"active=true\nstate=PlaybackState {state=3, position=4000, speed=1}\nmetadata: size=3, description=RemoteFixture, OtherArtist, Band\n")?;
         } else if cmd.starts_with("exec:cmd media_session") || cmd.starts_with("exec:rm ") {
             let _ = tx.send(format!("{id} {cmd}"));
+            if which == "swap" && cmd.starts_with("exec:rm ") {
+                // ADB still holds the old transport after the device changed.
+                // Keep the response open until the player exits.
+                while !stop.load(Ordering::Acquire) {
+                    s.write_all(b" ")?;
+                    sleep(Duration::from_millis(100));
+                }
+            }
         }
         Ok(())
     }
