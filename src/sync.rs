@@ -13,9 +13,7 @@ use mutty_filter::chain::NUMBERS;
 use serde::{Deserialize, Serialize};
 
 use crate::library::{pack, read_kept, write_whole};
-use crate::tuning::TasteKey;
-
-const TUNING_VERSION: u32 = 6;
+use crate::tuning::{TasteKey, VERSION as TUNING_VERSION};
 
 #[derive(Default, Serialize, Deserialize)]
 struct ListeningLog {
@@ -230,6 +228,14 @@ mod tests {
         };
         let nums = [0.25f32; NUMBERS];
         export_tuning(&sync, std::slice::from_ref(&pc_root), &[(song_pc, 12345, taste, nums)]).unwrap();
+        // An older device can still have a recipe for the same file and taste.
+        let old = vec![(
+            "TOOL/Lateralus/07 Parabola.opus".to_string(),
+            12345_u64,
+            taste,
+            nums.to_vec(),
+        )];
+        write_whole(&sync.join("tuning-previous.bin"), &pack(6, &old).unwrap()).unwrap();
         let imported = import_tuning(&sync, std::slice::from_ref(&phone_root));
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].0, song_phone);

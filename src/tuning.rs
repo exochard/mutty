@@ -43,7 +43,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 8;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -432,7 +432,11 @@ fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
 /// for mpv builds whose ffmpeg lacks LADSPA.
 fn written_eq(recipe: Recipe) -> String {
     let mut parts = vec!["aformat=channel_layouts=stereo".to_string()];
-    let gain_db = f64::from(recipe.level) + f64::from(recipe.preamp * recipe.mix);
+    let gain_db = if recipe.mix > 0.01 {
+        f64::from(recipe.level) + f64::from(recipe.preamp * recipe.mix)
+    } else {
+        f64::from(recipe.bare_level)
+    };
     if gain_db.abs() > 0.05 {
         parts.push(format!("volume={gain_db:.2}dB"));
     }
@@ -565,6 +569,21 @@ mod tests {
     }
 
     #[test]
+    fn fallback_uses_the_dry_reference_gain_during_bypass() {
+        let recipe = Recipe {
+            level: 2.,
+            bare_level: -1.,
+            preamp: -6.,
+            tone: [3.; CENTRES.len()],
+            ..Recipe::PLAIN
+        };
+        let bare = written_eq(Recipe { mix: 0., ..recipe });
+        assert!(bare.contains("volume=-1.00dB"), "{bare}");
+        assert!(!bare.contains("equalizer="));
+        assert!(written_eq(recipe).contains("volume=-4.00dB"));
+    }
+
+    #[test]
     fn mpv_plays_what_the_chain_makes() {
         let folder = Folder::new("mutty-tuning");
         let [song, out] = ["song.flac", "out"].map(|name| folder.join(name));
@@ -685,6 +704,9 @@ mod tests {
         tuning.come_back();
         listen(&mut tuning);
         assert!(tuning.is_listening(&song));
+        // Keep the receiver alive until the last worker has reported.
+        rx.recv().unwrap();
+        assert_eq!(tuning.heard(), Some(song.path.clone()));
     }
 
     #[test]
