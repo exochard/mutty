@@ -136,7 +136,7 @@ Set `ANDROID_ADB_SERVER_PORT=0` to disable phone discovery.
 
 Press `S` to switch tuning on. mutty measures each song in the background and adjusts tonal balance, drum attack and stereo space. Quiet recordings get more volume boost than loud ones. Press `c` to hear the original at matched loudness.
 
-Under `[tuning]`, set `strength`, or `bass` and `treble` in decibels. For headphone correction, set `headphones` to `"cmf-buds-pro-2"` or to an AutoEq `ParametricEQ.txt` or `GraphicEQ.txt` file. Parametric profiles can have up to 14 active filters.
+Under `[tuning]`, set `strength`, or `bass` and `treble` in decibels. For headphone correction, set `headphones` to `"cmf-buds-pro-2"` or to an AutoEq `ParametricEQ.txt` or `GraphicEQ.txt` file. Mutty applies up to 14 active parametric filters directly. For larger profiles it fits the combined response to 14 bands and keeps the preamp.
 
 Use `:headphones cmf-buds-pro-2` to switch while listening or `:headphones off` to turn correction off. With resume enabled, mutty remembers your choice in the library until you change `headphones` in the settings file.
 

@@ -395,8 +395,8 @@ impl Measure {
                     recipe.bands[i] = band;
                     recipe.hp_tone[i] = gain * strength as f32;
                 }
-                recipe.preamp = hp.preamp * strength as f32;
             }
+            recipe.preamp = hp.preamp * strength as f32;
         }
         Recipe {
             tone: fit(&self.curve(taste)).map(|gain| gain as f32),
@@ -726,6 +726,25 @@ mod tests {
         };
         let samples: Vec<_> = parts.iter().collect();
         assert!(samples.windows(2).all(|p| (p[1][0] - p[0][0]).abs() < 0.01));
+    }
+
+    #[test]
+    fn larger_apo_profiles_fit_every_filter_and_keep_the_preamp() {
+        let mut text = String::from("Preamp: -4dB\n");
+        for i in 1..=14 {
+            text.push_str(&format!("Filter {i}: ON PK Fc 250Hz Gain 0.1dB Q 1\n"));
+        }
+        let parse = |s: &str| Headphones::parse(s, std::path::Path::new("ParametricEQ.txt")).unwrap();
+        assert_eq!(parse(&text).filters.len(), 14);
+        text.push_str("Filter 15: ON PK Fc 4000Hz Gain -8dB Q 1\n");
+        let hp = parse(&text);
+        let r = Measure::new().treatment(&Taste {
+            headphones: Some(Arc::new(hp)),
+            headphones_strength: 0.5,
+            ..even()
+        });
+        assert_eq!(r.preamp, -2.);
+        assert!(tone_at(&r, 4000.) - tone_at(&r, 1000.) < -2.);
     }
 
     #[test]

@@ -91,14 +91,12 @@ impl Headphones {
             "{}: expected an AutoEq GraphicEQ.txt or ParametricEQ.txt file",
             name.display()
         );
-        ensure!(
-            filters.len() <= CENTRES.len(),
-            "{}: more filters than the {} headphone bands",
-            name.display(),
-            CENTRES.len()
-        );
         let mut hp = Self::from_filters(&filters);
-        hp.filters = filters;
+        // Keep exact biquads when they fit. Larger profiles use the
+        // combined response of every filter, like a graphic EQ.
+        if filters.len() <= CENTRES.len() {
+            hp.filters = filters;
+        }
         hp.preamp = preamp;
         for (band, gain) in &hp.filters {
             for v in [band.hz, band.q, band.kind as u8 as f32, *gain] {
