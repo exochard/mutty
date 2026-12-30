@@ -134,6 +134,10 @@ impl Loudness {
     }
 }
 
+/// Decibels on top for each filter, as much as the song is a band's: air above 4 kHz,
+/// and enough bass that a song which is made as loud as before does not lose any.
+const OPEN: [f32; CENTRES.len()] = [0.6, 0.9, 0.7, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6, 1.2, 1.8, 1.8, 1.8];
+
 /// Parts of a song on which a recipe is tried: every third stretch of a few
 /// seconds, and of a long song fewer, so that they take no more than 40 MB.
 struct Parts {
@@ -377,7 +381,7 @@ impl Measure {
         let not_too_wide = ((-1.5 - width) / 6.0).clamp(0.45, 1.0);
         // The room widener already lifts the upper side signal. Share
         // the opening between it and the stage instead of stacking both.
-        let stage = 0.5 * stereo_present * not_too_wide * (1. - room.max(0.)) * strength;
+        let stage = 0.85 * stereo_present * not_too_wide * (1. - room.max(0.)) * strength;
 
         // Open tracks get crisp positive transient punch (`strike`); dense/hot
         // masters combine gentle strike with peak-safe sustain breathing (`contrast`).
@@ -399,8 +403,12 @@ impl Measure {
             }
             recipe.preamp = hp.preamp * strength as f32;
         }
+        let mut tone = fit(&self.curve(taste)).map(|gain| gain as f32);
+        for (gain, open) in tone.iter_mut().zip(OPEN) {
+            *gain += open * (like * strength) as f32;
+        }
         Recipe {
-            tone: fit(&self.curve(taste)).map(|gain| gain as f32),
+            tone,
             strike: strike as f32,
             contrast: contrast as f32,
             unmask: unmask as f32,
@@ -932,6 +940,21 @@ mod tests {
             let given = tone_at(&recipe, at);
             assert!(given >= -0.05, "{at}: {given}");
         }
+    }
+
+    #[test]
+    fn a_song_is_opened_as_much_as_it_is_tuned() {
+        let mut measure = Measure::new();
+        sound(20, song).for_each(|pair| measure.hear(pair));
+        let air = |strength| {
+            let taste = Taste { strength, ..even() };
+            let curve = fit(&measure.curve(&taste));
+            f64::from(measure.recipe(&taste).tone[12]) - curve[12]
+        };
+        let like = likeness(&measure.balance());
+        assert!((air(1.0) - 1.8 * like).abs() < 1e-3, "{}", air(1.0));
+        assert!((air(0.5) - 0.9 * like).abs() < 1e-3, "{}", air(0.5));
+        assert_eq!(air(0.0), 0.0);
     }
 
     #[test]
