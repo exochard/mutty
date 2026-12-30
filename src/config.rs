@@ -115,6 +115,8 @@ pub struct PaneStyle {
     pub found: Columns,
     /// Rows of a sleeve.
     pub sleeve: u16,
+    /// The same for a record whose songs fit beside it; 0 for no difference.
+    pub sleeve_short: u16,
     /// Rows of the letters in the name of a record, at the most.
     pub name: u16,
     /// Cells that the notes move by in a second.
@@ -333,6 +335,7 @@ struct PaneFile {
     columns: Option<String>,
     found: Option<String>,
     sleeve: Option<u16>,
+    sleeve_short: Option<u16>,
     name: Option<u16>,
     speed: Option<u16>,
     facts: Option<String>,
@@ -494,7 +497,7 @@ fn takes(pane: Pane) -> &'static [&'static str] {
         Pane::Notes => &["speed"],
         Pane::Lyrics | Pane::Tuning => &["title"],
         Pane::Index => &["title", "places"],
-        Pane::Records => &["columns", "found", "sleeve", "name", "title"],
+        Pane::Records => &["columns", "found", "sleeve", "sleeve_short", "name", "title"],
         Pane::Queue => &["title", "columns"],
         Pane::About => &["title", "facts"],
         Pane::Tabs | Pane::Nav | Pane::Controls | Pane::Cover | Pane::Line => &[],
@@ -516,6 +519,7 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         columns: columns(file.columns.as_deref().unwrap_or_default())?,
         found: columns(file.found.as_deref().unwrap_or_default())?,
         sleeve: file.sleeve.unwrap_or(0).min(TALLEST),
+        sleeve_short: file.sleeve_short.unwrap_or(0).min(TALLEST),
         name,
         speed: file.speed.unwrap_or(1).clamp(1, 100),
         facts: { file.facts.iter() }

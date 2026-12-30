@@ -514,7 +514,8 @@ draw = """
 #   queue and what is marked. While a title has too little room, those that
 #   matter least step aside. In the queue they are for the songs that were added.
 # found: the same for what a search finds.
-# sleeve: rows of a sleeve. name: rows of the letters of a record's name, 1, 4
+# sleeve: rows of a sleeve. sleeve_short: the same for a record whose songs all
+#   fit beside one of that size. name: rows of the letters of a record's name, 1, 4
 #   or 8.
 # speed: cells that the notes move by in a second.
 # facts: the same names as for columns, a line for each.
@@ -577,6 +578,7 @@ title = "Library"
 columns = "no:2 time:7 mark:5 title:1fr size:6 kbps:9"
 found = "title:9fr artist:5fr album:6fr time:9"
 sleeve = 20
+sleeve_short = 9
 name = 1
 
 [pane.records-half]

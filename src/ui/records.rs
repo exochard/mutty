@@ -47,7 +47,9 @@ struct Shape {
 }
 
 impl Shape {
-    fn of(app: &App, style: &PaneStyle, is_phone: bool) -> Self {
+    /// The shape of a record with so many songs. One whose songs all fit beside
+    /// the short sleeve has that.
+    fn of(app: &App, style: &PaneStyle, is_phone: bool, songs: usize) -> Self {
         let step = if app.settings.touch.is_on() { 2 } else { 1 };
         let stacked = is_phone && style.sleeve > 0;
         if stacked {
@@ -64,19 +66,24 @@ impl Shape {
         }
         // Plain names need no more than their row.
         let name = letters::largest("", style.name, u16::MAX, app.settings.pictures.cell());
-        let is_airy = style.sleeve >= AIRY;
-        Shape {
-            sleeve: style.sleeve,
-            name,
-            pad: 1,
-            side: PAD,
-            gap: if is_airy { 4 } else { 3 },
-            // Below the name are the artist, a free row, the line, and the
-            // headings, which are not to look like a part of it.
-            songs: name + 4 + u16::from(is_airy),
-            step,
-            stacked: false,
-        }
+        let beside = |sleeve: u16| {
+            let is_airy = sleeve >= AIRY;
+            Shape {
+                sleeve,
+                name,
+                pad: 1,
+                side: PAD,
+                gap: if is_airy { 4 } else { 3 },
+                // Below the name are the artist, a free row, the line, and the
+                // headings, which are not to look like a part of it.
+                songs: name + 4 + u16::from(is_airy),
+                step,
+                stacked: false,
+            }
+        };
+        let short = beside(style.sleeve_short);
+        let is_short = (1..style.sleeve).contains(&style.sleeve_short) && short.height(songs) == short.height(0);
+        if is_short { short } else { beside(style.sleeve) }
     }
 
     /// Rows that stay in sight at the top while a long list goes by below them:
@@ -109,17 +116,18 @@ pub fn rows(app: &App, style: &PaneStyle, room: u16, is_phone: bool) -> u16 {
     if app.browser.search.is_some() || app.browser.records().is_empty() {
         return room;
     }
-    let shape = Shape::of(app, style, is_phone);
+    let height = |songs| Shape::of(app, style, is_phone, songs).height(songs);
+    let whole_sleeve = |songs| Shape::of(app, style, is_phone, songs).height(0);
     if app.browser.list_name().is_some() {
-        return shape.height(app.browser.songs().len()).min(i32::from(room)) as u16;
+        return height(app.browser.songs().len()).min(i32::from(room)) as u16;
     }
     let room = i32::from(room);
     let mut rows = 0;
     for songs in app.browser.records().iter().skip(app.browser.open_record()) {
         let top = if rows > 0 { rows + 1 } else { 0 };
-        rows = match top + shape.height(songs.len()) {
+        rows = match top + height(songs.len()) {
             end if end <= room => end,
-            _ if top == 0 || room - top >= shape.height(0) => return room as u16,
+            _ if top == 0 || room - top >= whole_sleeve(songs.len()) => return room as u16,
             _ => break,
         };
     }
@@ -148,7 +156,7 @@ impl crate::browser::Scroll {
         };
         let area = c.heading(spot.area, heading, vec![Span::styled(count, c.colors.quiet)]);
         c.clip = area;
-        let shape = Shape::of(app, style, app.is_phone_view());
+        let shape_of = |songs: &Range<usize>| Shape::of(app, style, app.is_phone_view(), songs.len());
         let whole = 0..app.browser.songs().len();
         let ordered = !whole.is_empty() && app.browser.list_name().is_some();
         let records = if ordered {
@@ -183,8 +191,9 @@ impl crate::browser::Scroll {
         // Rows from the first record to each of them, with a line between them.
         let mut tops = vec![0];
         for songs in records {
-            tops.push(tops[tops.len() - 1] + shape.height(songs.len()) + 1);
+            tops.push(tops[tops.len() - 1] + shape_of(songs).height(songs.len()) + 1);
         }
+        let shape = shape_of(&records[open]);
         let row = app.browser.at() - records[open].start;
         let cursor = i32::from(shape.pad + shape.songs) + row as i32 * i32::from(shape.step);
         let room = i32::from(area.height);
@@ -214,6 +223,7 @@ impl crate::browser::Scroll {
         let marks = Marks::of(app);
         for (i, songs) in records.iter().enumerate() {
             let y = first + tops[i] - self.top;
+            let shape = shape_of(songs);
             let min_room = if i == open || self.free { 1 } else { SCRAP };
             if y + shape.height(songs.len()) >= first && y + min_room <= last {
                 if i > 0 {
@@ -745,13 +755,14 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
 
     // The record of the one under the cursor, and those of the next while there
     // is room.
-    let (shape, marks) = (Shape::of(app, style, app.is_phone_view()), Marks::of(app));
+    let marks = Marks::of(app);
     let mut shown = Vec::new();
     for song in search.found.iter().skip(search.at) {
         let at = app.browser.record_of(*song);
         let Some(songs) = app.browser.records().get(at).filter(|_| !shown.contains(&at)) else {
             continue;
         };
+        let shape = Shape::of(app, style, app.is_phone_view(), songs.len());
         let high = shape.height(songs.len());
         let least = if shown.is_empty() { high } else { SCRAP };
         if y + 1 + least > area.bottom().into() {
