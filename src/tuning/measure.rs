@@ -134,9 +134,9 @@ impl Loudness {
     }
 }
 
-/// Decibels on top for each filter, as much as the song is a band's: air above 4 kHz,
-/// and enough bass that a song which is made as loud as before does not lose any.
-const OPEN: [f32; CENTRES.len()] = [0.6, 0.9, 0.7, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6, 1.2, 1.8, 1.8, 1.8];
+/// Decibels on top for each filter, as much as the song is a band's: a full bass, which
+/// a headphone profile that cuts it leaves no thinner than in the song, and some air.
+const OPEN: [f32; CENTRES.len()] = [1.8, 2.7, 2.1, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 0.9, 0.9, 0.9];
 
 /// Parts of a song on which a recipe is tried: every third stretch of a few
 /// seconds, and of a long song fewer, so that they take no more than 40 MB.
@@ -952,8 +952,8 @@ mod tests {
             f64::from(measure.recipe(&taste).tone[12]) - curve[12]
         };
         let like = likeness(&measure.balance());
-        assert!((air(1.0) - 1.8 * like).abs() < 1e-3, "{}", air(1.0));
-        assert!((air(0.5) - 0.9 * like).abs() < 1e-3, "{}", air(0.5));
+        assert!((air(1.0) - 0.9 * like).abs() < 1e-3, "{}", air(1.0));
+        assert!((air(0.5) - 0.45 * like).abs() < 1e-3, "{}", air(0.5));
         assert_eq!(air(0.0), 0.0);
     }
 
