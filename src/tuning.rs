@@ -516,7 +516,9 @@ fn written_eq(recipe: Recipe) -> String {
         }
     }
     parts.push("alimiter=limit=0.966:attack=5:release=50:level=disabled".to_string());
-    format!("@{LABEL}:lavfi=[{}]", parts.join(","))
+    // One thread: ffmpeg would hand every short block to a pool once for each of
+    // the bands, and waking its threads costs more than the arithmetic.
+    format!("@{LABEL}:lavfi=[{}]:o=[threads=1]", parts.join(","))
 }
 
 type Publish = unsafe extern "C" fn(f32, *const [f32; NUMBERS]);
@@ -606,6 +608,16 @@ mod tests {
         assert!(bare.contains("volume=-1.00dB"), "{bare}");
         assert!(!bare.contains("equalizer="));
         assert!(written_eq(recipe).contains("volume=-4.00dB"));
+    }
+
+    #[test]
+    fn mpv_takes_the_equalizer_without_a_pool_of_threads() {
+        let filter = written_eq(Recipe {
+            tone: [3.; CENTRES.len()],
+            ..Recipe::PLAIN
+        });
+        assert!(filter.ends_with(":o=[threads=1]"), "{filter}");
+        assert!(probe_filter(&filter), "{filter}");
     }
 
     #[test]
