@@ -880,25 +880,43 @@ impl Glide {
     }
 }
 
-/// Fixed dry reference for matching loudness. Live bypass still runs the
-/// wet path so that switching back never starts with cold filters.
-pub struct DryReference {
+/// The output trim and the limiter behind it. Nothing before them depends on
+/// the trim, so another one is tried without the rest of the chain.
+pub struct Output {
     gain: f64,
-    delay: Delay,
     limiter: Limiter,
 }
 
-impl DryReference {
+impl Output {
     pub fn new(rate: f64, level: f32) -> Self {
         Self {
             gain: factor(level.into()),
-            delay: Delay::new(Chain::millisecond(rate) * Chain::AHEAD),
             limiter: Limiter::new(rate),
         }
     }
 
     pub fn pass(&mut self, input: Pair) -> Pair {
-        self.limiter.pass(self.delay.pass(input.map(|v| v * self.gain)))
+        self.limiter.pass(input.map(|v| v * self.gain))
+    }
+}
+
+/// Fixed dry reference for matching loudness. Live bypass still runs the
+/// wet path so that switching back never starts with cold filters.
+pub struct DryReference {
+    delay: Delay,
+    output: Output,
+}
+
+impl DryReference {
+    pub fn new(rate: f64, level: f32) -> Self {
+        Self {
+            delay: Delay::new(Chain::millisecond(rate) * Chain::AHEAD),
+            output: Output::new(rate, level),
+        }
+    }
+
+    pub fn pass(&mut self, input: Pair) -> Pair {
+        self.output.pass(self.delay.pass(input))
     }
 }
 
@@ -1272,6 +1290,19 @@ mod tests {
                 let pair = [v, -v * 0.5];
                 assert_eq!(reference.pass(pair), live.pass(pair));
             }
+        }
+    }
+
+    #[test]
+    fn the_wet_path_behind_another_trim_is_the_whole_chain_at_that_trim() {
+        let recipe = Recipe { level: 4., ..all() };
+        let mut whole = Chain::new(RATE, recipe);
+        let mut wet = Chain::new(RATE, Recipe { level: -9., ..recipe });
+        let mut output = Output::new(RATE, recipe.level);
+        for i in 0..24000 {
+            let v = (i as f64 * 0.8).sin() * if i % 6000 < 200 { 1. } else { 0.1 };
+            let pair = [v, -v * 0.5];
+            assert_eq!(output.pass(wet.process_wet(pair)), whole.pass(pair));
         }
     }
 

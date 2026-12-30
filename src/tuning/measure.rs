@@ -6,7 +6,7 @@ use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 
-use mutty_filter::chain::{CENTRES, Chain, DryReference, Filter, Memory, Pair, Recipe, decibels};
+use mutty_filter::chain::{CENTRES, Chain, DryReference, Filter, Memory, Output, Pair, Recipe, decibels};
 
 use super::headphones::Headphones;
 
@@ -420,8 +420,12 @@ impl Measure {
         let mut ms_now = 0.0f64;
         let mut n = 0usize;
         let ms_len = RATE / 1000;
+        // Kept for the trims tried below: only the limiter hears those. mpv hands
+        // the filter no finer numbers either.
+        let mut wet: Vec<[f32; 2]> = Vec::with_capacity(self.parts.kept.iter().map(Vec::len).sum());
         for sound in self.parts.iter() {
             let changed = chain.process_wet(sound);
+            wet.push(changed.map(|v| v as f32));
             let p = changed[0].abs().max(changed[1].abs());
             treated_peak = treated_peak.max(p);
             ms_now = ms_now.max(p);
@@ -469,16 +473,10 @@ impl Measure {
         loop {
             // Each correction changes only the louder path.
             if at.is_none() {
-                let mut treated = Chain::new(
-                    RATE as f64,
-                    Recipe {
-                        level: level as f32,
-                        ..recipe
-                    },
-                );
+                let mut treated = Output::new(RATE as f64, level as f32);
                 let mut meter = Loudness::new();
-                for sound in self.parts.iter() {
-                    meter.hear(treated.pass(sound));
+                for sound in &wet {
+                    meter.hear(treated.pass(sound.map(f64::from)));
                 }
                 at = meter.total();
             }
