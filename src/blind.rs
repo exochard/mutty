@@ -181,7 +181,7 @@ pub struct Blind {
 impl Blind {
     pub fn start(
         songs: Vec<Arc<Song>>,
-        taste: Taste,
+        (taste, is_equalizer): (Taste, bool),
         (output, volume): (&str, f64),
         tell: impl Fn() + Send + 'static,
     ) -> Result<Self> {
@@ -193,7 +193,7 @@ impl Blind {
         let player = Player::start(output, volume)?;
         let is_cancelled = cancelled.clone();
         std::thread::Builder::new().name("blind".into()).spawn(move || {
-            prepare(&songs, &taste, &is_cancelled, &tx, &tell);
+            prepare(&songs, (&taste, is_equalizer), &is_cancelled, &tx, &tell);
             drop(tx);
             tell();
         })?;
@@ -350,7 +350,7 @@ fn chosen(now: Ear, picks: &[Picks; 4]) -> (Option<bool>, Vec<(Knob, f64)>) {
 /// Make the rounds one after the other, a little ahead of the listener.
 fn prepare(
     songs: &[Arc<Song>],
-    taste: &Taste,
+    (taste, is_equalizer): (&Taste, bool),
     cancelled: &AtomicBool,
     tx: &SyncSender<Result<Round, String>>,
     tell: &impl Fn(),
@@ -377,7 +377,7 @@ fn prepare(
                 return;
             }
             let tastes = question.versions(taste.ear()).map(|ear| ear.map(|ear| taste.with(ear)));
-            let sounds = match passage.versions(tastes.each_ref().map(Option::as_ref)) {
+            let sounds = match passage.versions(tastes.each_ref().map(Option::as_ref), is_equalizer) {
                 Ok(sounds) => Arc::new(sounds),
                 Err(error) => {
                     why = Some(format!("{} · {error:#}", song.title));

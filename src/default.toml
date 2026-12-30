@@ -416,7 +416,7 @@ lines = true
 rows = "3 1fr 3 4 3"
 draw = """
 nav
-song-phone-center
+song-phone-page
 song-phone-name
 wave
 controls
@@ -440,6 +440,16 @@ song-phone-name-short
 wave-small
 controls
 """
+
+[view.song-phone-page]
+lines = true
+rows = "1fr 9"
+draw = """
+song-phone-center
+tuning
+"""
+small_under = "1x24"
+small = "song-phone-center"
 
 [view.song-phone-center]
 lines = true

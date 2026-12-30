@@ -604,6 +604,72 @@ fn a_blind_test_changes_nothing_without_steady_picks_and_gives_the_song_back() {
 }
 
 #[test]
+fn a_blind_test_is_done_with_a_finger() {
+    let home = home("by-finger");
+    settings(&home, "touch = \"on\"\n[tuning]\non = true");
+    let songs: Vec<PathBuf> = ["a", "b", "c", "d"]
+        .map(|name| home.join(name).with_extension("opus"))
+        .into();
+    for song in &songs {
+        fs::copy(music().join("4.opus"), song).unwrap();
+    }
+    let mut command = Command::new(BIN);
+    command.args(&songs);
+    let mut t = Term::run(home, command);
+    t.resize(48, 48);
+    t.see("···");
+    if !t.text().contains("‹ Back") {
+        t.keys("f");
+    }
+    // The page of the song also tells what the tuning does to it.
+    t.see("loudness");
+    let more = t.find("···");
+    t.click(more);
+    t.see("Blind test");
+    let entry = t.find("Blind test");
+    t.click(entry);
+    t.see("1 of 16");
+    std::thread::sleep(Duration::from_millis(300));
+    // A button is as high as a finger: the row above its name is part of it.
+    let above = |(x, y): (u16, u16)| (x, y - 1);
+    // On its side with the keys open there is no room for them, but for answers.
+    // Every size waits for what the one before did not show.
+    let is_row = |text: &str| text.contains("No difference space   End esc");
+    t.resize(100, 12);
+    t.until("a row of answers", is_row);
+    t.resize(26, 48);
+    t.until("one below the other", |text| text.contains("End esc") && !is_row(text));
+    t.resize(8, 24);
+    t.until("hardly anything", |text| !text.contains("No difference"));
+    t.resize(100, 12);
+    t.until("a row of answers", is_row);
+    let low = t.find("This one");
+    t.click(low);
+    t.see("2 of 16");
+    std::thread::sleep(Duration::from_millis(300));
+    t.resize(48, 48);
+    t.until("the buttons", |text| {
+        !text.contains("enter") && text.contains("This one")
+    });
+    let pick = above(t.find("This one"));
+    t.click(pick);
+    t.see("3 of 16");
+    let end = above(t.find("End"));
+    t.click(end);
+    t.see("Nothing changes");
+    std::thread::sleep(Duration::from_millis(300));
+    t.resize(8, 24);
+    t.until("hardly anything", |text| !text.contains("Nothing changes"));
+    t.resize(48, 15);
+    t.see("Close esc");
+    t.resize(48, 48);
+    t.until("the button", |text| !text.contains("esc") && text.contains("Close"));
+    let close = above(t.find("Close"));
+    t.click(close);
+    t.until("the blind test closed", |text| !text.contains("Nothing changes"));
+}
+
+#[test]
 fn a_blind_test_takes_over_what_is_picked_by_ear() {
     let songs = ["1.flac", "2.flac", "3.flac", "4.flac", "5.flac"];
     let (mut t, sound) = tones("ear-picks", &songs, 20, "[tuning]\non = false", "");

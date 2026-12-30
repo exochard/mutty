@@ -187,9 +187,10 @@ fn bold(style: impl Into<Style>) -> Style {
     style.into().add_modifier(Modifier::BOLD)
 }
 
-/// What a list is called in the line above it, brightest where the cursor is.
+/// What a list is called in the line above it, brightest where the cursor is. On
+/// a phone, where fingers choose, no pane is lit.
 fn called(c: &Canvas, app: &App, list: Pane, name: String) -> Span<'static> {
-    heading_name(c, app.focus == list && app.help.is_none(), name)
+    heading_name(c, app.focus == list && app.help.is_none() && !app.is_phone_view(), name)
 }
 
 fn heading_name(c: &Canvas, active: bool, name: String) -> Span<'static> {
@@ -480,7 +481,7 @@ impl Screen {
         let focus = app
             .placed
             .area(app.focus)
-            .filter(|_| app.placed.focusable().count() > 1);
+            .filter(|_| app.placed.focusable().count() > 1 && !app.is_phone_view());
         canvas.frame(instead.or(focus));
         // Typing must show even in a view that leaves no room for it.
         let has_line = app.placed.area(Pane::Line).is_some();

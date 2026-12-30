@@ -1775,7 +1775,11 @@ impl App {
         let tx = self.tx.clone();
         // Without a main loop there is nobody to tell.
         let tell = move || drop(tx.send(Msg::Blind));
-        let taste = self.settings.tuning.taste();
+        // It is heard as songs will be, also while the tuning is off.
+        if let Err(why) = self.tuning.check() {
+            return self.complain(format!("No blind test: {why:#}"));
+        }
+        let taste = (self.settings.tuning.taste(), self.tuning.is_equalizer());
         match Blind::start(songs, taste, (&self.settings.audio.output, self.volume), tell) {
             Ok(mut blind) => {
                 blind.was_playing = self.playback.is_playing() && !self.playback.paused;
@@ -3076,6 +3080,7 @@ impl App {
                 Command::Compare,
             ));
         }
+        items.push(("Blind test", Command::Blind));
         if self.song.is_some() {
             items.push((
                 if self.hidden.contains(Pane::Lyrics.name()) {

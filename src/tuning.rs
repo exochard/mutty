@@ -459,6 +459,20 @@ fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
     ))
 }
 
+/// What `written_eq` plays of a recipe.
+fn equalized(recipe: Recipe) -> Recipe {
+    Recipe {
+        tone: recipe.tone,
+        bands: recipe.bands,
+        preamp: recipe.preamp,
+        hp_tone: recipe.hp_tone,
+        level: recipe.level,
+        bare_level: recipe.bare_level,
+        mix: recipe.mix,
+        ..Recipe::PLAIN
+    }
+}
+
 /// FFmpeg-native biquad approximation of Stage 1 tone + Stage 2 headphone EQ
 /// for mpv builds whose ffmpeg lacks LADSPA.
 fn written_eq(recipe: Recipe) -> String {

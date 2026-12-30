@@ -16,6 +16,8 @@ use crate::text::width;
 const WIDE: u16 = 62;
 const HIGH: std::ops::RangeInclusive<u16> = 24..=34;
 const LOW: u16 = 23;
+/// Rows of what was picked, with the box around it.
+const RESULT: u16 = 17;
 const GAP: u16 = 5;
 /// Rows of the letters in the title, and of A and B.
 const TITLE: u16 = 4;
@@ -40,8 +42,17 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     // Nothing behind it can be clicked.
     c.hits.clear();
     c.clip = window;
+    // Rows more that an answer has where fingers give it, unless they would go
+    // over what is above.
+    let more = match app.settings.touch.is_on() && window.height >= RESULT + 2 {
+        true => 2,
+        false => 0,
+    };
     if blind.is_over {
-        let (width, height) = ((WIDE + 2 + 2 * PAD).min(window.width), 17.min(window.height));
+        let (width, height) = (
+            (WIDE + 2 + 2 * PAD).min(window.width),
+            (RESULT + more).min(window.height),
+        );
         c.step_back(&app.placed, None, None);
         let area = Rect {
             x: window.x + (window.width - width) / 2,
@@ -51,7 +62,7 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
         };
         let area = c.open_box(area, "Blind test");
         c.clip = area;
-        return result(c, blind, Cells::of(area).within(PAD, PAD), i32::from(area.y) + 1);
+        return result(c, blind, more, Cells::of(area).within(PAD, PAD), i32::from(area.y) + 1);
     }
     let area = c.open_box(window, "Blind test");
     let ground = Style::new().bg(c.colors.ground());
@@ -73,14 +84,14 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     if let Some((rows, song)) = sleeve.zip(blind.song()) {
         c.sleeve(song, all.x, y, rows, false);
     }
-    question(c, app, blind, all.within(beside, 0), (y, high));
+    question(c, app, (blind, more), all.within(beside, 0), (y, high));
 }
 
-fn question(c: &mut Canvas, app: &App, blind: &Blind, text: Cells, (y, high): (i32, u16)) {
+fn question(c: &mut Canvas, app: &App, (blind, more): (&Blind, u16), text: Cells, (y, high): (i32, u16)) {
     let (asked, all) = blind.count();
     let Some((song, side)) = blind.song().zip(blind.side()) else {
         c.text(text, y, "Listening to your songs…", c.colors.quiet);
-        ends(c, &HEAR[2..], text, y + i32::from(high) - 1);
+        ends(c, more, &HEAR[2..], text, y + i32::from(high) - 1);
         return;
     };
     c.standing(text, y, &song.title, TITLE, bold(c.colors.bright));
@@ -95,7 +106,7 @@ fn question(c: &mut Canvas, app: &App, blind: &Blind, text: Cells, (y, high): (i
     c.at_right(text, by, &count, c.colors.quiet);
     // From below: what can be done, a free row, the line, a free row.
     let mut bottom = y + i32::from(high) - 1;
-    bottom = ends(c, &HEAR, text, bottom) - 2;
+    bottom = ends(c, more, &HEAR, text, bottom) - 2;
     let line = Stretch {
         secs: 1.0,
         color: c.colors.line,
@@ -135,7 +146,7 @@ fn question(c: &mut Canvas, app: &App, blind: &Blind, text: Cells, (y, high): (i
     }
 }
 
-fn result(c: &mut Canvas, blind: &Blind, text: Cells, y: i32) {
+fn result(c: &mut Canvas, blind: &Blind, more: u16, text: Cells, y: i32) {
     let findings = blind.findings();
     let steady: Vec<String> = findings
         .iter()
@@ -159,30 +170,59 @@ fn result(c: &mut Canvas, blind: &Blind, text: Cells, y: i32) {
     let (answered, (_, all)) = (blind.answered(), blind.count());
     let by = y + i32::from(TITLE);
     c.text(text, by, &format!("{answered} of {all} answered"), c.colors.quiet);
+    // In a low window the way out stays, and the last of the picks do not show.
+    let all: &[End] = if steady.is_empty() { &NOTHING } else { &DONE };
+    let last = (by + 8 + i32::from(more)).min(i32::from(c.clip.bottom()) - 1);
+    let first = ends(c, more, all, text, last);
     let label = 10.min(text.width / 4);
     let column = (text.width - label) / 3;
-    for (finding, y) in findings.iter().zip(by + 2..) {
+    let versions = findings.iter().flat_map(|finding| &finding.versions);
+    let count = versions.map(|name| width(name) as u16 + 1).max().unwrap_or(0);
+    for (finding, y) in findings.iter().zip(by + 2..first) {
         c.text(text, y, finding.question.label(), c.colors.quiet);
         let [less, more] = &finding.versions;
         for (at, name) in [less.as_str(), more, "same"].into_iter().enumerate() {
             let place = Cells {
                 x: text.x + label + column * at as u16,
-                width: column - 1,
+                width: column.saturating_sub(1),
             };
             let look = match finding.steady == Some(at) {
                 true => bold(c.colors.accent(c.colors.now)),
                 false => c.colors.text.into(),
             };
             c.text(place, y, name, look);
-            c.text(place.within(8, 0), y, &finding.picks[at].to_string(), look);
+            c.text(place.within(count, 0), y, &finding.picks[at].to_string(), look);
         }
     }
-    ends(c, if steady.is_empty() { &NOTHING } else { &DONE }, text, by + 8);
 }
 
 /// What can be done, side by side with the keys for it, or one below the other
-/// where they do not fit. The last row, and tells the first.
-fn ends(c: &mut Canvas, all: &[End], text: Cells, last: i32) -> i32 {
+/// where they do not fit. With `more` rows they are buttons for fingers. Ends with
+/// a row, and tells the first.
+fn ends(c: &mut Canvas, more: u16, all: &[End], text: Cells, last: i32) -> i32 {
+    let mut left = all.len() as u16;
+    let names = all.iter().map(|end| width(end.0) as u16).sum::<u16>();
+    if more > 0 && names + left - 1 <= text.width {
+        let first = last - i32::from(more);
+        // Each has its name, and as much of what is over as the others.
+        let mut over = text.width - (names + left - 1);
+        let mut x = text.x;
+        for (label, _, part) in all {
+            let share = over / left;
+            (over, left) = (over - share, left - 1);
+            let place = Cells {
+                x,
+                width: width(label) as u16 + share,
+            };
+            x += place.width + 1;
+            let look = c.colors.resting().fg(c.colors.text);
+            c.fill(place, first, more + 1, look);
+            let free = place.width.saturating_sub(width(label) as u16) / 2;
+            c.text(place.within(free, 0), first + i32::from(more / 2), label, look);
+            c.hit(place, first, more + 1, Hit::Blind(*part));
+        }
+        return first;
+    }
     let wide = |(label, key, _): &End| (width(label) + 1 + width(key)) as u16;
     let across = all.iter().map(|end| wide(end) + APART).sum::<u16>() - APART;
     let is_row = across <= text.width;

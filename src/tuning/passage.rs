@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use mutty_filter::chain::{Chain, Pair, Recipe, factor, heard};
 
 use super::measure::{Loudness, Measure};
-use super::{RATE, Taste};
+use super::{RATE, Taste, equalized};
 use crate::analysis::{listen, listen_range};
 
 pub type Sound = Vec<[f32; 2]>;
@@ -62,10 +62,11 @@ impl Passage {
     }
 
     /// Both versions, the louder one turned down to the other as they are heard,
-    /// with their ends faded.
-    pub fn versions(&self, tastes: [Option<&Taste>; 2]) -> Result<[Sound; 2]> {
+    /// with their ends faded. Where mpv's equalizer stands in for the filter they
+    /// have no more than it plays.
+    pub fn versions(&self, tastes: [Option<&Taste>; 2], is_equalizer: bool) -> Result<[Sound; 2]> {
         let made = tastes.map(|taste| {
-            let mut sound = self.version(taste);
+            let mut sound = self.version(taste, is_equalizer);
             let last = sound.len() - 1;
             for (i, pair) in sound.iter_mut().enumerate() {
                 let edge = (i.min(last - i) as f64 / FADE as f64).min(1.0);
@@ -92,8 +93,9 @@ impl Passage {
 
     /// `None` for the song as it is. It takes the same way through the limiter,
     /// so that both are late by as much.
-    fn version(&self, taste: Option<&Taste>) -> Vec<Pair> {
+    fn version(&self, taste: Option<&Taste>, is_equalizer: bool) -> Vec<Pair> {
         let recipe = match taste {
+            Some(taste) if is_equalizer => equalized(self.measure.recipe(taste)),
             Some(taste) => self.measure.recipe(taste),
             None => Recipe::PLAIN,
         };
@@ -155,9 +157,21 @@ mod tests {
             headphones_strength: 0.85,
         };
         let [less, more] = [taste(-2.0), taste(2.0)];
-        let [raw, tuned] = passage.versions([None, Some(&more)]).unwrap();
-        let [low, high] = passage.versions([Some(&less), Some(&more)]).unwrap();
-        for [a, b] in [[&raw, &tuned], [&low, &high]] {
+        let [raw, tuned] = passage.versions([None, Some(&more)], false).unwrap();
+        let [low, high] = passage.versions([Some(&less), Some(&more)], false).unwrap();
+        // Without its tone nothing is left of a tuning that is an equalizer's.
+        let recipe = passage.measure.recipe(&more);
+        assert!(recipe.strike + recipe.contrast + recipe.unmask + recipe.detail > 0.0);
+        let bare = |recipe| Recipe {
+            tone: Recipe::PLAIN.tone,
+            level: 0.0,
+            bare_level: 0.0,
+            ..recipe
+        };
+        assert!(bare(equalized(recipe)) == Recipe::PLAIN && bare(recipe) != Recipe::PLAIN);
+        let [_, by_equalizer] = passage.versions([None, Some(&more)], true).unwrap();
+        assert!(by_equalizer != tuned);
+        for [a, b] in [[&raw, &tuned], [&low, &high], [&raw, &by_equalizer]] {
             assert_eq!([a.len(), b.len()], [LONGEST; 2]);
             assert!((loudness(a) - loudness(b)).abs() < 0.1);
             assert_eq!([a[0], b[0], a[LONGEST - 1], b[LONGEST - 1]], [[0.0; 2]; 4]);

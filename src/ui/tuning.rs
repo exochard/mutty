@@ -27,11 +27,9 @@ const TICKS_WIDE: [(f64, &str); 6] = [
 ];
 const TICKS_NARROW: [(f64, &str); 3] = [(60.0, "60"), (1000.0, "1k"), (10_000.0, "10k")];
 
-/// Cells of the words at the least, of the gap before them, and those the bars
-/// need.
-const WORDS: u16 = 21;
+/// Cells of the gap before the words, and those the bars need.
 const GAP: u16 = 3;
-const BARS: u16 = 24;
+const BARS: u16 = 14;
 /// Cells from the start of a label to its value.
 const LABEL: u16 = 12;
 
@@ -78,10 +76,17 @@ fn in_words(recipe: &Recipe, is_raw: bool) -> [(&'static str, String, bool); 6] 
 
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let recipe = app.recipe();
-    // The rows of the bars and their ticks are enough for the words.
-    let has_words = area.width >= BARS + GAP + WORDS + 2 * PAD && area.height >= if c.is_framed { 9 } else { 11 };
+    // The equalizer does no more than the first three.
+    let count = if app.tuning.is_equalizer() { 3 } else { 6 };
+    let mut told = recipe
+        .as_ref()
+        .map_or(Vec::new(), |recipe| in_words(recipe, app.tuning.is_raw).into());
+    told.truncate(count);
+    let longest = told.iter().map(|(_, value, _)| width(value) as u16).max();
     // They stand below the facts of the song, which take a third as well.
-    let words = (area.width.saturating_sub(2 * PAD) / 3).max(WORDS);
+    let words = (area.width.saturating_sub(2 * PAD) / 3).max(LABEL + longest.unwrap_or(0));
+    // The rows of the bars and their ticks are enough for the words.
+    let has_words = area.width >= BARS + GAP + words + 2 * PAD && area.height >= if c.is_framed { 9 } else { 11 };
     let mut notes = Vec::new();
     if app.tuning.is_raw {
         notes.push("raw".to_string());
@@ -107,10 +112,10 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
         None => {}
     }
     let title = super::called(c, app, crate::layout::Pane::Tuning, style.title.clone());
-    let told = notes.join("  ");
+    let noted = notes.join("  ");
     let room = usize::from(area.width).saturating_sub(title.width() + 7);
-    let note = if width(&told) <= room {
-        told.as_str()
+    let note = if width(&noted) <= room {
+        noted.as_str()
     } else if app.tuning.is_raw {
         "raw"
     } else {
@@ -132,15 +137,16 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     if rows == 0 || place.width == 0 {
         return;
     }
-    if let Some(recipe) = recipe.as_ref().filter(|_| has_words) {
+    if recipe.is_some() && has_words {
         let bars = place.width - words - GAP;
         let column = Cells::of(place).within(bars + GAP, 0);
-        // The equalizer does no more than the first three.
-        let count = if app.tuning.is_equalizer() { 3 } else { 6 };
         let named = headphones.filter(|_| is_named);
         let named = named.map(|hp| ("headphones", hp.to_string(), !app.tuning.is_raw));
-        let told = in_words(recipe, app.tuning.is_raw).into_iter().take(count).chain(named);
-        for ((name, value, is_any), y) in told.zip(i32::from(place.y)..place.bottom().into()) {
+        for ((name, value, is_any), y) in told
+            .into_iter()
+            .chain(named)
+            .zip(i32::from(place.y)..place.bottom().into())
+        {
             c.text(column, y, name, c.colors.quiet);
             let look = if is_any { c.colors.text.into() } else { c.colors.quiet };
             c.text(column.within(LABEL, 0), y, &value, look);
