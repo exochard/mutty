@@ -557,7 +557,8 @@ impl Scanner {
     }
 
     /// Audio files below a folder, in the order of their names, and those `so_far`
-    /// after each folder. Hidden folders, links and other disks stay out.
+    /// after each folder. Hidden folders, links, other disks and copies set aside
+    /// by syncing stay out.
     fn walk(
         &self,
         folder: &Path,
@@ -575,6 +576,9 @@ impl Scanner {
             // away in the meantime has none.
             let Ok(meta) = entry.metadata() else { continue };
             let path = entry.path();
+            if meta.is_file() && is_set_aside(&path) {
+                continue;
+            }
             if meta.is_dir() && meta.dev() == disk {
                 folders.push(path);
             } else if meta.is_file() && is_audio(&path) {
@@ -739,6 +743,22 @@ fn entries(folder: &Path) -> impl Iterator<Item = DirEntry> {
 fn is_audio(path: &Path) -> bool {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
     FORMATS.iter().any(|f| f.eq_ignore_ascii_case(extension))
+}
+
+/// Whether this is a version that Syncthing set aside, as
+/// `name.sync-conflict-DATE-TIME-DEVICE.ext`, beside the `name.ext` it kept.
+/// When that one is gone, the copy is all there is and counts as any file.
+fn is_set_aside(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some((stem, mark)) = name.split_once(".sync-conflict-") else {
+        return false;
+    };
+    let Some((_, extension)) = mark.rsplit_once('.') else {
+        return false;
+    };
+    path.with_file_name(format!("{stem}.{extension}")).is_file()
 }
 
 /// Whether a disk begins at a folder that is on this one.
@@ -1164,6 +1184,26 @@ mod tests {
             ScanNews::Songs(songs) => songs,
             _ => panic!("not all of it has been read"),
         }
+    }
+
+    #[test]
+    fn a_copy_that_syncing_set_aside_is_left_out_while_the_file_is_there() {
+        let (folder, scanner) = music(
+            "conflict",
+            &[
+                ("a/1.flac", b"new"),
+                ("a/1.sync-conflict-20261229-213814-K2TKLRR.flac", b"old"),
+                ("a/2.sync-conflict-20261229-213814-K2TKLRR.flac", b"all that is left"),
+                ("mix.m3u8", b"a/1.flac\n"),
+                ("mix.sync-conflict-20261229-213814-K2TKLRR.m3u8", b"a/1.flac\n"),
+            ],
+        );
+        let disk = fs::metadata(folder.join("music")).unwrap().dev();
+        let (mut found, mut playlists) = (Vec::new(), Vec::new());
+        scanner.walk(&scanner.folder, disk, &mut found, &mut playlists, &mut |_| {});
+        let songs: Vec<_> = found.iter().map(|f| f.path.file_name().unwrap()).collect();
+        assert_eq!(songs, ["1.flac", "2.sync-conflict-20261229-213814-K2TKLRR.flac"]);
+        assert_eq!(playlists, [scanner.folder.join("mix.m3u8")]);
     }
 
     #[test]
