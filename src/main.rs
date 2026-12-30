@@ -94,6 +94,7 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    return_memory();
     let Some(args) = parse_args()? else { return Ok(()) };
     if let Some(cmd) = args.ctl {
         return tell(&control::send(&cmd)?);
@@ -123,6 +124,19 @@ fn main() -> Result<()> {
         return verify_cli(&source, &args.paths);
     }
     run(source, &args.paths)
+}
+
+/// Songs are heard in the background with buffers of some tens of megabytes.
+/// glibc learns from them to keep such memory for later, for each thread by
+/// itself. With thresholds that are set it goes back to the system.
+fn return_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no other thread is running yet. A value that is refused changes
+    // nothing.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 << 10);
+    }
 }
 
 /// `None` when an option has already been answered.
@@ -194,8 +208,8 @@ fn check(source: &Source) -> Result<()> {
         if resolved.is_empty() { "chosen by mpv" } else { resolved }
     ))?;
     let tuning = match tuning::check() {
-        Ok(()) if tuning::is_fallback_eq() => "equalizer (no LADSPA)",
-        Ok(()) => "ladspa",
+        Ok(tuning::Mode::Equalizer) => "equalizer (no LADSPA)",
+        Ok(tuning::Mode::Ladspa) => "ladspa",
         Err(_) => "unavailable",
     };
     tell(&format!("tuning    {tuning}"))?;

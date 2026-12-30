@@ -214,6 +214,6 @@ cargo build --locked --release
 
 On Android `mutty` defaults to `~/storage/music`, probes `aaudio,opensles` for audio output, switches to the portrait `phone` and `song-phone` views below 76 columns, turns on `touch` mode (top `Places`/`Library`/`Next`/`Search` bar, bottom mini-player and transport bar, 1-tap play/open, direct 1:1 list scrolling, per-row `⋮` action sheets and full-screen Now Playing with lyrics), holds `termux-wake-lock` while playing, and listens for `mutty --ctl` commands (`status`, `toggle`, `next`, `previous`, `seek`, `volume`, `tune`).
 
-Set `sync = "~/.local/state/mutty-sync"` on both desktop and phone and share that folder alongside your music folder (for example with Syncthing) to sync playlists, favorites, history and tuning recipes across different music root paths without conflicts.
+Set `sync = "~/.local/state/mutty-sync"` on both desktop and phone and share that folder alongside your music folder (for example with Syncthing) to share playlists, favorites, history and tuning recipes. The music folders may have different paths. Each device writes files of its own and reads those of the others when mutty starts. Favorites and plays from before you switched this on are shared too, except plays that an older mutty recorded without a time.
 
 Termux's stock `ffmpeg` omits LADSPA; `mutty` falls back to FFmpeg's built-in biquad equalizer when LADSPA is absent, or runs the full `mutty-filter` LADSPA chain when `libavfilter` is built with `--enable-ladspa`.

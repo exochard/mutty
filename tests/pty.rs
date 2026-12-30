@@ -849,15 +849,17 @@ fn songs_with_encoder_silence_join_without_a_gap() {
     }
     drop(t);
     let samples = sound.0.lock().unwrap();
-    // Skip first 50ms of startup, then check every 15ms window across the join (around 20.0s).
+    // Every 15 ms window around the join at 20 s. The pause and the seek at the
+    // start leave a gap of their own.
     let rate = Sound::RATE;
     let win = rate * 15 / 1000;
     let end = samples.len().min(rate * 25);
     let mut quietest = (f32::MAX, 0usize);
-    for (idx, chunk) in samples[rate / 20..end].chunks_exact(win).enumerate() {
+    let begin = rate * 5;
+    for (idx, chunk) in samples[begin..end].chunks_exact(win).enumerate() {
         let rms = (chunk.iter().map(|v| v * v).sum::<f32>() / chunk.len() as f32).sqrt();
         if rms < quietest.0 {
-            quietest = (rms, idx * win + rate / 20);
+            quietest = (rms, idx * win + begin);
         }
     }
     assert!(
@@ -3945,4 +3947,119 @@ fn touch_mode_supports_one_tap_play_row_menu_controls_and_direct_scroll() {
 
     t.keys("q");
     assert!(t.ended().success());
+}
+
+/// mutty with songs below `lib`, and a folder that it shares.
+fn sharing(home: &Arc<Folder>, lib: &Path, shared: &Path) -> Term {
+    let text = format!("folders = [{lib:?}]\nsync = {shared:?}\n[audio]\noutput = \"null\"\n");
+    fs::write(home.join("config/mutty/config.toml"), text).unwrap();
+    Term::run(home.clone(), Command::new(BIN))
+}
+
+#[test]
+fn favorites_reach_another_device_also_from_before_they_were_shared() {
+    let (desk, phone) = (home("sync-desk"), home("sync-phone"));
+    let shared = Folder::new("sync-shared");
+    let libs = [&desk, &phone].map(|home| copies(home, "songs"));
+    for lib in &libs {
+        fs::rename(lib.join("1.mp3"), lib.join("Wait...what.mp3")).unwrap();
+    }
+    let mut command = Command::new(BIN);
+    command.arg(&libs[0]);
+    let mut t = Term::run(desk.clone(), command);
+    t.see("Harbour");
+    t.keys("/Harbour\r");
+    t.see("songs");
+    t.keys("*");
+    t.see("Added to favorites");
+    t.keys("q");
+    assert!(t.ended().success());
+    let mut t = sharing(&desk, &libs[0], &shared);
+    t.see("Harbour");
+    t.keys("q");
+    assert!(t.ended().success());
+    let mut t = sharing(&phone, &libs[1], &shared);
+    t.see("Harbour");
+    t.keys("F");
+    t.until("the favorite of the other device", |text| {
+        text.contains("Harbour") && !text.contains("Orchard")
+    });
+    t.keys("q");
+    assert!(t.ended().success());
+    // Taken away here while nothing is shared, it does not come back.
+    let mut t = sharing(&desk, &libs[0], Path::new(""));
+    t.see("Harbour");
+    t.keys("/Harbour\r");
+    t.see("songs");
+    t.keys("*");
+    t.see("Removed from favorites");
+    t.keys("q");
+    assert!(t.ended().success());
+    for (home, lib) in [(&desk, &libs[0]), (&phone, &libs[1])] {
+        let mut t = sharing(home, lib, &shared);
+        t.see("Harbour");
+        t.keys("F");
+        t.until("no favorite", |text| !text.contains("Harbour"));
+        t.keys("q");
+        assert!(t.ended().success());
+    }
+}
+
+#[test]
+fn two_players_of_one_device_share_the_plays_of_both() {
+    let home = home("sync-two");
+    let shared = Folder::new("sync-two-shared");
+    let lib = copies(&home, "songs");
+    let mut players = [(); 2].map(|()| sharing(&home, &lib, &shared));
+    // A play is there at once, and both players write the one file.
+    let files = || fs::read_dir(&*shared).unwrap().map(|file| file.unwrap().path());
+    let histories = || files().filter(|file| file.extension().is_some_and(|end| end == "json"));
+    let plays = || {
+        let text = histories().next().and_then(|file| fs::read_to_string(file).ok());
+        text.map_or(0, |text| text.matches(".mp3").count())
+    };
+    for (t, count) in players.iter_mut().zip(1..) {
+        t.see("Harbour");
+        t.keys("/Harbour\r");
+        t.see("songs");
+        t.keys("\r");
+        let start = Instant::now();
+        while plays() < count {
+            assert!(start.elapsed() < LIMIT, "waited for play {count}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    for mut t in players {
+        t.keys("q");
+        assert!(t.ended().success());
+    }
+    assert_eq!((histories().count(), plays()), (1, 2));
+}
+
+#[test]
+fn mutty_ends_when_its_control_socket_is_gone() {
+    let mut t = Term::start("no-socket", &[&music().join("4.opus")]);
+    t.see("Long");
+    let socket = t.home.join("run/mutty.sock");
+    assert!(socket.exists());
+    fs::remove_file(socket).unwrap();
+    t.keys("q");
+    assert!(t.ended().success());
+}
+
+#[test]
+fn a_view_without_a_navigation_bar_keeps_its_panes_in_a_narrow_window() {
+    let home = home("narrow-own-view");
+    let view = "views = [\"mine\"]\n[view.mine]\nrows = \"1fr 1fr 1\"\ndraw = \"\"\"\nrecords\nqueue\nline\n\"\"\"";
+    settings(&home, view);
+    let mut command = Command::new(BIN);
+    command.arg(music());
+    let t = Term::run(home, command);
+    t.see("Harbour");
+    t.see("Queue empty");
+    t.resize(70, 30);
+    t.until("the narrow window", |text| {
+        text.lines().take(30).all(|line| line.trim_end().chars().count() <= 70) && text.contains("Harbour")
+    });
+    t.see("Queue empty");
 }

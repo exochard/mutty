@@ -13,8 +13,8 @@ mouse = true
 # on-screen nav and transport controls). auto turns this on in Termux / Android.
 touch = "auto"
 
-# Optional shared folder (e.g. via Syncthing) for syncing favorites, plays and
-# tuning recipes between devices with different music root paths.
+# A folder that Syncthing or the like keeps alike on several devices. Favorites,
+# plays and tuning recipes are shared through it, and read when mutty starts.
 sync = ""
 
 # Open as mutty was closed: the song, paused at its second, the queue, volume and switches.
@@ -58,8 +58,8 @@ show = []
 # queue    what comes next
 # line     messages, and commands while you type them
 # tabs     the names of the screens, when there are several
-# nav      touch navigation bar for narrow phone screens
-# controls touch transport bar for narrow phone screens
+# nav      a bar to change pages: a view with it shows one list at a time
+# controls buttons to play, skip and tune
 #
 # A pane can have forms of its own: records-small is the records with what
 # [pane.records-small] changes.

@@ -27,7 +27,7 @@ use crate::focus::{Action, Focus, IndexRow};
 use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
 use crate::library::{Library, ScanNews, Scanned, Scanner, Song};
-use crate::listening::{Collection, Listening};
+use crate::listening::{Collection, Listening, Others};
 use crate::lyrics::{self, Lyrics};
 use crate::mpv::EntryId;
 use crate::notes::Notes;
@@ -36,6 +36,7 @@ use crate::playlist::{Edit, Playlist};
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
 use crate::resume::{Chosen, Keeper, Saved, Stand};
+use crate::sync::{Heard, Sync};
 use crate::text::clean;
 use crate::tuning::{self, Recipe, Tuning};
 use crate::typed::Typed;
@@ -65,6 +66,8 @@ pub enum Msg {
     Lyrics(PathBuf, Result<(Lyrics, bool), String>),
     /// Wired Android phone state, metadata, or live stream event.
     Phone(PhoneEvent),
+    /// What all devices know together, or why something was not shared.
+    Synced(usize, Result<Heard, String>),
     /// The settings file has changed.
     Settings,
     /// The system or the shell wants the program gone.
@@ -274,6 +277,9 @@ pub struct Playback {
     /// Gapless end-trim currently active on `entry`, and on `next`.
     end: Option<f64>,
     next_end: Option<f64>,
+    /// The filters that mpv took for them.
+    filter: Option<String>,
+    next_filter: Option<String>,
     /// Where the song was, and when that was read.
     position: f64,
     read_at: Option<Instant>,
@@ -373,6 +379,10 @@ pub struct App {
     /// Keeps where things stand, unless files were opened for once.
     keeper: Option<Keeper>,
     desktop: Option<Desktop>,
+    sync: Option<Sync>,
+    /// How often sharing began. What an earlier thread still says is of folders
+    /// that no longer hold.
+    share_count: usize,
     pub volume: f64,
     pub muted: bool,
     /// A theme chosen with `:theme` (or remembered), apart from `--theme`.
@@ -396,7 +406,7 @@ pub struct App {
     pub tab: usize,
     /// While the screen of the song that plays is open, the list to go back to.
     pub song: Option<Pane>,
-    /// Active top-level page on narrow phone layouts (< 76 cols).
+    /// The page that a view with a navigation bar shows.
     pub phone_page: PhonePage,
     /// Free touch scroll offsets for Places (`index`) and Next (`queue`).
     pub index_scroll: i32,
@@ -534,6 +544,8 @@ impl App {
             playback: Playback::default(),
             keeper: None,
             desktop: None,
+            sync: None,
+            share_count: 0,
             volume,
             muted: false,
             chosen_theme: None,
@@ -569,22 +581,44 @@ impl App {
             clicked: None,
         };
         match Listening::load() {
-            Ok(data) => app.browser.listening = data,
+            Ok(data) => {
+                app.browser.listening = data;
+                app.share();
+            }
+            // Nor is it shared, which would say the same once more.
             Err(error) => app.complain(format!("Cannot read listening history · {error}")),
-        }
-        if let Some(dir) = app.settings.sync.clone() {
-            let (favs, plays) = crate::sync::load_listening(&dir, &app.settings.folders);
-            let _ = app.browser.listening.merge_synced(&favs, &plays);
-            let imported = crate::sync::import_tuning(&dir, &app.settings.folders);
-            app.tuning.import_shared(imported);
-            let entries = app.tuning.export_entries();
-            let _ = crate::sync::export_tuning(&dir, &app.settings.folders, &entries);
         }
         app.scan();
         if app.settings.tuning.on {
             app.set_tuning(true);
         }
         app
+    }
+
+    /// Share favorites, plays and recipes with other devices, where that is wanted.
+    fn share(&mut self) {
+        // The one before writes what it still has, and is not waited for.
+        self.sync = None;
+        self.share_count += 1;
+        let Some(dir) = self.settings.sync.clone() else {
+            self.browser.listening.join(Others::default());
+            return self.browser.refresh_collections();
+        };
+        let (tx, count) = (self.tx.clone(), self.share_count);
+        // Without a main loop there is nobody to tell.
+        let tell = move |result| drop(tx.send(Msg::Synced(count, result)));
+        match Sync::start(dir, self.settings.folders.clone(), self.tuning.shared(), tell) {
+            Ok(sync) => self.sync = Some(sync),
+            Err(why) => self.complain(format!("Nothing is shared: {why}")),
+        }
+    }
+
+    fn synced(&mut self, heard: Heard) {
+        self.browser.listening.join(heard.listening);
+        self.browser.refresh_collections();
+        let new = self.tuning.import(heard.recipes, &self.settings.tuning.taste());
+        self.catch_up();
+        self.found_out(&new);
     }
 
     /// The theme in use, by name.
@@ -994,6 +1028,9 @@ impl App {
                 self.lyrics.insert(path, state);
             }
             Msg::Phone(event) => self.on_phone(event),
+            Msg::Synced(count, _) if count != self.share_count => {}
+            Msg::Synced(_, Ok(heard)) => self.synced(heard),
+            Msg::Synced(_, Err(why)) => self.complain(format!("Not shared: {why}")),
             Msg::Settings => match self.source.load() {
                 Ok(settings) => self.set_settings(settings),
                 Err(e) => self.complain(format!("{e:#}")),
@@ -1041,6 +1078,9 @@ impl App {
         }
         if self.settings.hide != before.hide {
             self.hidden.clone_from(&self.settings.hide);
+        }
+        if self.settings.sync != before.sync || self.settings.folders != before.folders {
+            self.share();
         }
         // A volume set by hand stays until the file names another.
         if new.volume != old.volume {
@@ -1318,6 +1358,9 @@ impl App {
         if let Some(worker) = self.saving.take() {
             let _ = worker.join();
         }
+        if let Some(sync) = self.sync.take() {
+            sync.finish();
+        }
         if let Some(stop) = self.verifying.take() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1373,8 +1416,8 @@ impl App {
                 {
                     match self.browser.listening.played(&song.path) {
                         Ok(()) => {
-                            if let Some(dir) = &self.settings.sync {
-                                let _ = crate::sync::record_play(dir, &self.settings.folders, &song.path);
+                            if let Some(sync) = &self.sync {
+                                sync.listened();
                             }
                             self.browser.refresh_collections();
                         }
@@ -1445,6 +1488,7 @@ impl App {
             self.queue.jump(place);
             self.playback.entry = Some(entry);
             self.playback.end = self.playback.next_end.take();
+            self.playback.filter = self.playback.next_filter.take();
             self.begin();
         }
         if self.playback.entry == Some(entry) && self.playback.phase == Phase::Asked {
@@ -1689,8 +1733,8 @@ impl App {
         let paths = [song.path.as_path()];
         match self.browser.listening.toggle(&paths) {
             Ok(added) => {
-                if let Some(dir) = &self.settings.sync {
-                    let _ = crate::sync::record_favorites(dir, &self.settings.folders, &paths, added);
+                if let Some(sync) = &self.sync {
+                    sync.listened();
                 }
                 self.browser.refresh_collections();
                 self.say(if added {
@@ -1711,8 +1755,8 @@ impl App {
         let paths: Vec<_> = songs.iter().map(|s| s.path.as_path()).collect();
         match self.browser.listening.toggle(&paths) {
             Ok(added) => {
-                if let Some(dir) = &self.settings.sync {
-                    let _ = crate::sync::record_favorites(dir, &self.settings.folders, &paths, added);
+                if let Some(sync) = &self.sync {
+                    sync.listened();
                 }
                 self.marked.clear();
                 self.browser.refresh_collections();
@@ -2071,6 +2115,7 @@ impl App {
         let entry = self.engine.follow_with(next);
         self.playback.next = self.check(entry).flatten().zip(place);
         self.playback.next_end = self.playback.next.and(end_next);
+        self.playback.next_filter = self.playback.next.and(filter);
     }
 
     // ── Tuning ─────────────────────────────────────────────────────────────
@@ -2116,17 +2161,23 @@ impl App {
         let Some(heard) = self.tuning.heard() else {
             return;
         };
-        if let Some(dir) = &self.settings.sync {
-            let entries = self.tuning.export_entries();
-            let _ = crate::sync::export_tuning(dir, &self.settings.folders, &entries);
+        if let Some(sync) = &self.sync
+            && let Some(recipe) = self.tuning.shared_of(&heard)
+        {
+            sync.found(recipe);
         }
         self.catch_up();
-        if self.queue.current().is_some_and(|song| song.path == heard) {
+        self.found_out(&HashSet::from([heard]));
+    }
+
+    /// Have the songs that mpv has make use of recipes that are new.
+    fn found_out(&mut self, songs: &HashSet<PathBuf>) {
+        if self.queue.current().is_some_and(|song| songs.contains(&song.path)) {
             self.adjust();
         }
         // mpv has the next song without what it needs.
         let next = self.playback.next.and_then(|(_, place)| self.queue.song(place));
-        if next.is_some_and(|song| song.path == heard) {
+        if next.is_some_and(|song| songs.contains(&song.path)) {
             self.follow();
         }
     }
@@ -2138,6 +2189,10 @@ impl App {
     fn adjust(&mut self) {
         let is_there = self.playback.is_playing() && self.engine.entry() == self.playback.entry;
         let song = self.queue.current().filter(|_| is_there);
+        let has = self.playback.filter.as_deref();
+        if let Some(filter) = song.and_then(|song| self.tuning.renewed(song, &self.settings.tuning.taste(), has)) {
+            return self.set_filter(Some(filter));
+        }
         let numbers = song.and_then(|song| self.tuning.sent(song, &self.settings.tuning.taste()));
         let sent = numbers.map_or(Ok(()), |numbers| self.engine.adjust(tuning::LABEL, numbers));
         self.check(sent);
@@ -2148,16 +2203,21 @@ impl App {
         let Some(song) = self.queue.current().filter(|_| self.playback.is_playing()) else {
             return;
         };
-        let filter = self.tuning.filter(song, &self.settings.tuning.taste(), None);
+        self.set_filter(self.tuning.filter(song, &self.settings.tuning.taste(), None));
+    }
+
+    fn set_filter(&mut self, filter: Option<String>) {
         let set = self.engine.filter(filter.as_deref());
-        self.check(set);
+        if self.check(set).is_some() {
+            self.playback.filter = filter;
+        }
     }
 
     fn set_tuning(&mut self, on: bool) -> bool {
         if on == self.tuning.is_on {
             return true;
         }
-        if on && let Err(e) = tuning::check() {
+        if on && let Err(e) = self.tuning.check() {
             self.complain(format!("No tuning here: {e:#}"));
             return false;
         }
@@ -2173,7 +2233,7 @@ impl App {
     fn tune(&mut self) {
         if self.set_tuning(!self.tuning.is_on) {
             self.say(if self.tuning.is_on {
-                if tuning::is_fallback_eq() {
+                if self.tuning.is_equalizer() {
                     "Tuned (EQ fallback, no LADSPA)"
                 } else {
                     "Tuned"
@@ -2304,6 +2364,8 @@ impl App {
             self.playback.next = None;
             self.playback.end = end;
             self.playback.next_end = None;
+            self.playback.filter = filter;
+            self.playback.next_filter = None;
             self.playback.waits = false;
             self.begin();
             self.playback.position = secs;
@@ -3452,9 +3514,10 @@ impl App {
         }
     }
 
-    /// Whether the narrow phone single-page layout (`< 76` columns) is active.
+    /// Whether the view on screen shows one page at a time. That takes a bar to
+    /// change them with, so any view without one keeps all of its panes.
     pub fn is_phone_view(&self) -> bool {
-        self.screen.width > 0 && self.screen.width < 76
+        self.placed.area(Pane::Nav).is_some()
     }
 
     fn sync_phone_page(&mut self) {
@@ -3530,12 +3593,18 @@ impl App {
     /// the cursor is in, or all of them.
     pub fn place(&self, tab: usize, hidden: &Hidden, cursor: Option<Pane>) -> Placed {
         // Of a sound that is left alone there is nothing to show.
-        let is_alone = !self.tuning.is_on && !hidden.contains(Pane::Tuning.name());
         let mut extra = Vec::new();
-        if is_alone {
+        if !self.tuning.is_on {
             extra.push(Pane::Tuning.name());
         }
-        if cursor.is_some() && self.is_phone_view() {
+        // What the lists need depends on it, and it is known only afterwards.
+        let mut is_phone = self.is_phone_view();
+        let mut whole = self.arrange(tab, hidden, &extra, cursor, is_phone);
+        if whole.area(Pane::Nav).is_some() != is_phone {
+            is_phone = !is_phone;
+            whole = self.arrange(tab, hidden, &extra, cursor, is_phone);
+        }
+        if cursor.is_some() && whole.area(Pane::Nav).is_some() {
             if self.song.is_some() {
                 // On the phone song screen, lyrics take the cover's full center
                 // slot while active instead of squeezing both panes.
@@ -3560,22 +3629,25 @@ impl App {
                     }
                 }
             }
+            return self.arrange(tab, hidden, &extra, cursor, is_phone);
         }
-        let more = (!extra.is_empty()).then(|| {
-            hidden
-                .iter()
-                .cloned()
-                .chain(extra.into_iter().map(String::from))
-                .collect()
-        });
-        let hidden = more.as_ref().unwrap_or(hidden);
+        whole
+    }
+
+    fn arrange(&self, tab: usize, hidden: &Hidden, more: &[&str], cursor: Option<Pane>, is_phone: bool) -> Placed {
+        let more = more.iter().filter(|pane| !hidden.contains(**pane));
+        let hidden = &hidden
+            .iter()
+            .cloned()
+            .chain(more.map(|pane| pane.to_string()))
+            .collect();
         let room = Room {
             area: self.screen,
             cell: self.cell,
             hidden,
             cursor,
             is_framed: false,
-            rows: &|pane, name, room, is_framed| ui::rows(self, pane, name, room, is_framed),
+            rows: &|pane, name, room, is_framed| ui::rows(self, pane, name, room, is_framed, is_phone),
             columns: &|name, is_framed| ui::columns(self, name, is_framed),
         };
         let view = match self.song {

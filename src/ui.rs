@@ -246,9 +246,9 @@ fn room_to_type(area: Rect, count: &str) -> usize {
 
 /// How many rows a list needs where it can have so many. Without lines around it
 /// its heading takes some of them.
-pub fn rows(app: &App, pane: Pane, name: &str, room: u16, is_framed: bool) -> u16 {
+pub fn rows(app: &App, pane: Pane, name: &str, room: u16, is_framed: bool, is_phone: bool) -> u16 {
     match pane {
-        Pane::Records => records::rows(app, app.settings.pane(name), room),
+        Pane::Records => records::rows(app, app.settings.pane(name), room, is_phone),
         _ => match next::rows(&app.queue) {
             0 => 0,
             rows => rows.saturating_add(if is_framed { 0 } else { 2 }),

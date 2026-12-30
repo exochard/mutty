@@ -132,7 +132,7 @@ pub struct Desktop {
     news: Sender<News>,
     control: Option<control::Server>,
     #[cfg(target_os = "android")]
-    wake_held: bool,
+    wake: WakeLock,
 }
 
 impl Desktop {
@@ -158,7 +158,7 @@ impl Desktop {
             news,
             control,
             #[cfg(target_os = "android")]
-            wake_held: false,
+            wake: WakeLock::start()?,
         })
     }
 
@@ -172,13 +172,7 @@ impl Desktop {
                 control.update(facts.clone(), clock);
             }
             #[cfg(target_os = "android")]
-            {
-                let want_wake = facts.status == Status::Playing;
-                if want_wake != self.wake_held {
-                    set_termux_wakelock(want_wake);
-                    self.wake_held = want_wake;
-                }
-            }
+            self.wake.hold(facts.status == Status::Playing);
             #[cfg(not(target_os = "android"))]
             {
                 // Without a thread at the other end nobody wants to know.
@@ -191,10 +185,6 @@ impl Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        #[cfg(target_os = "android")]
-        if self.wake_held {
-            set_termux_wakelock(false);
-        }
         #[cfg(not(target_os = "android"))]
         {
             // It may have ended before.
@@ -203,19 +193,62 @@ impl Drop for Desktop {
     }
 }
 
+/// Keeps the phone awake while something plays. The programs for it take their
+/// time, so a thread runs them, one after the other.
 #[cfg(target_os = "android")]
-fn set_termux_wakelock(acquire: bool) {
-    let bin = if acquire {
-        "termux-wake-lock"
-    } else {
-        "termux-wake-unlock"
-    };
-    let _ = std::process::Command::new(bin)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .and_then(|mut child| child.wait());
+struct WakeLock {
+    is_held: bool,
+    wanted: Option<Sender<bool>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "android")]
+impl WakeLock {
+    fn start() -> io::Result<Self> {
+        let (wanted, told) = std::sync::mpsc::channel();
+        let run = move || {
+            for is_wanted in told {
+                let program = if is_wanted {
+                    "termux-wake-lock"
+                } else {
+                    "termux-wake-unlock"
+                };
+                // Without Termux's tools the music plays while the screen is on.
+                let _ = std::process::Command::new(program)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        };
+        let worker = std::thread::Builder::new().name("wake".into()).spawn(run)?;
+        Ok(WakeLock {
+            is_held: false,
+            wanted: Some(wanted),
+            worker: Some(worker),
+        })
+    }
+
+    fn hold(&mut self, is_wanted: bool) {
+        if std::mem::replace(&mut self.is_held, is_wanted) != is_wanted
+            && let Some(wanted) = &self.wanted
+        {
+            // The thread lives as long as this does.
+            let _ = wanted.send(is_wanted);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for WakeLock {
+    fn drop(&mut self) {
+        self.hold(false);
+        self.wanted.take();
+        if let Some(worker) = self.worker.take() {
+            // The phone must not stay awake after mutty.
+            crate::sync::wait_for(worker);
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]

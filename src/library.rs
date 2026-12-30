@@ -678,12 +678,15 @@ fn in_turn(unread: &[(usize, Found)]) -> Vec<&(usize, Found)> {
 
 /// What an earlier run kept, if it was written in the same form.
 pub fn read_kept<T: DeserializeOwned>(path: &Path, version: u32) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
-    let (written, rest) = postcard::take_from_bytes::<u32>(&bytes).ok()?;
+    unpack(version, &fs::read(path).ok()?)
+}
+
+pub fn unpack<T: DeserializeOwned>(version: u32, bytes: &[u8]) -> Option<T> {
+    let (written, rest) = postcard::take_from_bytes::<u32>(bytes).ok()?;
     (written == version).then(|| postcard::from_bytes(rest).ok())?
 }
 
-/// What `read_kept` reads.
+/// What `read_kept` and `unpack` read.
 pub fn pack(version: u32, what: &(impl Serialize + ?Sized)) -> Result<Vec<u8>> {
     let mut bytes = postcard::to_stdvec(&version)?;
     bytes.extend(postcard::to_stdvec(what)?);

@@ -27,7 +27,7 @@ pub fn nav(c: &mut Canvas, app: &App, area: Rect) {
     let buttons = if app.song.is_some() {
         let lyrics_on = !app.hidden.contains(Pane::Lyrics.name());
         let (tune_label, tune_on, tune_hit) = if app.tuning.is_on {
-            ("Raw", app.tuning.is_raw, PhoneNav::Compare)
+            ("Compare", app.tuning.is_raw, PhoneNav::Compare)
         } else {
             ("Tune", false, PhoneNav::Compare)
         };

@@ -47,9 +47,9 @@ struct Shape {
 }
 
 impl Shape {
-    fn of(app: &App, style: &PaneStyle, width: u16) -> Self {
+    fn of(app: &App, style: &PaneStyle, is_phone: bool) -> Self {
         let step = if app.settings.touch.is_on() { 2 } else { 1 };
-        let stacked = (width < 60 || app.is_phone_view()) && style.sleeve > 0;
+        let stacked = is_phone && style.sleeve > 0;
         if stacked {
             return Shape {
                 sleeve: style.sleeve,
@@ -104,12 +104,12 @@ impl Shape {
 
 /// The rows for the open record and those after it, up to `room` of them. It
 /// ends with a record, unless there is a whole sleeve of the next.
-pub fn rows(app: &App, style: &PaneStyle, room: u16) -> u16 {
+pub fn rows(app: &App, style: &PaneStyle, room: u16, is_phone: bool) -> u16 {
     // What is found changes with every letter, and the edges of the list do not.
     if app.browser.search.is_some() || app.browser.records().is_empty() {
         return room;
     }
-    let shape = Shape::of(app, style, u16::MAX);
+    let shape = Shape::of(app, style, is_phone);
     if app.browser.list_name().is_some() {
         return shape.height(app.browser.songs().len()).min(i32::from(room)) as u16;
     }
@@ -148,7 +148,7 @@ impl crate::browser::Scroll {
         };
         let area = c.heading(spot.area, heading, vec![Span::styled(count, c.colors.quiet)]);
         c.clip = area;
-        let shape = Shape::of(app, style, area.width);
+        let shape = Shape::of(app, style, app.is_phone_view());
         let whole = 0..app.browser.songs().len();
         let ordered = !whole.is_empty() && app.browser.list_name().is_some();
         let records = if ordered {
@@ -506,7 +506,9 @@ impl Record<'_> {
         };
         let touch = self.app.settings.touch.is_on();
         let step = self.shape.step;
-        let ground = if touch {
+        // A finger may land anywhere in the row, but the cover beside the songs
+        // is not to be painted over.
+        let ground = if touch && self.shape.stacked {
             row_area
         } else {
             Cells {
@@ -743,7 +745,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
 
     // The record of the one under the cursor, and those of the next while there
     // is room.
-    let (shape, marks) = (Shape::of(app, style, area.width), Marks::of(app));
+    let (shape, marks) = (Shape::of(app, style, app.is_phone_view()), Marks::of(app));
     let mut shown = Vec::new();
     for song in search.found.iter().skip(search.at) {
         let at = app.browser.record_of(*song);

@@ -1,245 +1,455 @@
-//! Conflict-free cross-device state sync (PC <-> phone over Syncthing).
-//! Each device writes only its own files (`listening-<device>.json` and
-//! `tuning-<device>.bin`) keyed by paths relative to the configured music
-//! folders, and merges all peer files on load.
+//! Favorites, plays and recipes shared between devices through a folder that
+//! something like Syncthing keeps alike on all of them. Each device publishes
+//! what it did itself, in `history-<device>.json` and `tuning-<device>.bin` with
+//! paths relative to the music folders, and reads what the others published. Its
+//! own files are only copies: what counts is kept in the state and cache folders,
+//! so a file that is damaged or was not written is made anew at the next start.
+//! One thread does all of it, since that folder and the music may be slow.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use mutty_filter::chain::NUMBERS;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::library::{pack, read_kept, write_whole};
-use crate::tuning::{TasteKey, VERSION as TUNING_VERSION};
+use crate::config;
+use crate::library::{pack, unpack, write_whole};
+use crate::listening::{Listening, Others};
+use crate::tuning::{Shared, TasteKey, VERSION as TUNING_VERSION};
 
-#[derive(Default, Serialize, Deserialize)]
-struct ListeningLog {
-    /// Relative track path -> (starred, unix_secs).
-    favorites: BTreeMap<String, (bool, u64)>,
-    /// (Relative track path, unix_secs).
+/// Songs are heard one after the other, and their recipes are written together.
+const PACE: Duration = Duration::from_secs(10);
+/// How long a thread that writes to a slow place may keep mutty from ending.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// Far more than a lifetime of plays takes.
+const LARGEST: u64 = 64 << 20;
+
+/// What a device did, as it stands in its file.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct History {
+    /// Whether a favorite, and since when.
+    favorites: Vec<(String, bool, u64)>,
     plays: Vec<(String, u64)>,
 }
 
-type TuningSnapshot = Vec<(String, u64, TasteKey, Vec<f32>)>;
+/// The size of a file, the taste and the numbers.
+type Found = (u64, TasteKey, Vec<f32>);
+type Snapshot = Vec<(String, u64, TasteKey, Vec<f32>)>;
 
-fn device_id() -> String {
-    #[cfg(target_os = "android")]
-    {
-        "android".into()
+/// What the other devices published.
+pub struct Heard {
+    pub listening: Others,
+    pub recipes: Vec<Shared>,
+}
+
+enum News {
+    /// The listening history of this device has something new.
+    History,
+    Recipe(Box<Shared>),
+}
+
+/// The way to the thread that shares. It ends by itself once this is gone.
+pub struct Sync {
+    news: Sender<News>,
+    worker: JoinHandle<()>,
+}
+
+impl Sync {
+    /// Publish what is known here, and `tell` what the others published. It also
+    /// tells when something could not be shared.
+    pub fn start(
+        dir: PathBuf,
+        folders: Vec<PathBuf>,
+        recipes: Vec<Shared>,
+        tell: impl Fn(Result<Heard, String>) + Send + 'static,
+    ) -> io::Result<Sync> {
+        let (news, heard) = channel();
+        let worker = std::thread::Builder::new().name("sync".into()).spawn(move || {
+            let shared = Listening::named().and_then(|device| Share::open(dir, folders, &device, &state_folder()));
+            let shared = shared.map(|mut share| {
+                tell(Ok(share.others()));
+                share.keep(recipes);
+                share.follow(&heard, &tell, Listening::load);
+            });
+            if let Err(why) = shared {
+                tell(Err(format!("{why:#}")));
+            }
+        })?;
+        Ok(Sync { news, worker })
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        let raw = fs::read_to_string("/etc/hostname")
-            .ok()
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .unwrap_or_else(|| "desktop".into());
-        let clean: String = raw
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            .take(32)
+
+    pub fn listened(&self) {
+        self.send(News::History);
+    }
+
+    pub fn found(&self, recipe: Shared) {
+        self.send(News::Recipe(Box::new(recipe)));
+    }
+
+    fn send(&self, news: News) {
+        // A thread that has ended has told why.
+        let _ = self.news.send(news);
+    }
+
+    /// Let it write what it still has, unless that takes too long.
+    pub fn finish(self) {
+        drop(self.news);
+        wait_for(self.worker);
+    }
+}
+
+/// Wait for a thread for as long as someone who quits will.
+pub fn wait_for(worker: JoinHandle<()>) {
+    let start = Instant::now();
+    while !worker.is_finished() && start.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn state_folder() -> PathBuf {
+    config::base_dir("XDG_STATE_HOME", ".local/state").join("mutty")
+}
+
+/// A name for the files of a new device. Two of them may have the same host name,
+/// and phones have none, so a part of it is drawn by lot.
+pub fn new_name() -> String {
+    let host = match cfg!(target_os = "android") {
+        true => "android".into(),
+        false => fs::read_to_string("/etc/hostname").unwrap_or_default(),
+    };
+    let is_plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let host: String = host.chars().filter(is_plain).take(32).collect();
+    let host = if host.is_empty() { "desktop" } else { &host };
+    format!("{host}-{:08x}", RandomState::new().hash_one(0) as u32)
+}
+
+/// The folder, and what this device publishes in it.
+struct Share {
+    dir: PathBuf,
+    folders: Vec<PathBuf>,
+    history_file: PathBuf,
+    recipes_file: PathBuf,
+    recipes: BTreeMap<String, Found>,
+    /// Two players of this device write one after the other.
+    lock: fs::File,
+}
+
+impl Share {
+    fn open(dir: PathBuf, folders: Vec<PathBuf>, device: &str, state: &Path) -> Result<Share> {
+        fs::create_dir_all(state)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(state.join("sync.lock"))?;
+        Ok(Share {
+            history_file: dir.join(format!("history-{device}.json")),
+            recipes_file: dir.join(format!("tuning-{device}.bin")),
+            dir,
+            folders,
+            recipes: BTreeMap::new(),
+            lock,
+        })
+    }
+
+    /// The files of the others that begin and end like this. A copy that
+    /// Syncthing made of two versions has nothing that is not in one of them.
+    fn files(&self, begin: &str, end: &str) -> Vec<PathBuf> {
+        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let mut files: Vec<PathBuf> = files
+            .filter(|file| {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(begin) && name.ends_with(end) && !name.contains(".sync-conflict-")
+            })
+            .map(|file| file.path())
+            .filter(|path| *path != self.history_file && *path != self.recipes_file)
             .collect();
-        if clean.is_empty() { "desktop".into() } else { clean }
+        files.sort_unstable();
+        files
     }
-}
 
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
-/// Convert an absolute track path into a portable relative key under one of
-/// the configured library folders.
-pub fn relative_to(path: &Path, folders: &[PathBuf]) -> Option<String> {
-    for folder in folders {
-        if let Ok(rel) = path.strip_prefix(folder) {
-            return rel.to_str().map(str::to_owned);
+    /// What the others published. A file that cannot be read is made anew by its
+    /// own device.
+    fn others(&self) -> Heard {
+        let files = self.files("history-", ".json").into_iter();
+        let histories = files.filter_map(|path| read_history(&path));
+        let mut listening = Others::default();
+        for history in histories {
+            let choices = history.favorites.into_iter();
+            let choices = choices.filter_map(|(path, is, when)| Some((self.resolve(&path)?, is, when)));
+            listening.choices.extend(choices);
+            let plays = history.plays.into_iter();
+            listening
+                .plays
+                .extend(plays.filter_map(|(path, when)| Some((self.resolve(&path)?, when))));
+        }
+        let files = self.files("tuning-", ".bin").into_iter();
+        let recipes = files
+            .filter_map(|path| unpack::<Snapshot>(TUNING_VERSION, &read(&path)?))
+            .flatten();
+        let recipes = recipes.filter_map(|(path, size, taste, numbers)| {
+            let path = self.resolve(&path)?;
+            // Only of the same file. What was found out about another says nothing.
+            let is_same = path.metadata().is_ok_and(|file| file.len() == size);
+            let is_sound = numbers.iter().all(|number| number.is_finite());
+            let numbers = numbers.try_into().ok()?;
+            (is_same && is_sound).then_some((path, size, taste, numbers))
+        });
+        Heard {
+            recipes: recipes.collect(),
+            listening,
         }
     }
-    None
-}
 
-/// Resolve a portable relative key back onto the local library folder(s).
-fn resolve(rel: &str, folders: &[PathBuf]) -> Option<PathBuf> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
-        return None;
-    }
-    folders
-        .iter()
-        .map(|folder| folder.join(rel))
-        .find(|candidate| candidate.exists())
-        .or_else(|| folders.first().map(|folder| folder.join(rel)))
-}
-
-fn own_listening_path(dir: &Path) -> PathBuf {
-    dir.join(format!("listening-{}.json", device_id()))
-}
-
-fn own_tuning_path(dir: &Path) -> PathBuf {
-    dir.join(format!("tuning-{}.bin", device_id()))
-}
-
-fn read_log(path: &Path) -> ListeningLog {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-/// Record a favorite toggle on this device's sync log.
-pub fn record_favorites(dir: &Path, folders: &[PathBuf], paths: &[&Path], starred: bool) -> Result<()> {
-    let ts = now_secs();
-    let mut log = read_log(&own_listening_path(dir));
-    let mut changed = false;
-    for path in paths {
-        if let Some(rel) = relative_to(path, folders) {
-            log.favorites.insert(rel, (starred, ts));
-            changed = true;
-        }
-    }
-    if changed {
-        write_whole(&own_listening_path(dir), &serde_json::to_vec_pretty(&log)?)?;
-    }
-    Ok(())
-}
-
-/// Record a song play on this device's sync log.
-pub fn record_play(dir: &Path, folders: &[PathBuf], path: &Path) -> Result<()> {
-    let Some(rel) = relative_to(path, folders) else {
-        return Ok(());
-    };
-    let mut log = read_log(&own_listening_path(dir));
-    log.plays.push((rel, now_secs()));
-    write_whole(&own_listening_path(dir), &serde_json::to_vec_pretty(&log)?)?;
-    Ok(())
-}
-
-/// Merged favorites (path -> starred) and plays across all device logs in `dir`.
-pub fn load_listening(dir: &Path, folders: &[PathBuf]) -> (Vec<(PathBuf, bool)>, Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut favs: BTreeMap<String, (bool, u64)> = BTreeMap::new();
-    let mut plays: Vec<(u64, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("listening-") || !name.ends_with(".json") {
-            continue;
-        }
-        let log = read_log(&entry.path());
-        for (rel, (star, ts)) in log.favorites {
-            favs.entry(rel)
-                .and_modify(|cur| {
-                    if ts >= cur.1 {
-                        *cur = (star, ts);
-                    }
-                })
-                .or_insert((star, ts));
-        }
-        for (rel, ts) in log.plays {
-            plays.push((ts, rel));
-        }
-    }
-    plays.sort_by_key(|(ts, _)| *ts);
-    let mut seen = HashSet::new();
-    let resolved_plays = plays
-        .into_iter()
-        .filter(|item| seen.insert(item.clone()))
-        .filter_map(|(_, rel)| resolve(&rel, folders))
-        .collect();
-    let resolved_favs = favs
-        .into_iter()
-        .filter_map(|(rel, (star, _))| Some((resolve(&rel, folders)?, star)))
-        .collect();
-    (resolved_favs, resolved_plays)
-}
-
-/// Export this device's tuning recipes keyed relative to `folders`.
-pub fn export_tuning(
-    dir: &Path,
-    folders: &[PathBuf],
-    entries: &[(PathBuf, u64, TasteKey, [f32; NUMBERS])],
-) -> Result<()> {
-    let snapshot: TuningSnapshot = entries
-        .iter()
-        .filter_map(|(path, size, taste, numbers)| Some((relative_to(path, folders)?, *size, *taste, numbers.to_vec())))
-        .collect();
-    if snapshot.is_empty() {
-        return Ok(());
-    }
-    write_whole(&own_tuning_path(dir), &pack(TUNING_VERSION, &snapshot)?)
-}
-
-/// Import tuning recipes from all peer `tuning-*.bin` files in `dir`.
-pub fn import_tuning(dir: &Path, folders: &[PathBuf]) -> Vec<(PathBuf, u64, TasteKey, [f32; NUMBERS])> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("tuning-") || !name.ends_with(".bin") {
-            continue;
-        }
-        let Some(snapshot) = read_kept::<TuningSnapshot>(&entry.path(), TUNING_VERSION) else {
-            continue;
-        };
-        for (rel, size, taste, numbers) in snapshot {
-            if let Ok(arr) = <[f32; NUMBERS]>::try_from(numbers)
-                && let Some(local) = resolve(&rel, folders)
-            {
-                out.push((local, size, taste, arr));
+    fn keep(&mut self, recipes: impl IntoIterator<Item = Shared>) {
+        for (path, size, taste, numbers) in recipes {
+            if let Some(path) = self.relative(&path) {
+                self.recipes.insert(path, (size, taste, numbers.to_vec()));
             }
         }
     }
-    out
+
+    /// Keep the files of this device up to date until mutty ends.
+    fn follow(
+        &mut self,
+        news: &Receiver<News>,
+        tell: &impl Fn(Result<Heard, String>),
+        load: impl Fn() -> Result<Listening>,
+    ) {
+        let mut has_failed = false;
+        let mut check = |saved: Result<()>| {
+            if let Err(why) = saved
+                && !std::mem::replace(&mut has_failed, true)
+            {
+                tell(Err(format!("{why:#}")));
+            }
+        };
+        check(self.save_history(&load));
+        check(self.save_recipes());
+        let mut is_waiting = false;
+        loop {
+            let next = match is_waiting {
+                true => news.recv_timeout(PACE),
+                false => news.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match next {
+                Ok(News::History) => check(self.save_history(&load)),
+                Ok(News::Recipe(recipe)) => {
+                    self.keep([*recipe]);
+                    is_waiting = true;
+                }
+                Err(why) => {
+                    if std::mem::take(&mut is_waiting) {
+                        check(self.save_recipes());
+                    }
+                    if why == RecvTimeoutError::Disconnected {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Publish the history as it is kept by now, by whichever player.
+    fn save_history(&self, load: &impl Fn() -> Result<Listening>) -> Result<()> {
+        self.lock.lock()?;
+        let saved = load().and_then(|own| {
+            let favorites = own.own_choices();
+            let favorites = favorites.filter_map(|(path, is, when)| Some((self.relative(path)?, is, when)));
+            let mut favorites: Vec<_> = favorites.collect();
+            // A choice still holds elsewhere when its folder is not one of the
+            // music folders here any more.
+            let chosen: HashSet<String> = favorites.iter().map(|(path, ..)| path.clone()).collect();
+            let before = read_history(&self.history_file).unwrap_or_default().favorites;
+            favorites.extend(before.into_iter().filter(|(path, ..)| !chosen.contains(path)));
+            // Plays without a time are from before a device kept its own apart,
+            // and may be known to the others already.
+            let plays = own.own_plays().filter(|(_, when)| *when > 0);
+            let history = History {
+                favorites,
+                plays: plays
+                    .filter_map(|(path, when)| Some((self.relative(path)?, when)))
+                    .collect(),
+            };
+            publish(&self.history_file, &serde_json::to_vec(&history)?)
+        });
+        self.lock.unlock()?;
+        saved
+    }
+
+    fn save_recipes(&self) -> Result<()> {
+        if self.recipes.is_empty() {
+            return Ok(());
+        }
+        let recipes = self.recipes.iter();
+        let recipes: Vec<_> = recipes
+            .map(|(path, (size, taste, numbers))| (path, size, taste, numbers))
+            .collect();
+        publish(&self.recipes_file, &pack(TUNING_VERSION, &recipes)?)
+    }
+
+    /// A path as every device has it, below one of its music folders.
+    fn relative(&self, path: &Path) -> Option<String> {
+        let mut folders = self.folders.iter();
+        let path = folders.find_map(|folder| path.strip_prefix(folder).ok())?;
+        path.to_str().map(str::to_owned)
+    }
+
+    /// Where such a path leads here. It comes from outside, and must stay below
+    /// the music folders.
+    fn resolve(&self, path: &str) -> Option<PathBuf> {
+        let is_below = Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+        if path.is_empty() || !is_below {
+            return None;
+        }
+        let mut places = self.folders.iter().map(|folder| folder.join(path));
+        match self.folders.len() {
+            // Its disk may be away, and the song keeps its place.
+            1 => places.next(),
+            _ => places.find(|place| place.exists()),
+        }
+    }
+}
+
+/// What is in a file of the shared folder. A pipe or a device could keep the
+/// thread for ever, and a file that never ends would take all memory.
+fn read(path: &Path) -> Option<Vec<u8>> {
+    let meta = path.symlink_metadata().ok()?;
+    (meta.is_file() && meta.len() <= LARGEST).then(|| fs::read(path).ok())?
+}
+
+/// A time that is far too large is not one, and nothing could come after it.
+fn read_history(path: &Path) -> Option<History> {
+    let mut history: History = serde_json::from_slice(&read(path)?).ok()?;
+    history.favorites.retain(|(.., when)| i64::try_from(*when).is_ok());
+    Some(history)
+}
+
+/// Nothing is written where nothing is new, or it would go to every device.
+fn publish(file: &Path, bytes: &[u8]) -> Result<()> {
+    if read(file).is_some_and(|before| before == bytes) {
+        return Ok(());
+    }
+    write_whole(file, bytes).with_context(|| file.display().to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use mutty_filter::chain::NUMBERS;
+
     use super::*;
     use crate::folder::Folder;
 
+    const TASTE: TasteKey = TasteKey {
+        strength: 1.0,
+        bass: 0.0,
+        treble: 0.0,
+        headphones: 42,
+        headphones_strength: 0.85,
+    };
+
+    fn open(dir: &Path, root: &str, state: &Path) -> Share {
+        Share::open(dir.to_path_buf(), vec![root.into()], &new_name(), state).unwrap()
+    }
+
+    /// Do as the thread does until mutty ends.
+    fn run(share: &mut Share, news: Vec<News>) {
+        let (tx, rx) = channel();
+        news.into_iter().for_each(|news| tx.send(news).unwrap());
+        drop(tx);
+        share.follow(&rx, &|result| assert!(result.is_ok()), || Ok(Listening::default()));
+    }
+
     #[test]
-    fn merges_favorites_and_recipes_across_different_music_roots() {
-        let sync = Folder::new("mutty-sync-test");
-        let pc_root = PathBuf::from("/home/me/Music");
-        let phone_root = PathBuf::from("/storage/emulated/0/Music");
-
-        let song_pc = pc_root.join("TOOL/Lateralus/07 Parabola.opus");
-        record_favorites(&sync, std::slice::from_ref(&pc_root), &[song_pc.as_path()], true).unwrap();
-        record_play(&sync, std::slice::from_ref(&pc_root), &song_pc).unwrap();
-
-        let (favs, plays) = load_listening(&sync, std::slice::from_ref(&phone_root));
-        let song_phone = phone_root.join("TOOL/Lateralus/07 Parabola.opus");
-        assert_eq!(favs, vec![(song_phone.clone(), true)]);
-        assert_eq!(plays, vec![song_phone.clone()]);
-
-        let taste = TasteKey {
-            strength: 1.0,
-            bass: 0.0,
-            treble: 0.0,
-            headphones: 42,
-            headphones_strength: 0.85,
+    fn devices_with_other_music_folders_hear_each_other() {
+        let folders = [
+            "mutty-sync-dir",
+            "mutty-sync-desk",
+            "mutty-sync-phone",
+            "mutty-sync-music",
+        ]
+        .map(Folder::new);
+        let [dir, desk, phone, music] = &folders;
+        let mut desk = open(dir, "/home/me/Music", desk);
+        let numbers = [0.25; NUMBERS];
+        let song = "TOOL/Lateralus/07 Parabola.opus";
+        let recipe = |song: &str, size| {
+            let song = Path::new("/home/me/Music").join(song);
+            News::Recipe(Box::new((song, size, TASTE, numbers)))
         };
-        let nums = [0.25f32; NUMBERS];
-        export_tuning(&sync, std::slice::from_ref(&pc_root), &[(song_pc, 12345, taste, nums)]).unwrap();
-        // An older device can still have a recipe for the same file and taste.
-        let old = vec![(
-            "TOOL/Lateralus/07 Parabola.opus".to_string(),
-            12345_u64,
-            taste,
-            nums.to_vec(),
-        )];
-        write_whole(&sync.join("tuning-previous.bin"), &pack(6, &old).unwrap()).unwrap();
-        let imported = import_tuning(&sync, std::slice::from_ref(&phone_root));
-        assert_eq!(imported.len(), 1);
-        assert_eq!(imported[0].0, song_phone);
-        assert_eq!(imported[0].1, 12345);
-        assert_eq!(imported[0].2, taste);
+        run(&mut desk, vec![recipe(song, 5), recipe("Wait...what.opus", 6)]);
+        for song in [song, "Wait...what.opus"] {
+            fs::create_dir_all(music.join(song).parent().unwrap()).unwrap();
+            fs::write(music.join(song), "music").unwrap();
+        }
+        let history = History {
+            favorites: vec![("Wait...what.opus".into(), true, 5), ("../outside".into(), true, 5)],
+            plays: vec![(song.into(), 7), ("/etc/passwd".into(), 8)],
+        };
+        let write = |name: &str| fs::write(dir.join(name), serde_json::to_vec(&history).unwrap()).unwrap();
+        write(desk.history_file.file_name().unwrap().to_str().unwrap());
+        write("history-desk.sync-conflict-20261230.json");
+        fs::write(dir.join("history-damaged.json"), "{\"favorites\":[[").unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &*dir.join("history-pipe.json"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+
+        let mut phone = open(dir, music.to_str().unwrap(), phone);
+        // One could lead anywhere, and to something without an end.
+        std::os::unix::fs::symlink(&desk.history_file, dir.join("history-link.json")).unwrap();
+        let heard = phone.others();
+        let here = |path| music.join(path);
+        assert_eq!(heard.listening.choices, [(here("Wait...what.opus"), true, 5)]);
+        assert_eq!(heard.listening.plays, [(here(song), 7)]);
+        assert_eq!(
+            heard.recipes,
+            [(here(song), 5, TASTE, numbers)],
+            "the other is another file"
+        );
+        phone.folders.insert(0, "/not/there".into());
+        assert_eq!(phone.others().listening.plays, [(here(song), 7)]);
+        fs::remove_file(here(song)).unwrap();
+        assert_eq!(phone.others().listening.plays, [], "nobody knows in which folder");
+        assert_eq!(desk.others().listening, Others::default(), "it does not hear itself");
+    }
+
+    #[test]
+    fn a_file_with_nothing_new_is_left_alone() {
+        let folder = Folder::new("mutty-sync-same");
+        let file = folder.join("file");
+        publish(&file, b"one").unwrap();
+        let before = fs::metadata(&file).unwrap().modified().unwrap();
+        publish(&file, b"one").unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
+        publish(&file, b"two").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"two");
+    }
+
+    #[test]
+    fn a_choice_outlives_its_music_folder_here() {
+        let folder = Folder::new("mutty-sync-gone");
+        let mut share = open(&folder, "/music", &folder);
+        let gone = History {
+            favorites: vec![("a".into(), false, 9), ("b".into(), true, u64::MAX)],
+            plays: Vec::new(),
+        };
+        fs::write(&share.history_file, serde_json::to_vec(&gone).unwrap()).unwrap();
+        run(&mut share, Vec::new());
+        let kept = read_history(&share.history_file).unwrap();
+        assert_eq!(kept.favorites, [("a".into(), false, 9)]);
     }
 }

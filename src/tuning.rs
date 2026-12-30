@@ -50,6 +50,8 @@ pub struct Tuning {
     pub is_on: bool,
     /// The song as it is, equally loud, to compare with.
     pub is_raw: bool,
+    /// Which filter this mpv takes. `None` until it has been asked.
+    mode: Option<Mode>,
     known: Known,
     at_work: Option<Arc<Listener>>,
     /// How many filters there were, and recipes sent to one that runs: each has a
@@ -67,10 +69,24 @@ impl Tuning {
         Tuning {
             is_on: false,
             is_raw: false,
+            mode: None,
             known: Known::read(kept),
             at_work: None,
             count: Cell::new(0),
         }
+    }
+
+    /// Find out which filter this mpv takes.
+    pub fn check(&mut self) -> Result<()> {
+        if self.mode.is_none() {
+            self.mode = Some(check()?);
+        }
+        Ok(())
+    }
+
+    /// Whether mpv's own equalizer stands in for the filter.
+    pub fn is_equalizer(&self) -> bool {
+        self.mode == Some(Mode::Equalizer)
     }
 
     /// `None` while a song has not been heard yet.
@@ -100,17 +116,24 @@ impl Tuning {
             glide: if before.is_some() { EASE } else { 0.0 },
             ..self.recipe(song, taste).unwrap_or(Recipe::PLAIN)
         };
-        if matches!(MODE.get(), Some(Mode::LavfiEq)) {
+        if self.is_equalizer() {
             return Some(written_eq(recipe));
         }
         // Without memory for it the song plays as it is.
         written(controls(recipe, self.next_number(), 0.0, before.is_some())).ok()
     }
 
+    /// The equalizer that a song which plays should have by now, unless it has
+    /// it. One that runs takes no other recipe.
+    pub fn renewed(&self, song: &Song, taste: &Taste, has: Option<&str>) -> Option<String> {
+        let filter = self.filter(song, taste, None).filter(|_| self.is_equalizer());
+        filter.filter(|filter| has != Some(filter))
+    }
+
     /// What the filter of a song that plays is sent, so that it goes over to the
     /// recipe that holds by now.
     pub fn sent(&self, song: &Song, taste: &Taste) -> Option<f32> {
-        if !matches!(MODE.get(), Some(Mode::Ladspa)) {
+        if self.mode != Some(Mode::Ladspa) {
             return None;
         }
         let recipe = self.recipe(song, taste).filter(|_| self.is_on)?;
@@ -151,7 +174,7 @@ impl Tuning {
         // both in turn would never end.
         let is_new = |song: &&Song| {
             let known = self.known.songs.get(&song.path);
-            self.is_on && known.is_none_or(|(entry, _)| entry.taste != key) && available(&song.path)
+            is_unknown(song) && known.is_none_or(|(entry, _)| entry.taste != key)
         };
         let song = now.first().copied().or_else(|| later.into_iter().find(is_new));
         // Without a thread for it the song plays as it is.
@@ -185,16 +208,30 @@ impl Tuning {
         self.known.prune_folder(folder, keep);
     }
 
-    /// Import recipes keyed relative to `folders` from a shared sync folder.
-    pub fn import_shared(&mut self, entries: impl IntoIterator<Item = (PathBuf, u64, TasteKey, [f32; NUMBERS])>) {
-        self.known.import_shared(entries);
+    /// Take in what other devices found out about files that are the same here,
+    /// where it holds for this taste and this one has not found it out itself.
+    /// The songs it was new for.
+    pub fn import(&mut self, found: impl IntoIterator<Item = Shared>, taste: &Taste) -> HashSet<PathBuf> {
+        self.known.import(found, taste.key())
     }
 
-    /// Snapshot of known valid recipes for cross-device sync export.
-    pub fn export_entries(&self) -> Vec<(PathBuf, u64, TasteKey, [f32; NUMBERS])> {
-        self.known.export_entries()
+    /// All recipes that were found out here, for other devices.
+    pub fn shared(&self) -> Vec<Shared> {
+        self.known
+            .songs
+            .keys()
+            .filter_map(|path| self.shared_of(path))
+            .collect()
+    }
+
+    pub fn shared_of(&self, path: &Path) -> Option<Shared> {
+        let (entry, numbers) = self.known.songs.get(path)?;
+        Some((path.to_owned(), entry.size, entry.taste, (*numbers)?))
     }
 }
+
+/// A recipe with the song, the size of its file and the taste it holds for.
+pub type Shared = (PathBuf, u64, TasteKey, [f32; NUMBERS]);
 
 /// Recipes by song. One that could not be heard has none, and is not tried again
 /// before its disk comes back.
@@ -202,6 +239,9 @@ type Snapshot = Vec<(Vec<u8>, Entry, Vec<f32>)>;
 struct Known {
     writer: crate::cache::Writer<Snapshot>,
     songs: HashMap<PathBuf, (Entry, Option<[f32; NUMBERS]>)>,
+    /// What other devices found out. They are asked again at every start, so it
+    /// is neither kept nor passed on.
+    others: HashMap<PathBuf, (Entry, [f32; NUMBERS])>,
 }
 
 /// What a recipe was made for: a file of this size, and this taste.
@@ -228,13 +268,22 @@ impl Known {
         });
         Known {
             songs: songs.collect(),
+            others: HashMap::new(),
             writer: crate::cache::Writer::new(kept, VERSION),
         }
     }
 
     fn find(&self, song: &Song, taste: TasteKey) -> Option<Option<Recipe>> {
-        let (entry, numbers) = self.songs.get(&song.path)?;
-        (*entry == Entry::new(song, taste)).then(|| numbers.map(Recipe::from_numbers))
+        let wanted = Entry::new(song, taste);
+        let own = self.songs.get(&song.path).filter(|(entry, _)| *entry == wanted);
+        if let Some((_, Some(numbers))) = own {
+            return Some(Some(Recipe::from_numbers(*numbers)));
+        }
+        let other = self.others.get(&song.path).filter(|(entry, _)| *entry == wanted);
+        match other {
+            Some((_, numbers)) => Some(Some(Recipe::from_numbers(*numbers))),
+            None => own.map(|_| None),
+        }
     }
 
     fn keep(&mut self, heard: &Listener) {
@@ -253,29 +302,16 @@ impl Known {
         }
     }
 
-    fn import_shared(&mut self, entries: impl IntoIterator<Item = (PathBuf, u64, TasteKey, [f32; NUMBERS])>) {
-        let mut added = false;
-        for (path, size, taste, numbers) in entries {
+    fn import(&mut self, found: impl IntoIterator<Item = Shared>, wanted: TasteKey) -> HashSet<PathBuf> {
+        self.others.clear();
+        for (path, size, taste, numbers) in found {
             let entry = Entry { size, taste };
-            let exists = self
-                .songs
-                .get(&path)
-                .is_some_and(|(cur, nums)| *cur == entry && nums.is_some());
-            if !exists {
-                self.songs.insert(path, (entry, Some(numbers)));
-                added = true;
+            let has_own = |(own, numbers): &(Entry, Option<_>)| *own == entry && numbers.is_some();
+            if taste == wanted && !self.songs.get(&path).is_some_and(has_own) {
+                self.others.insert(path, (entry, numbers));
             }
         }
-        if added {
-            self.save();
-        }
-    }
-
-    fn export_entries(&self) -> Vec<(PathBuf, u64, TasteKey, [f32; NUMBERS])> {
-        self.songs
-            .iter()
-            .filter_map(|(path, (entry, numbers))| Some((path.clone(), entry.size, entry.taste, (*numbers)?)))
-            .collect()
+        self.others.keys().cloned().collect()
     }
 
     fn save(&self) {
@@ -405,17 +441,11 @@ fn library() -> io::Result<&'static str> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub enum Mode {
     Ladspa,
     /// Fallback when mpv's ffmpeg was compiled without LADSPA: applies Stage 1
     /// tonal curve + Stage 2 headphone EQ via FFmpeg's built-in biquads.
-    LavfiEq,
-}
-
-static MODE: OnceLock<Mode> = OnceLock::new();
-
-pub fn is_fallback_eq() -> bool {
-    matches!(MODE.get(), Some(Mode::LavfiEq))
+    Equalizer,
 }
 
 fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
@@ -525,24 +555,19 @@ fn probe_filter(filter: &str) -> bool {
     }
 }
 
-/// Whether this mpv can load the filter: prefers full LADSPA (`mutty-filter`),
+/// Which filter this mpv can load: prefers full LADSPA (`mutty-filter`),
 /// falling back to FFmpeg's built-in biquad equalizer when LADSPA is absent.
-pub fn check() -> Result<()> {
-    if MODE.get().is_some() {
-        return Ok(());
-    }
+pub fn check() -> Result<Mode> {
     if let Ok(publish) = publisher()
         && let Ok(filter) = written(controls(Recipe::PLAIN, 0.0, 0.0, false))
         && probe_filter(&filter)
     {
         PUBLISH.get_or_init(|| publish);
-        MODE.get_or_init(|| Mode::Ladspa);
-        return Ok(());
+        return Ok(Mode::Ladspa);
     }
     let eq = written_eq(Recipe::PLAIN);
     if probe_filter(&eq) {
-        MODE.get_or_init(|| Mode::LavfiEq);
-        return Ok(());
+        return Ok(Mode::Equalizer);
     }
     bail!("no LADSPA or lavfi equalizer in the ffmpeg of this mpv")
 }
@@ -581,6 +606,81 @@ mod tests {
         assert!(bare.contains("volume=-1.00dB"), "{bare}");
         assert!(!bare.contains("equalizer="));
         assert!(written_eq(recipe).contains("volume=-4.00dB"));
+    }
+
+    #[test]
+    fn an_equalizer_is_renewed_when_a_song_should_sound_otherwise() {
+        let mut tuning = Tuning::new(PathBuf::from("/nowhere/tuning"));
+        (tuning.is_on, tuning.mode) = (true, Some(Mode::Equalizer));
+        let song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
+        let even = even();
+        let began = tuning.filter(&song, &even, None).unwrap();
+        assert_eq!(tuning.renewed(&song, &even, Some(&began)), None, "nothing is new");
+        // It is heard while it plays.
+        let recipe = Recipe {
+            tone: [3.; CENTRES.len()],
+            ..Recipe::PLAIN
+        };
+        let entry = Entry::new(&song, even.key());
+        let heard = (entry, Some(recipe.to_numbers()));
+        tuning.known.songs.insert(song.path.clone(), heard);
+        // The same song may come next, with the new one already.
+        let next = tuning.filter(&song, &even, Some(&song)).unwrap();
+        let tuned = tuning.renewed(&song, &even, Some(&began)).unwrap();
+        assert!(tuned != began && tuned.contains("equalizer="), "{tuned}");
+        assert_eq!(tuning.renewed(&song, &even, Some(&next)), None, "it has it by now");
+        tuning.is_raw = true;
+        let raw = tuning.renewed(&song, &even, Some(&tuned)).unwrap();
+        assert!(!raw.contains("equalizer="));
+        tuning.mode = Some(Mode::Ladspa);
+        tuning.is_raw = false;
+        assert_eq!(
+            tuning.renewed(&song, &even, None),
+            None,
+            "that filter is sent its recipes"
+        );
+    }
+
+    #[test]
+    fn recipes_of_other_devices_fill_gaps_and_replace_nothing() {
+        let folder = Folder::new("mutty-import");
+        let mut tuning = Tuning::new(folder.join("kept"));
+        let (here, there) = (even(), Taste { bass: 3., ..even() });
+        let recipe = |level| {
+            let recipe = Recipe { level, ..Recipe::PLAIN };
+            recipe.to_numbers()
+        };
+        let [own, gap, other, stale] = ["own", "gap", "other", "stale"].map(|name| Path::new("/lib").join(name));
+        let entry = |taste: &Taste| Entry {
+            size: 1,
+            taste: taste.key(),
+        };
+        tuning.known.songs.insert(own.clone(), (entry(&here), Some(recipe(1.))));
+        let before = (entry(&here), Some(recipe(1.)));
+        tuning.known.songs.insert(stale.clone(), before);
+        let found = [
+            (stale.clone(), 2, here.key(), recipe(6.)),
+            (own.clone(), 1, there.key(), recipe(2.)),
+            (own.clone(), 1, here.key(), recipe(3.)),
+            (gap.clone(), 1, here.key(), recipe(4.)),
+            (other.clone(), 1, there.key(), recipe(5.)),
+        ];
+        let new = tuning.import(found, &here);
+        assert_eq!(new, HashSet::from([gap.clone(), stale.clone()]));
+        let level = |path: &Path, size| {
+            let song = Song {
+                size,
+                ..by_place(path, Path::new("/"))
+            };
+            tuning.recipe(&song, &here).map(|recipe| recipe.level)
+        };
+        assert_eq!(level(&own, 1), Some(1.));
+        assert_eq!(level(&gap, 1), Some(4.));
+        assert_eq!(level(&stale, 2), Some(6.), "the file is another");
+        assert_eq!(level(&other, 1), None, "it is of no use here");
+        let mut passed_on: Vec<_> = tuning.shared().into_iter().map(|(path, ..)| path).collect();
+        passed_on.sort();
+        assert_eq!(passed_on, [own, stale], "only what was found out here");
     }
 
     #[test]
