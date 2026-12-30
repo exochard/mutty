@@ -3,15 +3,18 @@
 //! contract as MPRIS.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 
 use crate::command::Step;
@@ -20,6 +23,8 @@ use crate::desktop::{Clock, Facts, Status, Wish};
 use crate::queue::Repeat;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// Longer than any command.
+const LONGEST: u64 = 1024;
 
 pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
@@ -40,17 +45,24 @@ struct State {
 /// or another running instance) is non-fatal and leaves playback unaffected.
 pub struct Server {
     path: PathBuf,
+    /// Tells our socket from one that another player has put in its place.
+    file: Option<(u64, u64)>,
+    /// The listening socket once more, to wake the thread that waits on it.
+    waker: UnixStream,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Server {
     pub fn start(ask: Arc<dyn Fn(Wish) + Send + Sync>) -> Option<Self> {
-        let path = socket_path();
+        Self::start_at(socket_path(), ask)
+    }
+
+    fn start_at(path: PathBuf, ask: Arc<dyn Fn(Wish) + Send + Sync>) -> Option<Self> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let _turn = turn(&path);
         if path.exists() {
             // Do not hijack a socket held by an already-running player.
             if UnixStream::connect(&path).is_ok() {
@@ -59,6 +71,7 @@ impl Server {
             let _ = fs::remove_file(&path);
         }
         let listener = UnixListener::bind(&path).ok()?;
+        let waker = UnixStream::from(OwnedFd::from(listener.try_clone().ok()?));
         let state = Arc::new(Mutex::new(State {
             facts: Facts::default(),
             clock: Clock::stopped(),
@@ -66,23 +79,30 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = state.clone();
         let stopped = stop.clone();
-        let thread = thread::Builder::new()
+        thread::Builder::new()
             .name("control".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(stream) = stream else { continue };
+                    let Ok(stream) = stream else {
+                        // Out of descriptors, for one, which asking again at
+                        // once would not mend.
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    };
+                    // Whoever asked has gone away. The next one may not have.
                     let _ = handle(stream, &shared, &*ask);
                 }
             })
             .ok()?;
         Some(Server {
+            file: inode(&path),
             path,
+            waker,
             state,
             stop,
-            thread: Some(thread),
         })
     }
 
@@ -95,20 +115,35 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Unblock `listener.incoming()` cleanly.
-        let _ = UnixStream::connect(&self.path);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // The path may be gone, or lead to another player by now. The thread is
+        // not waited for, since a client that says nothing could hold it.
+        let _ = self.waker.shutdown(Shutdown::Both);
+        let _turn = turn(&self.path);
+        if self.file.is_some() && inode(&self.path) == self.file {
+            // The next player also takes away one that is left behind.
+            let _ = fs::remove_file(&self.path);
         }
-        let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Players look at the socket and replace it one after the other, for as long
+/// as this is kept. Where there can be no lock, two at once are a rare matter.
+fn turn(path: &Path) -> Option<fs::File> {
+    let file = fs::File::create(path.with_extension("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+fn inode(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 fn handle(mut stream: UnixStream, state: &Mutex<State>, ask: &(dyn Fn(Wish) + Send + Sync)) -> Result<()> {
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let _ = stream.set_write_timeout(Some(TIMEOUT));
     let mut line = String::new();
-    BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+    BufReader::new(stream.try_clone()?.take(LONGEST)).read_line(&mut line)?;
     let cmd = line.trim();
     if cmd.is_empty() {
         return Ok(());
@@ -184,7 +219,7 @@ fn parse_wish(cmd: &str, facts: &Facts) -> Result<Wish> {
         "seek" => {
             let raw = arg.context("seek needs seconds, e.g. +10, -10, or 1:30")?;
             if raw.starts_with('+') || raw.starts_with('-') {
-                let delta: f64 = raw.parse().context("invalid relative seek")?;
+                let delta = number(raw).context("invalid relative seek")?;
                 Ok(Wish::SeekBy(delta))
             } else {
                 let secs = parse_clock(raw).context("invalid seek time")?;
@@ -196,9 +231,9 @@ fn parse_wish(cmd: &str, facts: &Facts) -> Result<Wish> {
             let raw = arg.context("volume needs 0..100 or +/-delta")?;
             let current = facts.volume * 100.0;
             let next = if raw.starts_with('+') || raw.starts_with('-') {
-                current + raw.parse::<f64>().context("invalid volume delta")?
+                current + number(raw).context("invalid volume delta")?
             } else {
-                raw.parse::<f64>().context("invalid volume level")?
+                number(raw).context("invalid volume level")?
             };
             Ok(Wish::Volume((next / 100.0).clamp(0.0, 1.0)))
         }
@@ -219,13 +254,19 @@ fn parse_wish(cmd: &str, facts: &Facts) -> Result<Wish> {
 }
 
 fn parse_clock(raw: &str) -> Result<f64> {
-    if let Some((min, sec)) = raw.split_once(':') {
-        let m: f64 = min.parse()?;
-        let s: f64 = sec.parse()?;
-        Ok(m * 60.0 + s)
-    } else {
-        Ok(raw.parse()?)
-    }
+    let secs = match raw.split_once(':') {
+        Some((min, sec)) => number(min)? * 60.0 + number(sec)?,
+        None => number(raw)?,
+    };
+    ensure!(secs.is_finite(), "{raw:?} is not a time");
+    Ok(secs)
+}
+
+/// Rust also reads `nan` and `inf` as numbers, and no volume or place is that.
+fn number(raw: &str) -> Result<f64> {
+    let number: f64 = raw.parse()?;
+    ensure!(number.is_finite(), "{raw:?} is not a number");
+    Ok(number)
 }
 
 /// Send one control command to a running `mutty` instance over its local socket.
@@ -252,9 +293,11 @@ fn send_to(path: &Path, cmd: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
 
     #[test]
     fn parses_control_commands() {
+        assert!(parse_clock("1e307:0").is_err());
         let facts = Facts {
             volume: 0.5,
             is_shuffled: false,
@@ -270,5 +313,48 @@ mod tests {
             Wish::Repeat(Repeat::One)
         ));
         assert!(matches!(parse_wish("tune", &facts).unwrap(), Wish::Tune));
+        for no_number in [
+            "volume nan",
+            "volume +nan",
+            "volume inf",
+            "seek +nan",
+            "seek -inf",
+            "seek 1:nan",
+        ] {
+            assert!(parse_wish(no_number, &facts).is_err(), "{no_number}");
+        }
+    }
+
+    #[test]
+    fn of_players_that_begin_at_once_one_gets_the_socket() {
+        let folder = Folder::new("mutty-control-race");
+        for _ in 0..20 {
+            let path = folder.join("sock");
+            // Left behind by one that was killed.
+            drop(UnixListener::bind(&path).unwrap());
+            let players: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = path.clone();
+                    thread::spawn(move || Server::start_at(path, Arc::new(|_| {})))
+                })
+                .collect();
+            let players: Vec<_> = players.into_iter().filter_map(|p| p.join().unwrap()).collect();
+            assert_eq!(players.len(), 1);
+            assert!(send_to(&path, "status").is_ok());
+        }
+    }
+
+    #[test]
+    fn a_player_takes_away_no_socket_but_its_own() {
+        let folder = Folder::new("mutty-control");
+        let path = folder.join("sock");
+        let start = || Server::start_at(path.clone(), Arc::new(|_| {})).unwrap();
+        let first = start();
+        fs::remove_file(&path).unwrap();
+        let second = start();
+        drop(first);
+        assert!(send_to(&path, "status").unwrap().contains("Stopped"));
+        drop(second);
+        assert!(!path.exists());
     }
 }
