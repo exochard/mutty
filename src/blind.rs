@@ -24,11 +24,10 @@ use crate::mpv::{Load, Mpv};
 use crate::tuning::Taste;
 use crate::tuning::passage::{Passage, Sound};
 
-/// Songs in a test, at the most. Each question is asked once of every song.
-const SONGS: usize = 5;
-/// Picks for one side beyond those for the other from which they are steady. Of
-/// five fair coins all fall on the same side once in sixteen.
-const STEADY: usize = 4;
+/// Songs in a test. Each question is asked once of every song, and only a version
+/// that was picked every time is steady. Four questions answered by eight fair
+/// coins each find something in 3 % of tests, by five in 23 %.
+const SONGS: usize = 8;
 /// What has just come up cannot have been answered yet.
 const GLANCE: Duration = Duration::from_millis(250);
 /// What the versions are away from the present setting.
@@ -61,12 +60,14 @@ impl Ear {
         self
     }
 
-    /// As far as each of them goes.
+    /// As far as each of them goes, and without what adding leaves behind: 1.4 - 0.4
+    /// is not 1, and recipes are kept for exact settings.
     pub fn within(self) -> Self {
+        let exact = |number: f64| (number * 1e6).round() / 1e6;
         Ear {
-            strength: self.strength.clamp(0.0, 2.0),
-            bass: self.bass.clamp(-9.0, 9.0),
-            treble: self.treble.clamp(-9.0, 9.0),
+            strength: exact(self.strength * 100.0).clamp(0.0, 200.0) / 100.0,
+            bass: exact(self.bass).clamp(-9.0, 9.0),
+            treble: exact(self.treble).clamp(-9.0, 9.0),
         }
     }
 }
@@ -89,6 +90,18 @@ impl Question {
             Question::Bass => "bass",
             Question::Treble => "treble",
         }
+    }
+
+    /// Those whose two versions differ. A tuning set to nothing is the song itself.
+    fn asked(taste: &Taste) -> Vec<Question> {
+        let Ear { strength, bass, treble } = taste.ear();
+        let is_plain = strength == 0.0
+            && bass == 0.0
+            && treble == 0.0
+            && (taste.headphones.is_none() || taste.headphones_strength == 0.0);
+        let mut all = Self::ALL.to_vec();
+        all.retain(|question| !(is_plain && *question == Question::Tuned));
+        all
     }
 
     /// The two versions, the lesser one first. `None` is the song as it is.
@@ -131,12 +144,7 @@ pub struct Picks([usize; 3]);
 
 impl Picks {
     fn steady(self) -> Option<usize> {
-        let [less, more, _] = self.0;
-        match () {
-            _ if less >= more + STEADY => Some(0),
-            _ if more >= less + STEADY => Some(1),
-            _ => None,
-        }
+        self.0[..2].iter().position(|picks| *picks >= SONGS)
     }
 }
 
@@ -154,13 +162,14 @@ pub struct Finding {
     pub question: Question,
     pub versions: [String; 2],
     pub picks: [usize; 3],
-    /// Which was picked steadily.
+    /// Which was picked steadily, where that changes something.
     pub steady: Option<usize>,
 }
 
 pub struct Blind {
     now: Ear,
     picks: [Picks; 4],
+    questions: Vec<Question>,
     rounds: Receiver<Result<Round, String>>,
     round: Option<Round>,
     asked: usize,
@@ -185,21 +194,24 @@ impl Blind {
         (output, volume): (&str, f64),
         tell: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        ensure!(songs.len() >= STEADY, "Open at least {STEADY} songs first");
-        let all = songs.len().min(SONGS) * Question::ALL.len();
+        ensure!(songs.len() >= SONGS, "Open at least {SONGS} songs first");
+        let questions = Question::asked(&taste);
+        let all = SONGS * questions.len();
         let now = taste.ear();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, rounds) = sync_channel(1);
         let player = Player::start(output, volume)?;
         let is_cancelled = cancelled.clone();
+        let asked = questions.clone();
         std::thread::Builder::new().name("blind".into()).spawn(move || {
-            prepare(&songs, (&taste, is_equalizer), &is_cancelled, &tx, &tell);
+            prepare(&songs, &asked, (&taste, is_equalizer), &is_cancelled, &tx, &tell);
             drop(tx);
             tell();
         })?;
         Ok(Blind {
             now,
             picks: Default::default(),
+            questions,
             rounds,
             round: None,
             asked: 0,
@@ -314,10 +326,10 @@ impl Blind {
                 question,
                 versions: question.versions(self.now).map(|version| question.told(version)),
                 picks: picks.0,
-                steady: picks.steady(),
+                steady: settled(self.now, &self.picks, question),
             }
         };
-        Question::ALL.map(finding).into()
+        self.questions.iter().copied().map(finding).collect()
     }
 
     /// Whether songs are to be tuned, and what of the tuning is to be set, where
@@ -333,8 +345,19 @@ impl Drop for Blind {
     }
 }
 
+/// The version that is to be taken over. Where songs are better left as they are,
+/// nothing is said about the tuning, and what is set already is no change.
+fn settled(now: Ear, picks: &[Picks; 4], question: Question) -> Option<usize> {
+    let version = picks[question as usize].steady()?;
+    let is_change = match question {
+        Question::Tuned => true,
+        _ => picks[Question::Tuned as usize].steady() != Some(0) && question.versions(now)[version] != Some(now),
+    };
+    is_change.then_some(version)
+}
+
 fn chosen(now: Ear, picks: &[Picks; 4]) -> (Option<bool>, Vec<(Knob, f64)>) {
-    let steady = |question: Question| picks[question as usize].steady();
+    let steady = |question: Question| settled(now, picks, question);
     let turned = Question::ALL.into_iter().filter_map(|question| {
         let ear = question.versions(now)[steady(question)?]?;
         match question {
@@ -350,6 +373,7 @@ fn chosen(now: Ear, picks: &[Picks; 4]) -> (Option<bool>, Vec<(Knob, f64)>) {
 /// Make the rounds one after the other, a little ahead of the listener.
 fn prepare(
     songs: &[Arc<Song>],
+    questions: &[Question],
     (taste, is_equalizer): (&Taste, bool),
     cancelled: &AtomicBool,
     tx: &SyncSender<Result<Round, String>>,
@@ -369,7 +393,7 @@ fn prepare(
                 continue;
             }
         };
-        let mut questions = Question::ALL;
+        let mut questions = questions.to_vec();
         shuffle(&mut questions);
         let mut is_any = false;
         for question in questions {
@@ -399,9 +423,10 @@ fn prepare(
         }
         count += usize::from(is_any);
     }
-    if let Some(why) = why.filter(|_| count == 0) {
+    // With fewer nothing can be steady, whatever was picked.
+    if let Some(why) = why.filter(|_| count < SONGS) {
         // Nobody may be waiting for it any more.
-        let _ = tx.send(Err(why));
+        let _ = tx.send(Err(format!("{count} of {SONGS} songs could be used, {why}")));
     }
 }
 
@@ -565,14 +590,15 @@ mod tests {
 
     #[test]
     fn only_steady_picks_change_something() {
-        let picks = |all: [[usize; 2]; 4]| all.map(|[less, more]| Picks([less, more, 1]));
+        let picks =
+            |all: [[usize; 2]; 4]| all.map(|[less, more]| Picks([less, more, SONGS.saturating_sub(less + more)]));
         assert_eq!(
-            chosen(NOW, &picks([[1, 4], [4, 1], [2, 3], [0, 0]])),
+            chosen(NOW, &picks([[1, 7], [7, 1], [7, 0], [0, 0]])),
             (None, vec![]),
-            "four of five may be chance"
+            "seven of eight may be chance"
         );
         assert_eq!(
-            chosen(NOW, &picks([[0, 5], [5, 0], [0, 4], [0, 5]])),
+            chosen(NOW, &picks([[0, 8], [8, 0], [0, 8], [0, 8]])),
             (
                 Some(true),
                 vec![(Knob::Strength, 0.6), (Knob::Bass, 2.0), (Knob::Treble, 9.0)]
@@ -580,9 +606,87 @@ mod tests {
             "each as it was heard"
         );
         assert_eq!(
-            chosen(NOW, &picks([[5, 0], [0; 2], [0; 2], [0; 2]])),
+            chosen(NOW, &picks([[8, 0], [0; 2], [0; 2], [0; 2]])),
             (Some(false), vec![])
         );
+    }
+
+    #[test]
+    fn guessing_seldom_finds_anything() {
+        // All ways in which a coin can answer one question of every song.
+        let ways = 1usize << SONGS;
+        let steady = (0..ways)
+            .filter(|way| {
+                let more = way.count_ones() as usize;
+                Picks([SONGS - more, more, 0]).steady().is_some()
+            })
+            .count();
+        let none = (1.0 - steady as f64 / ways as f64).powi(Question::ALL.len() as i32);
+        assert!(none >= 0.95, "{:.1} % find something", 100.0 * (1.0 - none));
+    }
+
+    #[test]
+    fn no_difference_speaks_against_a_steady_pick() {
+        assert_eq!(Picks([0, SONGS, 0]).steady(), Some(1));
+        assert_eq!(Picks([0, SONGS - 1, 1]).steady(), None);
+    }
+
+    #[test]
+    fn raw_leaves_the_tuning_as_it_was_set() {
+        let all = Picks([0, SONGS, 0]);
+        let raw = Picks([SONGS, 0, 0]);
+        assert_eq!(chosen(NOW, &[raw, all, all, all]), (Some(false), vec![]));
+    }
+
+    #[test]
+    fn what_is_set_already_is_no_finding() {
+        let most = Ear { treble: 9.0, ..NOW };
+        let all = Picks([0, SONGS, 0]);
+        assert_eq!(
+            chosen(most, &[Picks::default(), Picks::default(), Picks::default(), all]),
+            (None, vec![])
+        );
+    }
+
+    #[test]
+    fn there_and_back_is_the_same_setting() {
+        // Recipes are kept for the exact numbers of the settings.
+        for (question, all, get) in [
+            (Question::Strength, 0..=2000, (|ear| ear.strength) as fn(Ear) -> f64),
+            (Question::Bass, -90..=90, |ear| ear.bass),
+            (Question::Treble, -90..=90, |ear| ear.treble),
+        ] {
+            for step in all {
+                let tenth = f64::from(step) / 10.0;
+                let now = match question {
+                    Question::Strength => NOW.turned(Knob::Strength, tenth / 100.0),
+                    Question::Bass => NOW.turned(Knob::Bass, tenth),
+                    _ => NOW.turned(Knob::Treble, tenth),
+                };
+                assert_eq!(now.within(), now, "a setting from the file is left alone");
+                let [less, more] = question.versions(now).map(Option::unwrap);
+                for (there, back) in [(less, 1), (more, 0)] {
+                    let step = if question == Question::Strength { STRENGTH } else { TONE };
+                    let is_at_an_end = (get(there) - get(now)).abs() < step - 1e-9;
+                    if !is_at_an_end {
+                        assert_eq!(question.versions(there)[back], Some(now), "{question:?} {tenth}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tuning_set_to_nothing_is_not_compared_with_the_song() {
+        let taste = |strength| Taste {
+            strength,
+            bass: 0.0,
+            treble: 0.0,
+            headphones: None,
+            headphones_strength: 0.85,
+        };
+        assert_eq!(Question::asked(&taste(1.0)), Question::ALL);
+        assert_eq!(Question::asked(&taste(0.0)), Question::ALL[1..]);
     }
 
     #[test]

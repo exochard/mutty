@@ -569,7 +569,7 @@ fn a_song_is_tuned_and_compared_with_itself() {
 fn a_blind_test_changes_nothing_without_steady_picks_and_gives_the_song_back() {
     let home = home("by-ear");
     settings(&home, "");
-    let songs: Vec<PathBuf> = ["a", "b", "c", "d"]
+    let songs: Vec<PathBuf> = ["a", "b", "c", "d", "e", "f", "g", "h"]
         .map(|name| home.join(name).with_extension("opus"))
         .into();
     for song in &songs {
@@ -580,7 +580,7 @@ fn a_blind_test_changes_nothing_without_steady_picks_and_gives_the_song_back() {
     let mut t = Term::run(home, command);
     t.see("0:01 / 1:00");
     t.keys(":blind\r");
-    t.see("1 of 16");
+    t.see("1 of 32");
     t.see("No difference");
     let shown = t.text().to_lowercase();
     for name in ["raw", "tuned", "strength", "bass", "treble"] {
@@ -589,14 +589,14 @@ fn a_blind_test_changes_nothing_without_steady_picks_and_gives_the_song_back() {
     std::thread::sleep(Duration::from_millis(300));
     // One key that is held down is one answer.
     t.keys("\r\r\r");
-    t.see("2 of 16");
+    t.see("2 of 32");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(t.text().contains("2 of 16"));
+    assert!(t.text().contains("2 of 32"));
     t.keys("l ");
-    t.see("3 of 16");
+    t.see("3 of 32");
     t.keys("\x1b");
     t.see("Nothing changes");
-    t.see("2 of 16 answered");
+    t.see("2 of 32 answered");
     assert!(!t.text().contains("Use it"));
     t.keys("\x1b");
     // It goes on from where it was.
@@ -604,10 +604,32 @@ fn a_blind_test_changes_nothing_without_steady_picks_and_gives_the_song_back() {
 }
 
 #[test]
+fn a_blind_test_says_when_too_few_songs_can_be_heard() {
+    let home = home("too-few");
+    settings(&home, "");
+    let mut command = Command::new(BIN);
+    command.arg(music().join("4.opus"));
+    for name in ["b", "c", "d", "e", "f", "g", "h"] {
+        let broken = home.join(name).with_extension("mp3");
+        fs::write(&broken, "this is no music").unwrap();
+        command.arg(broken);
+    }
+    let mut t = Term::run(home, command);
+    t.see("0:01 / 1:00");
+    t.keys(":blind\r");
+    for at in 1..=4 {
+        t.see(&format!("{at} of 32"));
+        std::thread::sleep(Duration::from_millis(300));
+        t.keys(" ");
+    }
+    t.see("1 of 8 songs could be used");
+}
+
+#[test]
 fn a_blind_test_is_done_with_a_finger() {
     let home = home("by-finger");
     settings(&home, "touch = \"on\"\n[tuning]\non = true");
-    let songs: Vec<PathBuf> = ["a", "b", "c", "d"]
+    let songs: Vec<PathBuf> = ["a", "b", "c", "d", "e", "f", "g", "h"]
         .map(|name| home.join(name).with_extension("opus"))
         .into();
     for song in &songs {
@@ -628,7 +650,7 @@ fn a_blind_test_is_done_with_a_finger() {
     t.see("Blind test");
     let entry = t.find("Blind test");
     t.click(entry);
-    t.see("1 of 16");
+    t.see("1 of 32");
     std::thread::sleep(Duration::from_millis(300));
     // A button is as high as a finger: the row above its name is part of it.
     let above = |(x, y): (u16, u16)| (x, y - 1);
@@ -645,7 +667,7 @@ fn a_blind_test_is_done_with_a_finger() {
     t.until("a row of answers", is_row);
     let low = t.find("This one");
     t.click(low);
-    t.see("2 of 16");
+    t.see("2 of 32");
     std::thread::sleep(Duration::from_millis(300));
     t.resize(48, 48);
     t.until("the buttons", |text| {
@@ -653,7 +675,7 @@ fn a_blind_test_is_done_with_a_finger() {
     });
     let pick = above(t.find("This one"));
     t.click(pick);
-    t.see("3 of 16");
+    t.see("3 of 32");
     let end = above(t.find("End"));
     t.click(end);
     t.see("Nothing changes");
@@ -671,7 +693,9 @@ fn a_blind_test_is_done_with_a_finger() {
 
 #[test]
 fn a_blind_test_takes_over_what_is_picked_by_ear() {
-    let songs = ["1.flac", "2.flac", "3.flac", "4.flac", "5.flac"];
+    let songs = [
+        "1.flac", "2.flac", "3.flac", "4.flac", "5.flac", "6.flac", "7.flac", "8.flac",
+    ];
     let (mut t, sound) = tones("ear-picks", &songs, 20, "[tuning]\non = false", "");
     t.keys(":blind\r");
     // How much bass the version has that sounds now.
@@ -702,8 +726,8 @@ fn a_blind_test_takes_over_what_is_picked_by_ear() {
             }
         }
     };
-    for at in 1..=20 {
-        t.see(&format!("{at} of 20"));
+    for at in 1..=32 {
+        t.see(&format!("{at} of 32"));
         std::thread::sleep(Duration::from_millis(250));
         let a = bass();
         t.keys("l");
@@ -714,7 +738,7 @@ fn a_blind_test_takes_over_what_is_picked_by_ear() {
             _ => " ",
         });
     }
-    let shown = t.see("20 of 20 answered").to_lowercase();
+    let shown = t.see("32 of 32 answered").to_lowercase();
     assert!(shown.contains("bass +2 db"), "{shown}");
     std::thread::sleep(Duration::from_millis(300));
     t.keys("\r");
