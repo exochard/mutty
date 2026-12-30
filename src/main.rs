@@ -93,6 +93,15 @@ struct Args {
     compare: Option<String>,
 }
 
+/// The number, and the commit when `make` built it.
+fn version() -> String {
+    let number = env!("CARGO_PKG_VERSION");
+    match option_env!("MUTTY_BUILD").filter(|build| !build.is_empty()) {
+        Some(build) => format!("mutty {number} ({build})"),
+        None => format!("mutty {number}"),
+    }
+}
+
 fn main() -> Result<()> {
     return_memory();
     let Some(args) = parse_args()? else { return Ok(()) };
@@ -147,7 +156,7 @@ fn parse_args() -> Result<Option<Args>> {
     while let Some(arg) = parser.next()? {
         match arg {
             Short('h') | Long("help") => tell(HELP)?,
-            Short('V') | Long("version") => tell(concat!("mutty ", env!("CARGO_PKG_VERSION")))?,
+            Short('V') | Long("version") => tell(&version())?,
             Long("themes") => tell(&config::theme_names().join("\n"))?,
             Long("settings") => tell(config::DEFAULT.trim_end())?,
             Long("compare") => {
