@@ -633,7 +633,8 @@ fn rename_fallback(parent: impl std::os::fd::AsFd + Copy, from: &Path, to: &Path
             let _ = unlinkat(parent, from, AtFlags::empty());
             return Ok(());
         }
-        Err(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {}
+        // Android refuses every link with ACCESS.
+        Err(Errno::PERM | Errno::ACCESS | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {}
         Err(error) => return Err(error.into()),
     }
     // Directories and disks without hard links cannot offer atomic exclusion here.
@@ -927,6 +928,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "android", ignore = "Android allows no second name")]
     fn a_batch_detects_an_open_writer_through_a_second_name() {
         let folder = Folder::new("mutty-batch-alias");
         let [first, second, alias] = ["first.flac", "second.flac", "alias.flac"].map(|name| folder.join(name));

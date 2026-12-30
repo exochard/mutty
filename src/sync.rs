@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
-use crate::library::{pack, unpack, write_whole};
+use crate::library::{lock, pack, unpack, write_whole};
 use crate::listening::{Listening, Others};
 use crate::tuning::{Shared, TasteKey, VERSION as TUNING_VERSION};
 
@@ -137,24 +137,19 @@ struct Share {
     recipes_file: PathBuf,
     recipes: BTreeMap<String, Found>,
     /// Two players of this device write one after the other.
-    lock: fs::File,
+    lock: PathBuf,
 }
 
 impl Share {
     fn open(dir: PathBuf, folders: Vec<PathBuf>, device: &str, state: &Path) -> Result<Share> {
         fs::create_dir_all(state)?;
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(state.join("sync.lock"))?;
         Ok(Share {
             history_file: dir.join(format!("history-{device}.json")),
             recipes_file: dir.join(format!("tuning-{device}.bin")),
             dir,
             folders,
             recipes: BTreeMap::new(),
-            lock,
+            lock: state.join("sync.lock"),
         })
     }
 
@@ -259,8 +254,8 @@ impl Share {
 
     /// Publish the history as it is kept by now, by whichever player.
     fn save_history(&self, load: &impl Fn() -> Result<Listening>) -> Result<()> {
-        self.lock.lock()?;
-        let saved = load().and_then(|own| {
+        let _turn = lock(&self.lock)?;
+        load().and_then(|own| {
             let favorites = own.own_choices();
             let favorites = favorites.filter_map(|(path, is, when)| Some((self.relative(path)?, is, when)));
             let mut favorites: Vec<_> = favorites.collect();
@@ -279,9 +274,7 @@ impl Share {
                     .collect(),
             };
             publish(&self.history_file, &serde_json::to_vec(&history)?)
-        });
-        self.lock.unlock()?;
-        saved
+        })
     }
 
     fn save_recipes(&self) -> Result<()> {

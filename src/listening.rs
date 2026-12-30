@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
-use crate::library::{pack, raw_path, write_whole};
+use crate::library::{lock, pack, raw_path, write_whole};
 use crate::sync::new_name;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -160,12 +160,7 @@ impl Listening {
     fn change_at<T>(&mut self, path: &Path, update: impl FnOnce(&mut Self) -> T) -> Result<T> {
         let change = || -> Result<T> {
             fs::create_dir_all(path.parent().context("Missing state folder")?)?;
-            let lock = fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path.with_extension("lock"))?;
-            lock.lock().context("Cannot lock listening history")?;
+            let _turn = lock(&path.with_extension("lock")).context("Cannot lock listening history")?;
             let mut latest = Self::read(path)?;
             // An older mutty reads only the first form, and may be used again.
             let is_untimed = |bytes: Vec<u8>| postcard::take_from_bytes::<u32>(&bytes).is_ok_and(|(v, _)| v == UNTIMED);
@@ -323,8 +318,7 @@ mod tests {
         let (started, ready) = std::sync::mpsc::channel();
         // Both have ended before the folder goes, also when one of them fails.
         let updated = std::thread::scope(|scope| {
-            let lock = fs::File::create(path.with_extension("lock")).unwrap();
-            lock.lock().unwrap();
+            let turn = lock(&path.with_extension("lock")).unwrap();
             let player = scope.spawn(|| {
                 started.send(()).unwrap();
                 Listening::default().change_at(&path, |data| {
@@ -339,7 +333,7 @@ mod tests {
             write_whole(&path, &pack(VERSION, &first).unwrap()).unwrap();
             // Give the second player an opportunity to attempt the held lock.
             std::thread::sleep(std::time::Duration::from_millis(30));
-            drop(lock);
+            drop(turn);
             player.join().unwrap()
         });
         let data = Listening::read(&path).unwrap();

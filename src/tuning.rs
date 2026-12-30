@@ -684,6 +684,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "android", ignore = "the ffmpeg of Termux has no LADSPA")]
     fn mpv_plays_what_the_chain_makes() {
         let folder = Folder::new("mutty-tuning");
         let [song, out] = ["song.flac", "out"].map(|name| folder.join(name));
@@ -710,7 +711,13 @@ mod tests {
             &[("af", &written(controls(recipe, 1.0, 0.0, false)).unwrap())],
         )
         .unwrap();
-        while !matches!(core.wait_event(-1.0), Event::EndFile(_, EndReason::Eof)) {}
+        loop {
+            match core.wait_event(-1.0) {
+                Event::EndFile(_, EndReason::Eof) => break,
+                Event::EndFile(..) => panic!("mpv does not play it"),
+                _ => {}
+            }
+        }
         drop(core);
         let mut plain = Vec::new();
         listen(&song, RATE, &AtomicBool::new(false), |samples| {

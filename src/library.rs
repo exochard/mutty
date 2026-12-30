@@ -693,6 +693,19 @@ pub fn pack(version: u32, what: &(impl Serialize + ?Sized)) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Wait until no other player has this file locked. It stays locked for as long
+/// as what is returned is kept. Rust's own lock is refused on Android by the
+/// version that Termux has.
+pub fn lock(path: &Path) -> io::Result<fs::File> {
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+    Ok(file)
+}
+
 /// Write beside the file and rename, so a crash leaves the old one.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);

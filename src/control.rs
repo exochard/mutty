@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::command::Step;
 use crate::config;
 use crate::desktop::{Clock, Facts, Status, Wish};
+use crate::library::lock;
 use crate::queue::Repeat;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -129,9 +130,7 @@ impl Drop for Server {
 /// Players look at the socket and replace it one after the other, for as long
 /// as this is kept. Where there can be no lock, two at once are a rare matter.
 fn turn(path: &Path) -> Option<fs::File> {
-    let file = fs::File::create(path.with_extension("lock")).ok()?;
-    file.lock().ok()?;
-    Some(file)
+    lock(&path.with_extension("lock")).ok()
 }
 
 fn inode(path: &Path) -> Option<(u64, u64)> {

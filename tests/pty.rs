@@ -218,13 +218,33 @@ impl Term {
 
     /// Quit, and start once more with what was kept.
     #[track_caller]
-    fn again(mut self, args: &[&Path]) -> Term {
+    fn again(self, args: &[&Path]) -> Term {
+        self.again_after(args, || {})
+    }
+
+    /// With something done while no player runs.
+    fn again_after(mut self, args: &[&Path], change: impl FnOnce()) -> Term {
         // One that has ended already no longer hears it.
         let _ = self.keyboard.write_all(b"q");
         self.ended();
+        change();
         let mut command = Command::new(BIN);
         command.args(args);
         Term::run(self.home.clone(), command)
+    }
+
+    /// Wait until a folder has been read whole. Its first songs show before that,
+    /// and what is known of it is written last.
+    #[track_caller]
+    fn has_read(&self, folder: &Path) {
+        let mut name = folder.strip_prefix("/").unwrap().as_os_str().to_owned();
+        name.push(".songs");
+        let kept = self.home.join("cache/mutty").join(name);
+        let start = Instant::now();
+        while !kept.exists() {
+            assert!(start.elapsed() < LIMIT, "waited for {}", kept.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// What the screen says. The lines around it say nothing.
@@ -923,6 +943,7 @@ fn an_output_that_does_not_work_is_not_the_songs_fault() {
     let text = format!("folders = [{:?}]\n{TITLE}[audio]\noutput = \"nonsense\"\n", music());
     fs::write(home.join("config/mutty/config.toml"), text).unwrap();
     let mut t = Term::run(home, Command::new(BIN));
+    t.has_read(music());
     t.see("Orchard");
     t.keys("g\r");
     t.see("audio.output: \"nonsense\" does not work");
@@ -2217,14 +2238,16 @@ fn away(test: &str, stays_empty: bool) {
     let text = format!("folders = [{disk:?}]\n{TITLE}[audio]\noutput = \"null\"\n");
     fs::write(home.join("config/mutty/config.toml"), text).unwrap();
     let mut t = Term::run(home, Command::new(BIN));
+    t.has_read(&disk);
     t.see("Lantern");
     t.keys("G\rga:seek 30\r");
     t.see("3/4  0:3");
-    fs::rename(&disk, &away).unwrap();
-    if stays_empty {
-        fs::create_dir(&disk).unwrap();
-    }
-    let mut t = t.again(&[]);
+    let mut t = t.again_after(&[], || {
+        fs::rename(&disk, &away).unwrap();
+        if stays_empty {
+            fs::create_dir(&disk).unwrap();
+        }
+    });
     if !stays_empty {
         t.see("No such file or directory");
     }
@@ -2259,14 +2282,16 @@ fn a_run_of_songs_that_fail_ends_where_it_began() {
     let mut command = Command::new(BIN);
     command.arg(&folder);
     let mut t = Term::run(home, command);
+    t.has_read(&folder);
     t.see("Lantern");
     // The long one first, with the two others after it.
     t.keys("G\rgaa:seek 30\r");
     t.see("3/5  0:3");
-    for name in ["2.flac", "3.m4a", "4.opus"] {
-        fs::write(folder.join(name), "no longer music").unwrap();
-    }
-    let mut t = t.again(&[&folder]);
+    let mut t = t.again_after(&[&folder], || {
+        for name in ["2.flac", "3.m4a", "4.opus"] {
+            fs::write(folder.join(name), "no longer music").unwrap();
+        }
+    });
     t.see("paused  3/5  0:3");
     t.keys(" ");
     t.see("Orchard does not play");
