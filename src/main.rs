@@ -3,6 +3,7 @@
 mod analysis;
 mod app;
 mod art;
+mod blind;
 mod browser;
 mod cache;
 mod command;
@@ -403,6 +404,7 @@ fn show(app: &mut App, mut screen: ui::Screen, session: &term::Session, rx: &Rec
             }
         }
         app.expire_message();
+        app.tend_blind();
     }
 }
 

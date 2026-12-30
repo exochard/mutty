@@ -15,8 +15,9 @@ use ratatui::layout::{Position, Rect, Size};
 
 use crate::analysis::Analysis;
 use crate::art::{Art, Arts, Store};
+use crate::blind::{self, Blind, Ear};
 use crate::browser::{self, Browser, Place, PlaceRow};
-use crate::command::{Command, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume};
+use crate::command::{Command, Knob, PaneMove, Scope, Seek, Side, Spec, Step, ViewChoice, Volume};
 use crate::config::{self, ReplayGain, Settings, Source};
 use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::disk::Disk;
@@ -35,7 +36,7 @@ use crate::phone::{MediaKey, Phone, PhoneEvent};
 use crate::playlist::{Edit, Playlist};
 use crate::prompt::{self, Choice};
 use crate::queue::{Coming, Queue};
-use crate::resume::{Chosen, Keeper, Saved, Stand};
+use crate::resume::{Chosen, Keeper, Saved, Stand, Turned};
 use crate::sync::{Heard, Sync};
 use crate::text::clean;
 use crate::tuning::{self, Recipe, Tuning};
@@ -57,6 +58,8 @@ pub enum Msg {
     Cover(PathBuf, Art),
     /// A song has been heard, and has its recipe.
     Heard,
+    /// A question of the blind test is ready.
+    Blind,
     /// The head and tail of a song have been measured for gapless joining.
     Edge,
     /// Official track lengths for an album have been checked.
@@ -176,6 +179,18 @@ pub enum Hit {
     Lyric(u32),
     /// The wired Android phone row in Places.
     Phone,
+    /// A part of the blind test.
+    Blind(BlindPart),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlindPart {
+    /// A or B.
+    Side(usize),
+    /// The one that sounds, or all that was found out.
+    Pick,
+    Neither,
+    End,
 }
 
 impl Hit {
@@ -196,6 +211,7 @@ impl Hit {
                 | Hit::Timeline
                 | Hit::Lyric(_)
                 | Hit::Phone
+                | Hit::Blind(_)
         )
     }
 }
@@ -375,6 +391,7 @@ pub struct App {
     pub menu: Option<Menu>,
     /// The names of songs while they are edited.
     pub form: Option<Form>,
+    pub blind: Option<Blind>,
     pub playback: Playback,
     /// Keeps where things stand, unless files were opened for once.
     keeper: Option<Keeper>,
@@ -388,6 +405,7 @@ pub struct App {
     /// A theme chosen with `:theme` (or remembered), apart from `--theme`.
     chosen_theme: Option<String>,
     chosen_headphones: Option<Chosen<String>>,
+    turned: Turned,
     pub tuning: Tuning,
     edges: Edges,
     verdicts: HashMap<PathBuf, Verdict>,
@@ -541,6 +559,7 @@ impl App {
             marked: Vec::new(),
             menu: None,
             form: None,
+            blind: None,
             playback: Playback::default(),
             keeper: None,
             desktop: None,
@@ -550,6 +569,7 @@ impl App {
             muted: false,
             chosen_theme: None,
             chosen_headphones: None,
+            turned: Turned::default(),
             tuning: Tuning::new(cache_folder().join("tuning")),
             edges: Edges::new(cache_folder().join("edges")),
             verdicts: HashMap::new(),
@@ -661,7 +681,7 @@ impl App {
         }
         self.browser
             .resume(saved.browsing, stand.song.clone(), self.awaited_place.as_deref());
-        self.apply_choices(stand, saved.headphones);
+        self.apply_choices(stand, saved.headphones, saved.turned);
     }
 
     /// Take over the volume and switches from the last time, without touching
@@ -669,14 +689,16 @@ impl App {
     pub fn resume_choices(&mut self) {
         if self.settings.resume {
             let saved = Keeper::new().choices();
-            self.apply_choices(saved.stand, saved.headphones);
+            self.apply_choices(saved.stand, saved.headphones, saved.turned);
         }
     }
 
-    fn apply_choices(&mut self, stand: Stand, headphones: Option<Chosen<String>>) {
+    fn apply_choices(&mut self, stand: Stand, headphones: Option<Chosen<String>>, turned: Turned) {
         if let Some(name) = headphones.and_then(|c| c.apply(&self.settings.tuning.headphones)) {
             self.set_headphones(&name);
         }
+        let ear = turned.apply(self.settings.tuning.taste().ear());
+        self.set_ear(ear);
         if let Some(volume) = stand
             .volume
             .and_then(|c| c.apply(&self.settings.audio.volume))
@@ -749,6 +771,7 @@ impl App {
         Saved {
             stand,
             headphones: self.chosen_headphones.clone(),
+            turned: self.turned.clone(),
             browsing: self.browser.positions(),
             queue_at: self.queue_at,
             lyric_row: self.queue.current().and(self.lyric_row),
@@ -995,7 +1018,18 @@ impl App {
                     return Next::Quit;
                 }
             }
-            Msg::Desktop(wish) => return self.wished(wish),
+            // Two players at once would be no test.
+            Msg::Desktop(wish) if self.blind.is_some() && !matches!(wish, Wish::Quit | Wish::Volume(_)) => {}
+            Msg::Desktop(wish) => {
+                let next = self.wished(wish);
+                self.level_blind();
+                return next;
+            }
+            Msg::Blind => {
+                if let Some(blind) = &mut self.blind {
+                    blind.go_on();
+                }
+            }
             // Every message brings a new drawing.
             Msg::Ready => {}
             Msg::Cover(song, art) => drop(self.arts.found.insert(song, art)),
@@ -1061,6 +1095,10 @@ impl App {
                 self.chosen_headphones = None;
             }
         }
+        let file = self.settings.tuning.taste().ear();
+        let ear = self.turned.apply(file);
+        self.turned = Turned::new(file, ear);
+        self.settings.tuning.set_ear(ear);
         let (is_on, taste) = (self.settings.tuning.on, self.settings.tuning.taste());
         if is_on != before.tuning.on && is_on != self.tuning.is_on {
             self.set_tuning(is_on);
@@ -1688,6 +1726,160 @@ impl App {
         self.settings.tuning.set_headphones(name.to_string(), profile);
         self.refresh_tuning();
         self.say(format!("Headphones: {}", if name.is_empty() { "off" } else { name }));
+    }
+
+    fn set_ear(&mut self, ear: Ear) {
+        let (now, ear) = (self.settings.tuning.taste().ear(), ear.within());
+        if now == ear {
+            return;
+        }
+        self.turned = Turned::new(self.turned.file(now), ear);
+        self.settings.tuning.set_ear(ear);
+        self.refresh_tuning();
+    }
+
+    fn turn(&mut self, knob: Knob, to: f64) {
+        let told = match knob {
+            Knob::Strength => format!("Strength: {to}%"),
+            Knob::Bass => format!("Bass: {to:+} dB"),
+            Knob::Treble => format!("Treble: {to:+} dB"),
+        };
+        let to = if knob == Knob::Strength { to / 100.0 } else { to };
+        self.set_ear(self.settings.tuning.taste().ear().turned(knob, to));
+        self.say(told);
+    }
+
+    // ── Blind test ─────────────────────────────────────────────────────────
+
+    /// Start it with songs from the queue, then from the open list.
+    fn start_blind(&mut self) {
+        if self.phone.is_live() || self.phone.connecting() {
+            return self.say("Stop the phone's audio first");
+        }
+        if self.muted || self.volume < 1.0 {
+            return self.say("Turn the sound on first");
+        }
+        let mut seen = HashSet::new();
+        let queued = (0..self.queue.len()).filter_map(|at| self.queue.song(at));
+        let mut some = |songs: Vec<&Arc<Song>>| {
+            let mut songs: Vec<_> = songs
+                .into_iter()
+                .filter(|song| !song.on_phone() && seen.insert(song.path.clone()))
+                .cloned()
+                .collect();
+            blind::shuffle(&mut songs);
+            songs
+        };
+        let mut songs = some(queued.collect());
+        songs.extend(some(self.browser.songs().collect()));
+        let tx = self.tx.clone();
+        // Without a main loop there is nobody to tell.
+        let tell = move || drop(tx.send(Msg::Blind));
+        let taste = self.settings.tuning.taste();
+        match Blind::start(songs, taste, (&self.settings.audio.output, self.volume), tell) {
+            Ok(mut blind) => {
+                blind.was_playing = self.playback.is_playing() && !self.playback.paused;
+                if blind.was_playing {
+                    self.hold(true);
+                }
+                (self.help, self.menu, self.typing) = (None, None, None);
+                self.blind = Some(blind);
+            }
+            Err(why) => self.complain(format!("No blind test: {why:#}")),
+        }
+    }
+
+    fn close_blind(&mut self) {
+        if self.blind.take().is_some_and(|blind| blind.was_playing) {
+            self.hold(false);
+        }
+    }
+
+    /// End it where nothing of it can be heard, with what was picked by then.
+    pub fn tend_blind(&mut self) {
+        let Some(blind) = &mut self.blind else { return };
+        if let Some(why) = blind.failed.take() {
+            self.close_blind();
+            self.complain(format!("No blind test: {why}"));
+        } else if blind.is_silent() {
+            match blind.count().0 > 1 {
+                true => blind.end(),
+                false => self.close_blind(),
+            }
+            self.complain("The audio output does not work");
+        }
+    }
+
+    fn take_over_blind(&mut self) {
+        let Some((is_on, turned)) = self.blind.as_ref().map(Blind::chosen) else {
+            return;
+        };
+        self.close_blind();
+        let ear = turned
+            .iter()
+            .fold(self.settings.tuning.taste().ear(), |ear, (knob, to)| {
+                ear.turned(*knob, *to)
+            });
+        self.set_ear(ear);
+        if is_on.is_some_and(|is_on| !self.set_tuning(is_on)) {
+            // It has said why.
+            return;
+        }
+        if is_on == Some(true) && self.tuning.is_raw {
+            self.compare();
+        }
+        match (is_on, turned.is_empty()) {
+            (Some(false), _) => self.say("Songs play as they are"),
+            (None, true) => {}
+            _ if self.tuning.is_on => self.say("Tuned as you picked"),
+            _ => self.say("Kept for when songs are tuned"),
+        }
+    }
+
+    /// What its keys do, and the places on the screen that stand for them.
+    fn in_blind(&mut self, part: BlindPart) {
+        let Some(blind) = &mut self.blind else { return };
+        match part {
+            BlindPart::Side(side) => blind.hear(side),
+            // A key pressed for what was there a moment ago is not an answer.
+            BlindPart::Pick | BlindPart::Neither if !blind.is_settled() => {}
+            BlindPart::Pick if blind.is_over => self.take_over_blind(),
+            BlindPart::Pick => blind.answer(true),
+            BlindPart::Neither => blind.answer(false),
+            BlindPart::End if blind.is_over || blind.count().0 <= 1 => self.close_blind(),
+            BlindPart::End => blind.end(),
+        }
+    }
+
+    fn blind_key(&mut self, key: KeyEvent) -> Next {
+        if key.kind == KeyEventKind::Repeat {
+            return Next::Go;
+        }
+        let is_control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if is_control => self.close_blind(),
+            KeyCode::Char('h' | 'a') | KeyCode::Left => self.in_blind(BlindPart::Side(0)),
+            KeyCode::Char('l' | 'b') | KeyCode::Right => self.in_blind(BlindPart::Side(1)),
+            KeyCode::Enter => self.in_blind(BlindPart::Pick),
+            KeyCode::Char(' ') => self.in_blind(BlindPart::Neither),
+            KeyCode::Esc => self.in_blind(BlindPart::End),
+            _ => {
+                let command = self.keys().command(key).cloned();
+                if let Some(command @ (Command::Volume(_) | Command::Mute | Command::Suspend)) = command {
+                    let next = self.run(&command);
+                    self.level_blind();
+                    return next;
+                }
+            }
+        }
+        Next::Go
+    }
+
+    /// Let it be as loud as the songs are.
+    fn level_blind(&mut self) {
+        let volume = if self.muted { 0.0 } else { self.volume };
+        let set = self.blind.as_ref().map_or(Ok(()), |blind| blind.level(volume));
+        self.check(set);
     }
 
     fn refresh_tuning(&mut self) {
@@ -3725,6 +3917,9 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> Next {
+        if self.blind.is_some() {
+            return self.blind_key(key);
+        }
         let command = self.keys().command(key).cloned();
         if self.menu.is_some() {
             self.catch_up();
@@ -3993,6 +4188,12 @@ impl App {
     fn mouse(&mut self, mouse: MouseEvent) -> Next {
         let at = Position::new(mouse.column, mouse.row);
         let hit = self.hits.iter().find(|(r, _)| r.contains(at)).copied();
+        if self.blind.is_some() {
+            if let (MouseEventKind::Down(MouseButton::Left), Some((_, Hit::Blind(part)))) = (mouse.kind, hit) {
+                self.in_blind(part);
+            }
+            return Next::Go;
+        }
         if let Some(menu) = &mut self.menu {
             match mouse.kind {
                 MouseEventKind::Down(_) => {
@@ -4252,7 +4453,8 @@ impl App {
             | Hit::Title
             | Hit::Timeline
             | Hit::Lyric(_)
-            | Hit::Phone => {
+            | Hit::Phone
+            | Hit::Blind(_) => {
                 return;
             }
         };
@@ -4315,6 +4517,8 @@ impl App {
             | Command::Tune
             | Command::Compare
             | Command::Headphones(_)
+            | Command::Turn(..)
+            | Command::Blind
             | Command::Playlist(_)
             | Command::Save(_)
             | Command::Phone(_)
@@ -4412,6 +4616,8 @@ impl App {
             Command::Tune => self.tune(),
             Command::Compare => self.compare(),
             Command::Headphones(spec) => self.set_headphones(spec),
+            Command::Turn(knob, to) => self.turn(*knob, *to),
+            Command::Blind => self.start_blind(),
             Command::Playlist(name) => self.open_playlist_by_name(name),
             Command::Favorite => self.favorite(),
             Command::Collection(kind) => self.collection(*kind),

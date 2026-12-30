@@ -136,6 +136,12 @@ Set `ANDROID_ADB_SERVER_PORT=0` to disable phone discovery.
 
 Press `S` to switch tuning on. mutty measures each song in the background and adjusts tonal balance, drum attack and stereo space. Quiet recordings get more volume boost than loud ones. Press `c` to hear the original at matched loudness.
 
+While a song is tuned, the Tuning pane shows the change at every pitch. Where it has room it also says what was done to loudness, bass, treble, drums, detail and space.
+
+`:blind` finds out what you prefer. It plays twelve seconds of five of your songs, taken from the queue and the open list, each in two versions called A and B that are equally loud. With four songs it asks fewer questions, and it needs at least that many. `h` and `l` change between them at the same moment of the music. `Enter` picks the one you hear and `Space` says there is no difference. The twenty questions cover raw or tuned, less or more strength, bass and treble. The names appear at the end. mutty offers a change only where one side was picked at least four times more often than the other, and changes nothing until you press `Enter` there. `Esc` ends the test early, and your volume keys keep working.
+
+`:strength 140`, `:bass 2` and `:treble -1` set the same by hand. With resume enabled, each holds in the library until you change that value in the settings file.
+
 Under `[tuning]`, set `strength`, or `bass` and `treble` in decibels. For headphone correction, set `headphones` to `"cmf-buds-pro-2"` or to an AutoEq `ParametricEQ.txt` or `GraphicEQ.txt` file. Mutty applies up to 14 active parametric filters directly. For larger profiles it fits the combined response to 14 bands and keeps the preamp.
 
 Use `:headphones cmf-buds-pro-2` to switch while listening or `:headphones off` to turn correction off. With resume enabled, mutty remembers your choice in the library until you change `headphones` in the settings file.

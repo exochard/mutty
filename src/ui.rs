@@ -2,6 +2,7 @@
 //! what a click there would mean.
 
 mod about;
+mod blind;
 mod canvas;
 mod commands;
 mod form;
@@ -328,6 +329,10 @@ impl Screen {
             notes.and_then(|spot| notes::next_change(app, app.settings.pane(&spot.name), across)),
             self.rest,
             app.message_left(),
+            app.blind
+                .as_ref()
+                .filter(|b| !b.is_over)
+                .map(|_| Duration::from_millis(100)),
         ]
         .into_iter()
         .flatten()
@@ -411,6 +416,7 @@ impl Screen {
             && app.help.is_none()
             && app.form.is_none()
             && app.menu.is_none()
+            && app.blind.is_none()
             && app
                 .browser
                 .places()
@@ -508,6 +514,7 @@ impl Screen {
         }
         menu::draw(&mut canvas, app, area);
         form::draw(&mut canvas, app, area);
+        blind::draw(&mut canvas, app, area);
         // The next cover, before it is on.
         let next = app.queue.upcoming().and_then(|at| app.queue.song(at));
         wants.extend(next.map(|song| Want::new(song, app.arts.shown(song), cut)));

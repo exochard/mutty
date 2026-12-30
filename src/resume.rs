@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::blind::Ear;
 use crate::browser::Browsing;
 use crate::config;
 use crate::layout::Hidden;
@@ -20,7 +21,7 @@ use crate::queue::Queue;
 /// counts too.
 const QUEUE_VERSION: u32 = library::SONG_VERSION * 1000 + 1;
 const PREVIOUS_STAND: u32 = library::SONG_VERSION * 1000 + 2;
-const STAND_VERSION: u32 = PREVIOUS_STAND + 2;
+const STAND_VERSION: u32 = PREVIOUS_STAND + 3;
 /// Between two writings while something changes, for the day the power goes.
 const PACE: Duration = Duration::from_secs(10);
 
@@ -39,6 +40,45 @@ impl<T: PartialEq> Chosen<T> {
 
     pub fn apply(self, now: &T) -> Option<T> {
         (self.from == *now).then_some(self.value)
+    }
+}
+
+/// Strength, bass and treble where they were changed from the settings file, each
+/// by itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Turned {
+    strength: Option<Chosen<f64>>,
+    bass: Option<Chosen<f64>>,
+    treble: Option<Chosen<f64>>,
+}
+
+impl Turned {
+    pub fn new(from: Ear, to: Ear) -> Self {
+        Turned {
+            strength: Chosen::new(from.strength, to.strength),
+            bass: Chosen::new(from.bass, to.bass),
+            treble: Chosen::new(from.treble, to.treble),
+        }
+    }
+
+    /// What holds beside a settings file that has these.
+    pub fn apply(&self, file: Ear) -> Ear {
+        let to = |chosen: &Option<Chosen<f64>>, now: f64| chosen.clone().and_then(|c| c.apply(&now)).unwrap_or(now);
+        Ear {
+            strength: to(&self.strength, file.strength),
+            bass: to(&self.bass, file.bass),
+            treble: to(&self.treble, file.treble),
+        }
+    }
+
+    /// What the settings file has where these hold now.
+    pub fn file(&self, now: Ear) -> Ear {
+        let from = |chosen: &Option<Chosen<f64>>, now: f64| chosen.as_ref().map_or(now, |c| c.from);
+        Ear {
+            strength: from(&self.strength, now.strength),
+            bass: from(&self.bass, now.bass),
+            treble: from(&self.treble, now.treble),
+        }
     }
 }
 
@@ -73,6 +113,8 @@ pub struct Saved {
     pub queue_at: u32,
     pub lyric_row: Option<usize>,
     pub headphones: Option<Chosen<String>>,
+    /// Strength, bass and treble, by ear or by hand.
+    pub turned: Turned,
 }
 
 /// Keeps them in two files: the queue, which may be long, only when it has
@@ -124,8 +166,24 @@ impl Keeper {
     fn read_stand(&self) -> (u64, Saved) {
         let path = self.folder.join("stand");
         read_kept(&path, STAND_VERSION).unwrap_or_else(|| {
-            // Earlier snapshots ended immediately after the lyric row.
-            if let Some((number, stand, browsing, queue_at, lyric_row)) = read_kept(&path, STAND_VERSION - 1) {
+            // Earlier snapshots ended after the headphones, and before that after
+            // the lyric row.
+            if let Some((number, stand, browsing, queue_at, lyric_row, headphones)) =
+                read_kept(&path, STAND_VERSION - 1)
+            {
+                return (
+                    number,
+                    Saved {
+                        stand,
+                        browsing,
+                        queue_at,
+                        lyric_row,
+                        headphones,
+                        turned: Turned::default(),
+                    },
+                );
+            }
+            if let Some((number, stand, browsing, queue_at, lyric_row)) = read_kept(&path, STAND_VERSION - 2) {
                 return (
                     number,
                     Saved {
@@ -134,6 +192,7 @@ impl Keeper {
                         queue_at,
                         lyric_row,
                         headphones: None,
+                        turned: Turned::default(),
                     },
                 );
             }
@@ -222,6 +281,37 @@ mod tests {
         assert!(saved.stand == stand);
         assert_eq!(keeper.read().1.stand.secs, None);
         assert_eq!(std::fs::read_dir(&*folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn stands_of_every_earlier_form_open() {
+        let folder = Folder::new("mutty-stands");
+        let mut keeper = Keeper::new();
+        keeper.folder = folder.to_path_buf();
+        let path = keeper.folder.join("stand");
+        let phones = Chosen::new(String::new(), "mine.txt".to_string());
+        let kept = (7_u64, Stand::default(), Browsing::default(), 3_u32, Some(4_usize));
+        write_whole(&path, &pack(STAND_VERSION - 2, &kept).unwrap()).unwrap();
+        let (number, saved) = keeper.read_stand();
+        assert_eq!((number, saved.queue_at, saved.lyric_row), (7, 3, Some(4)));
+        let kept = (kept.0, kept.1, kept.2, kept.3, kept.4, phones.clone());
+        write_whole(&path, &pack(STAND_VERSION - 1, &kept).unwrap()).unwrap();
+        let (number, saved) = keeper.read_stand();
+        assert_eq!((number, saved.queue_at, saved.headphones), (7, 3, phones));
+        assert_eq!(saved.turned, Turned::default());
+    }
+
+    #[test]
+    fn a_value_of_the_tuning_is_let_go_by_itself() {
+        let ear = |strength, bass, treble| Ear { strength, bass, treble };
+        let turned = Turned::new(ear(1.0, 0.0, 0.0), ear(1.4, -2.0, 0.0));
+        assert_eq!(turned.apply(ear(1.0, 0.0, 0.0)), ear(1.4, -2.0, 0.0));
+        assert_eq!(
+            turned.apply(ear(1.0, 3.0, 0.0)),
+            ear(1.4, 3.0, 0.0),
+            "the file asks for more bass"
+        );
+        assert_eq!(turned.file(ear(1.4, -2.0, 0.0)), ear(1.0, 0.0, 0.0));
     }
 
     #[test]

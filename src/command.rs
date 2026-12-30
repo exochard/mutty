@@ -19,6 +19,14 @@ pub enum Volume {
     To(f64),
 }
 
+/// What of the tuning can be set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Knob {
+    Strength,
+    Bass,
+    Treble,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Next,
@@ -105,6 +113,10 @@ pub enum Command {
     Tune,
     Compare,
     Headphones(String),
+    /// Percent for the strength, decibels for the others.
+    Turn(Knob, f64),
+    /// Find out by ear, blind, which tuning sounds better.
+    Blind,
     Playlist(String),
     Append(String),
     Unlist,
@@ -156,6 +168,10 @@ impl Command {
             Command::Tune => "tune the sound".into(),
             Command::Compare => "compare: raw, tuned".into(),
             Command::Headphones(name) => format!("headphones {name}"),
+            Command::Turn(Knob::Strength, to) => format!("tuning strength {to:.0}%"),
+            Command::Turn(Knob::Bass, to) => format!("bass {to:+} dB"),
+            Command::Turn(Knob::Treble, to) => format!("treble {to:+} dB"),
+            Command::Blind => "blind test".into(),
             Command::Playlist(name) => format!("playlist {name}"),
             Command::Append(name) => format!("add to playlist {name}"),
             Command::Unlist => "remove from playlist".into(),
@@ -291,6 +307,16 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             }),
             spec("headphones", &["cmf-buds-pro-2", "off"], "headphone profile: {}", |c| {
                 matches!(c, Command::Headphones(_))
+            }),
+            spec("blind", &[], "find your tuning by ear", |c| matches!(c, Command::Blind)),
+            spec("strength", &["100"], "how much songs are tuned, up to 200", |c| {
+                matches!(c, Command::Turn(Knob::Strength, _))
+            }),
+            spec("bass", &["0"], "decibels of bass on top, -9 to 9", |c| {
+                matches!(c, Command::Turn(Knob::Bass, _))
+            }),
+            spec("treble", &["0"], "decibels of treble on top, -9 to 9", |c| {
+                matches!(c, Command::Turn(Knob::Treble, _))
             }),
             spec("shuffle", &[], "in any order, or as they stand", |c| {
                 matches!(c, Command::Shuffle)
@@ -464,7 +490,10 @@ impl Spec {
 
     /// It takes any number or free-form value, and the words listed are examples.
     pub fn takes_any(&self) -> bool {
-        matches!(self.name, "seek" | "volume" | "headphones" | "save" | "playlist-name")
+        matches!(
+            self.name,
+            "seek" | "volume" | "headphones" | "strength" | "bass" | "treble" | "save" | "playlist-name"
+        )
     }
 
     /// The command with each word it takes, as it would be typed.
@@ -527,6 +556,16 @@ fn seek(word: &str) -> Option<Seek> {
     Some(if change { Seek::By(secs) } else { Seek::To(secs) })
 }
 
+/// A sign belongs to the number here: -2 is two decibels less than the song has.
+fn turn(knob: Knob, word: &str) -> Option<Command> {
+    let to: f64 = word.trim_end_matches('%').parse().ok()?;
+    let reach = match knob {
+        Knob::Strength => 0.0..=200.0,
+        Knob::Bass | Knob::Treble => -9.0..=9.0,
+    };
+    reach.contains(&to).then_some(Command::Turn(knob, to))
+}
+
 fn volume(word: &str) -> Option<Volume> {
     let (change, level) = signed(word.strip_suffix('%').unwrap_or(word))?;
     Some(if change { Volume::By(level) } else { Volume::To(level) })
@@ -550,6 +589,10 @@ impl FromStr for Command {
             ["tune" | "eq"] => Some(Command::Tune),
             ["compare" | "ab"] => Some(Command::Compare),
             ["headphones" | "hp", ref rest @ ..] if !rest.is_empty() => Some(Command::Headphones(rest.join(" "))),
+            ["blind"] => Some(Command::Blind),
+            ["strength", to] => turn(Knob::Strength, to),
+            ["bass", to] => turn(Knob::Bass, to),
+            ["treble", to] => turn(Knob::Treble, to),
             ["playlist" | "pl", ref rest @ ..] if !rest.is_empty() => Some(Command::Playlist(rest.join(" "))),
             ["append", ref rest @ ..] => Some(Command::Append(rest.join(" "))),
             ["unlist"] => Some(Command::Unlist),
@@ -678,5 +721,8 @@ mod tests {
             Ok(Command::Playlist("90'S UNDERGROUND HIP-HOP".into()))
         );
         assert_eq!("hp off".parse(), Ok(Command::Headphones("off".into())));
+        assert_eq!("bass -2".parse(), Ok(Command::Turn(Knob::Bass, -2.0)));
+        assert_eq!("strength 140%".parse(), Ok(Command::Turn(Knob::Strength, 140.0)));
+        assert!("treble nan".parse::<Command>().is_err() && "bass 10".parse::<Command>().is_err());
     }
 }

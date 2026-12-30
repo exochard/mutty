@@ -29,6 +29,7 @@ use crate::mpv::{EndReason, Event, Load};
 pub mod compare;
 mod headphones;
 mod measure;
+pub mod passage;
 
 pub use headphones::{BUILTIN as HEADPHONES, Headphones};
 use measure::{Measure, RATE};

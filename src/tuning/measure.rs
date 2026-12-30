@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use mutty_filter::chain::{CENTRES, Chain, DryReference, Filter, Memory, Output, Pair, Recipe, decibels};
 
 use super::headphones::Headphones;
+use crate::blind::Ear;
 
 /// Songs are measured at this many samples a second, whatever they have.
 pub const RATE: usize = 48_000;
@@ -625,6 +626,23 @@ pub struct TasteKey {
 }
 
 impl Taste {
+    pub fn ear(&self) -> Ear {
+        Ear {
+            strength: self.strength,
+            bass: self.bass,
+            treble: self.treble,
+        }
+    }
+
+    pub fn with(&self, ear: Ear) -> Self {
+        Taste {
+            strength: ear.strength,
+            bass: ear.bass,
+            treble: ear.treble,
+            ..self.clone()
+        }
+    }
+
     pub fn key(&self) -> TasteKey {
         TasteKey {
             strength: self.strength,

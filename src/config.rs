@@ -12,6 +12,7 @@ use ratatui::style::Color;
 use serde::Deserialize;
 use toml::{Table, Value};
 
+use crate::blind::Ear;
 use crate::command::Command;
 use crate::dots::Way;
 use crate::focus::Focus;
@@ -211,6 +212,13 @@ impl Tune {
     pub fn set_headphones(&mut self, name: String, profile: Option<Arc<Headphones>>) {
         self.headphones = name;
         self.profile = profile;
+    }
+
+    /// Replace what was chosen by ear at runtime.
+    pub fn set_ear(&mut self, ear: Ear) {
+        self.strength = ear.strength * 100.0;
+        self.bass = ear.bass;
+        self.treble = ear.treble;
     }
 
     pub fn taste(&self) -> Taste {

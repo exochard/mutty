@@ -39,12 +39,18 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
     let is_long = takes.len() > 6 && !typed.starts_with(spec.name);
     if (spec.takes_any() && !typed.starts_with(spec.name))
         || is_long
-        || matches!(spec.name, "seek" | "volume" | "save" | "playlist-name")
+        || matches!(
+            spec.name,
+            "seek" | "volume" | "strength" | "bass" | "treble" | "save" | "playlist-name"
+        )
     {
         let example = match spec.name {
             "volume" => Some(format!("{:.0}", app.volume)),
             "theme" => Some(app.theme_name().to_string()),
             "headphones" => Some(app.headphones_name().to_string()),
+            "strength" => Some(format!("{:.0}", app.settings.tuning.taste().strength * 100.0)),
+            "bass" => Some(app.settings.tuning.taste().bass.to_string()),
+            "treble" => Some(app.settings.tuning.taste().treble.to_string()),
             "playlist" | "append" => takes.first().cloned(),
             _ => spec.takes.first().map(|s| (*s).to_string()),
         };

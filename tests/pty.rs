@@ -566,6 +566,122 @@ fn a_song_is_tuned_and_compared_with_itself() {
 }
 
 #[test]
+fn a_blind_test_changes_nothing_without_steady_picks_and_gives_the_song_back() {
+    let home = home("by-ear");
+    settings(&home, "");
+    let songs: Vec<PathBuf> = ["a", "b", "c", "d"]
+        .map(|name| home.join(name).with_extension("opus"))
+        .into();
+    for song in &songs {
+        fs::copy(music().join("4.opus"), song).unwrap();
+    }
+    let mut command = Command::new(BIN);
+    command.args(&songs);
+    let mut t = Term::run(home, command);
+    t.see("0:01 / 1:00");
+    t.keys(":blind\r");
+    t.see("1 of 16");
+    t.see("No difference");
+    let shown = t.text().to_lowercase();
+    for name in ["raw", "tuned", "strength", "bass", "treble"] {
+        assert!(!shown.contains(name), "{name} gives it away:\n{shown}");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // One key that is held down is one answer.
+    t.keys("\r\r\r");
+    t.see("2 of 16");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(t.text().contains("2 of 16"));
+    t.keys("l ");
+    t.see("3 of 16");
+    t.keys("\x1b");
+    t.see("Nothing changes");
+    t.see("2 of 16 answered");
+    assert!(!t.text().contains("Use it"));
+    t.keys("\x1b");
+    // It goes on from where it was.
+    t.see("0:02 / 1:00");
+}
+
+#[test]
+fn a_blind_test_takes_over_what_is_picked_by_ear() {
+    let songs = ["1.flac", "2.flac", "3.flac", "4.flac", "5.flac"];
+    let (mut t, sound) = tones("ear-picks", &songs, 20, "[tuning]\non = false", "");
+    t.keys(":blind\r");
+    // How much bass the version has that sounds now.
+    let bass = || {
+        let heard = || sound.0.lock().unwrap().len();
+        let after = heard() + Sound::RATE;
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < LIMIT, "nothing is heard");
+            std::thread::sleep(Duration::from_millis(2));
+            if heard() < after {
+                continue;
+            }
+            let last = sound
+                .0
+                .lock()
+                .unwrap()
+                .last_chunk::<{ Sound::STRETCH }>()
+                .copied()
+                .unwrap();
+            let edges = last.chunks(Sound::RATE / 50);
+            // Between two rounds of the passage there is silence.
+            let is_whole = edges
+                .map(|part| part.iter().fold(0f32, |most, v| most.max(v.abs())))
+                .all(|peak| peak > 0.02);
+            if is_whole && let Some(difference) = sound.difference() {
+                return difference;
+            }
+        }
+    };
+    for at in 1..=20 {
+        t.see(&format!("{at} of 20"));
+        std::thread::sleep(Duration::from_millis(250));
+        let a = bass();
+        t.keys("l");
+        let b = bass();
+        t.keys(match b - a {
+            more if more > 0.5 => "\r",
+            more if more < -0.5 => "h\r",
+            _ => " ",
+        });
+    }
+    let shown = t.see("20 of 20 answered").to_lowercase();
+    assert!(shown.contains("bass +2 db"), "{shown}");
+    std::thread::sleep(Duration::from_millis(300));
+    t.keys("\r");
+    t.until("the end of it", |text| !text.contains("answered"));
+    t.keys(":bass");
+    t.see("bass 2");
+}
+
+#[test]
+fn strength_and_tone_set_by_hand_hold_after_a_restart() {
+    let home = home("knobs");
+    settings(&home, "[tuning]\non = true");
+    let mut command = Command::new(BIN);
+    command.arg(music());
+    let mut t = Term::run(home, command);
+    t.see("Tides");
+    t.keys(":bass -2\r");
+    t.see("Bass: -2 dB");
+    t.keys(":strength 140\r");
+    t.see("Strength: 140%");
+    let mut t = t.again(&[music()]);
+    t.see("Tides");
+    t.keys(":bass");
+    t.see("bass -2");
+    // Until the settings file asks for something else.
+    t.keys("\x03");
+    settings(&t.home, "[tuning]\non = true\nbass = 3");
+    t.see("Settings loaded");
+    t.keys(":bass");
+    t.see("bass 3");
+}
+
+#[test]
 fn a_song_is_heard_before_it_is_chosen() {
     let home = home("before");
     settings(&home, "[tuning]\non = true");
