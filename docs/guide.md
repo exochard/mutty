@@ -136,7 +136,7 @@ Set `ANDROID_ADB_SERVER_PORT=0` to disable phone discovery.
 
 Press `S` to switch tuning on. mutty measures each song in the background and adjusts tonal balance, drum attack and stereo space. Quiet recordings get more volume boost than loud ones. Press `c` to hear the original at matched loudness.
 
-While a song is tuned, the Tuning pane shows the change at every pitch. Where it has room it also says what was done to loudness, bass, treble, drums, detail and space.
+While a song is tuned, the Tuning pane shows the change at every pitch.
 
 `:blind` finds out what you prefer. It plays twelve seconds of eight of your songs, taken from the queue and the open list, each in two versions called A and B that are equally loud. `h` and `l` change between them at the same moment of the music. `Enter` picks the one you hear and `Space` says there is no difference. The 32 questions cover raw or tuned, less or more strength, bass and treble. The names appear at the end. mutty offers a change only where you picked the same side in all eight songs, because guessing alone would often give anything less. If you prefer the raw songs, your other settings stay as they are. Nothing changes until you press `Enter` there. `Esc` ends the test early with no change, and your volume keys keep working. Where mpv has no LADSPA, as in Termux, you compare what its equalizer plays.
 

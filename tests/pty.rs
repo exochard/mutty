@@ -643,8 +643,13 @@ fn a_blind_test_is_done_with_a_finger() {
     if !t.text().contains("‹ Back") {
         t.keys("f");
     }
-    // The page of the song also tells what the tuning does to it.
-    t.see("loudness");
+    // The page of the song also draws what the tuning does to it. A table of words
+    // like "detail: clearer" is no part of it.
+    t.see("Hz");
+    let shown = t.text();
+    for word in ["loudness", "sharper", "clearer", "wider"] {
+        assert!(!shown.contains(word), "{word}:\n{shown}");
+    }
     let more = t.find("···");
     t.click(more);
     t.see("Blind test");
