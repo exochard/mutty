@@ -136,8 +136,13 @@ struct Share {
     history_file: PathBuf,
     recipes_file: PathBuf,
     recipes: BTreeMap<String, Found>,
+    /// The songs whose recipes are not published yet. Of all others the file
+    /// knows better, since another player may have written it.
+    unsaved: HashSet<String>,
     /// Two players of this device write one after the other.
     lock: PathBuf,
+    /// How long a new recipe waits for others.
+    pace: Duration,
 }
 
 impl Share {
@@ -149,7 +154,9 @@ impl Share {
             dir,
             folders,
             recipes: BTreeMap::new(),
+            unsaved: HashSet::new(),
             lock: state.join("sync.lock"),
+            pace: PACE,
         })
     }
 
@@ -190,12 +197,10 @@ impl Share {
             .filter_map(|path| unpack::<Snapshot>(TUNING_VERSION, &read(&path)?))
             .flatten();
         let recipes = recipes.filter_map(|(path, size, taste, numbers)| {
-            let path = self.resolve(&path)?;
-            // Only of the same file. What was found out about another says nothing.
-            let is_same = path.metadata().is_ok_and(|file| file.len() == size);
+            let path = self.same_file(&path, size)?;
             let is_sound = numbers.iter().all(|number| number.is_finite());
             let numbers = numbers.try_into().ok()?;
-            (is_same && is_sound).then_some((path, size, taste, numbers))
+            is_sound.then_some((path, size, taste, numbers))
         });
         Heard {
             recipes: recipes.collect(),
@@ -206,6 +211,7 @@ impl Share {
     fn keep(&mut self, recipes: impl IntoIterator<Item = Shared>) {
         for (path, size, taste, numbers) in recipes {
             if let Some(path) = self.relative(&path) {
+                self.unsaved.insert(path.clone());
                 self.recipes.insert(path, (size, taste, numbers.to_vec()));
             }
         }
@@ -227,22 +233,24 @@ impl Share {
             }
         };
         check(self.save_history(&load));
-        check(self.save_recipes());
-        let mut is_waiting = false;
+        check(self.save_recipes(true));
+        // Counted from the first recipe that waits, or more of them would put it
+        // off again and again.
+        let mut due: Option<Instant> = None;
         loop {
-            let next = match is_waiting {
-                true => news.recv_timeout(PACE),
-                false => news.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            let next = match due {
+                Some(due) => news.recv_timeout(due.saturating_duration_since(Instant::now())),
+                None => news.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match next {
                 Ok(News::History) => check(self.save_history(&load)),
                 Ok(News::Recipe(recipe)) => {
                     self.keep([*recipe]);
-                    is_waiting = true;
+                    due.get_or_insert_with(|| Instant::now() + self.pace);
                 }
                 Err(why) => {
-                    if std::mem::take(&mut is_waiting) {
-                        check(self.save_recipes());
+                    if due.take().is_some() {
+                        check(self.save_recipes(false));
                     }
                     if why == RecvTimeoutError::Disconnected {
                         return;
@@ -277,15 +285,30 @@ impl Share {
         })
     }
 
-    fn save_recipes(&self) -> Result<()> {
-        if self.recipes.is_empty() {
+    /// Publish what is new together with what other players of this device wrote
+    /// since. At the start, recipes that only the file has are left out when their
+    /// song is gone.
+    fn save_recipes(&mut self, is_start: bool) -> Result<()> {
+        if self.unsaved.is_empty() {
             return Ok(());
+        }
+        let _turn = lock(&self.lock)?;
+        // A damaged file is made anew from what is known here. One that cannot be
+        // read now may have more, and is not replaced.
+        let written = try_read(&self.recipes_file).with_context(|| self.recipes_file.display().to_string())?;
+        let written = written.and_then(|bytes| unpack::<Snapshot>(TUNING_VERSION, &bytes));
+        for (path, size, taste, numbers) in written.into_iter().flatten() {
+            if !self.unsaved.contains(&path) && (!is_start || self.same_file(&path, size).is_some()) {
+                self.recipes.insert(path, (size, taste, numbers));
+            }
         }
         let recipes = self.recipes.iter();
         let recipes: Vec<_> = recipes
             .map(|(path, (size, taste, numbers))| (path, size, taste, numbers))
             .collect();
-        publish(&self.recipes_file, &pack(TUNING_VERSION, &recipes)?)
+        publish(&self.recipes_file, &pack(TUNING_VERSION, &recipes)?)?;
+        self.unsaved.clear();
+        Ok(())
     }
 
     /// A path as every device has it, below one of its music folders.
@@ -311,13 +334,30 @@ impl Share {
             _ => places.find(|place| place.exists()),
         }
     }
+
+    /// The song there, when it is the same file. What was found out about another
+    /// says nothing.
+    fn same_file(&self, path: &str, size: u64) -> Option<PathBuf> {
+        let path = self.resolve(path)?;
+        path.metadata().is_ok_and(|file| file.len() == size).then_some(path)
+    }
 }
 
 /// What is in a file of the shared folder. A pipe or a device could keep the
 /// thread for ever, and a file that never ends would take all memory.
 fn read(path: &Path) -> Option<Vec<u8>> {
-    let meta = path.symlink_metadata().ok()?;
-    (meta.is_file() && meta.len() <= LARGEST).then(|| fs::read(path).ok())?
+    try_read(path).ok()?
+}
+
+/// Nothing where there is no file that could be one of ours.
+fn try_read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let is_ours = |meta: fs::Metadata| meta.is_file() && meta.len() <= LARGEST;
+    match path.symlink_metadata().map(is_ours) {
+        Ok(true) => fs::read(path).map(Some),
+        Ok(false) => Ok(None),
+        Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(why) => Err(why),
+    }
 }
 
 /// A time that is far too large is not one, and nothing could come after it.
@@ -338,6 +378,8 @@ fn publish(file: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use mutty_filter::chain::NUMBERS;
+
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
     use crate::folder::Folder;
@@ -419,6 +461,69 @@ mod tests {
         fs::remove_file(here(song)).unwrap();
         assert_eq!(phone.others().listening.plays, [], "nobody knows in which folder");
         assert_eq!(desk.others().listening, Others::default(), "it does not hear itself");
+    }
+
+    #[test]
+    fn two_players_of_a_device_publish_what_both_found_out() {
+        let [dir, state, music] = ["mutty-sync-two", "mutty-sync-two-state", "mutty-sync-two-music"].map(Folder::new);
+        fs::write(music.join("b"), "music").unwrap();
+        let open = || Share::open(dir.to_path_buf(), vec![music.to_path_buf()], "desk", &state).unwrap();
+        let recipe = |song: &str, number: f32| (music.join(song), 5, TASTE, [number; NUMBERS]);
+        let found = |song, number| vec![News::Recipe(Box::new(recipe(song, number)))];
+        let published = |share: &Share| -> Vec<(String, f32)> {
+            let songs: Snapshot = unpack(TUNING_VERSION, &fs::read(&share.recipes_file).unwrap()).unwrap();
+            songs
+                .into_iter()
+                .map(|(path, .., numbers)| (path, numbers[0]))
+                .collect()
+        };
+        let (mut one, mut two) = (open(), open());
+        run(&mut one, found("a", 1.0));
+        run(&mut two, found("b", 1.0));
+        assert_eq!(published(&one), [("a".into(), 1.0), ("b".into(), 1.0)]);
+        // What the other found out later holds, also where this one knew the song.
+        run(&mut one, found("b", 2.0));
+        run(&mut two, found("c", 1.0));
+        assert_eq!(
+            published(&one),
+            [("a".into(), 1.0), ("b".into(), 2.0), ("c".into(), 1.0)]
+        );
+        // What cannot be read now may have more, and stays.
+        let allow = |mode| fs::set_permissions(&one.recipes_file, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        two.keep([recipe("d", 1.0)]);
+        if fs::read(&one.recipes_file).is_err() {
+            assert!(two.save_recipes(false).is_err());
+        }
+        allow(0o600);
+        two.save_recipes(false).unwrap();
+        assert_eq!(published(&one).len(), 4);
+        // The next start leaves out songs that are gone and not in the cache.
+        let mut next = open();
+        next.keep([recipe("c", 1.0)]);
+        run(&mut next, Vec::new());
+        assert_eq!(published(&next), [("b".into(), 2.0), ("c".into(), 1.0)]);
+    }
+
+    #[test]
+    fn recipes_are_published_while_more_of_them_come() {
+        let folder = Folder::new("mutty-sync-steady");
+        let mut share = open(&folder, "/music", &folder);
+        share.pace = Duration::from_millis(200);
+        let file = share.recipes_file.clone();
+        let (tx, rx) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || share.follow(&rx, &|_| {}, || Ok(Listening::default())));
+            let is_published = (0..100).any(|song| {
+                let song = Path::new("/music").join(song.to_string());
+                tx.send(News::Recipe(Box::new((song, 5, TASTE, [0.0; NUMBERS]))))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                file.exists()
+            });
+            drop(tx);
+            assert!(is_published);
+        });
     }
 
     #[test]
