@@ -9,7 +9,7 @@ mod wired;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -158,6 +158,11 @@ impl Term {
             assert_eq!(made, 0);
             (File::from_raw_fd(keyboard), OwnedFd::from_raw_fd(line))
         };
+        // A player that has the other end of its own terminal is never told that the
+        // terminal is gone, and plays on when a test is killed.
+        for end in [keyboard.as_fd(), line.as_fd()] {
+            rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC).unwrap();
+        }
         let before = flags(&line);
         let stdio = || Stdio::from(line.try_clone().unwrap());
         command.stdin(stdio()).stdout(stdio()).stderr(stdio());
@@ -801,12 +806,15 @@ fn a_blind_test_is_done_with_a_finger() {
         (60, 6),
         (30, 5),
         (12, 6),
+        (60, 3),
     ];
     for size in sizes {
         t.resize(5, 24);
         t.until("hardly anything", |text| !text.contains("Close"));
         t.resize(size.0, size.1);
-        t.until("the way out", |text| text.contains("Close"));
+        if size.1 > 3 {
+            t.until("the way out", |text| text.contains("Close"));
+        }
         t.keys(&"k".repeat(40));
         let mut text = t.until("the first", |text| {
             rows(text).first().is_some_and(|row| row.starts_with("sound")) && !text.contains('↑')
@@ -4532,7 +4540,8 @@ fn songs_keep_their_order_while_what_comes_next_changes() {
     t.keys("r");
     // Each time mpv is told anew what comes next, which stays the same.
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(4) {
+    while sound.0.lock().unwrap().len() < 40 * Sound::RATE {
+        assert!(start.elapsed() < 3 * LIMIT, "it stopped");
         t.keys("c");
         std::thread::sleep(Duration::from_millis(7));
     }
@@ -4554,5 +4563,6 @@ fn songs_keep_their_order_while_what_comes_next_changes() {
         assert_eq!(pair[1].0, pair[0].0 % 3 + 1, "{order:?}");
     }
     let whole = 4 * Sound::RATE / Sound::STRETCH;
-    assert!(order.iter().all(|(_, count)| *count <= whole + 1), "{order:?}");
+    let (_, passed) = order.split_last().unwrap();
+    assert!(passed.iter().all(|(_, count)| count.abs_diff(whole) <= 1), "{order:?}");
 }

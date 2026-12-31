@@ -189,7 +189,12 @@ fn result(c: &mut Canvas, (blind, more): (&Blind, u16), table: &[Row], text: Cel
     let rows = table.len() as i32;
     let below = i32::from(more) + 5 + rows;
     let last = (y + i32::from(TITLE) + below).min(i32::from(c.clip.bottom()) - 1);
-    let first = ends(c, more, all, text, last);
+    // In a window this low the picks have it to themselves. The keys work as ever.
+    let is_room = i32::from(c.clip.height) > rows_of(all, text);
+    let first = match is_room {
+        true => ends(c, more, all, text, last),
+        false => last + 1,
+    };
     // From where the picks stand: below the heading, close to it where that makes
     // room for them, and instead of it where nothing else does.
     let large = y + 1 + i32::from(TITLE) + 2;
@@ -299,6 +304,17 @@ fn table(findings: &[Finding], room: u16) -> Vec<Row> {
     rows
 }
 
+/// Cells of something that can be done with its key.
+fn wide((label, key, _): &End) -> u16 {
+    (width(label) + 1 + width(key)) as u16
+}
+
+/// Rows that all of it takes where there are no buttons.
+fn rows_of(all: &[End], text: Cells) -> i32 {
+    let across = all.iter().map(|end| wide(end) + APART).sum::<u16>() - APART;
+    if across <= text.width { 1 } else { all.len() as i32 }
+}
+
 /// What can be done, side by side with the keys for it, or one below the other
 /// where they do not fit. With `more` rows they are buttons for fingers. Ends with
 /// a row, and tells the first.
@@ -326,10 +342,8 @@ fn ends(c: &mut Canvas, more: u16, all: &[End], text: Cells, last: i32) -> i32 {
         }
         return first;
     }
-    let wide = |(label, key, _): &End| (width(label) + 1 + width(key)) as u16;
-    let across = all.iter().map(|end| wide(end) + APART).sum::<u16>() - APART;
-    let is_row = across <= text.width;
-    let first = if is_row { last } else { last + 1 - all.len() as i32 };
+    let is_row = rows_of(all, text) == 1;
+    let first = last + 1 - rows_of(all, text);
     let (mut at, mut y) = (text, first);
     for end in all {
         let (label, key, part) = end;
