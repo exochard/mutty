@@ -8,7 +8,7 @@ use ratatui::style::Style;
 use super::canvas::{Canvas, Cells, PAD, Stretch};
 use super::{bold, letters};
 use crate::app::{App, BlindPart, Hit};
-use crate::blind::Blind;
+use crate::blind::{Blind, Finding};
 use crate::text::width;
 
 /// Cells of the questions at the least, and rows with a sleeve beside them, which
@@ -49,10 +49,10 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
         false => 0,
     };
     if blind.is_over {
-        let (width, height) = (
-            (WIDE + 2 + 2 * PAD).min(window.width),
-            (RESULT + more).min(window.height),
-        );
+        let width = (WIDE + 2 + 2 * PAD).min(window.width);
+        let table = table(&blind.findings(), width.saturating_sub(2 + 2 * PAD));
+        // As high as the usual four rows need, and higher where there are more.
+        let height = (RESULT + more + table.len() as u16 - 4).min(window.height);
         c.step_back(&app.placed, None, None);
         let area = Rect {
             x: window.x + (window.width - width) / 2,
@@ -62,7 +62,13 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
         };
         let area = c.open_box(area, "Blind test");
         c.clip = area;
-        return result(c, blind, more, Cells::of(area).within(PAD, PAD), i32::from(area.y) + 1);
+        return result(
+            c,
+            (blind, more),
+            &table,
+            Cells::of(area).within(PAD, PAD),
+            i32::from(area.y) + 1,
+        );
     }
     let area = c.open_box(window, "Blind test");
     let ground = Style::new().bg(c.colors.ground());
@@ -154,7 +160,7 @@ fn question(c: &mut Canvas, app: &App, (blind, more): (&Blind, u16), text: Cells
     }
 }
 
-fn result(c: &mut Canvas, blind: &Blind, more: u16, text: Cells, y: i32) {
+fn result(c: &mut Canvas, (blind, more): (&Blind, u16), table: &[Row], text: Cells, y: i32) {
     let findings = blind.findings();
     let steady: Vec<String> = findings
         .iter()
@@ -174,47 +180,99 @@ fn result(c: &mut Canvas, blind: &Blind, more: u16, text: Cells, y: i32) {
             first.unwrap_or_default() + &told[1..]
         }
     };
-    c.standing(text, y, &told, TITLE, bold(c.colors.bright));
-    let (answered, (_, all)) = (blind.answered(), blind.count());
-    let by = y + i32::from(TITLE);
-    c.text(text, by, &format!("{answered} of {all} answered"), c.colors.quiet);
-    // In a low window the way out stays, and the last of the picks do not show.
     let all: &[End] = if steady.is_empty() { &NOTHING } else { &DONE };
-    let last = (by + 8 + i32::from(more)).min(i32::from(c.clip.bottom()) - 1);
+    let below = i32::from(more) + 4 + table.len() as i32;
+    let last = (y + i32::from(TITLE) + below).min(i32::from(c.clip.bottom()) - 1);
     let first = ends(c, more, all, text, last);
-    // Room for the longest label and the space after it.
-    let label = (text.width / 4).clamp(9, 10);
-    let column = text.width.saturating_sub(label) / 3;
-    // The widest name of each version, and with it a space, the picks and a space.
-    let widest = |at: usize| findings.iter().map(|finding| width(&finding.versions[at]) as u16).max();
-    let mut names = [widest(0).unwrap_or(0), widest(1).unwrap_or(0), width("same") as u16];
-    let most = names.into_iter().max().unwrap_or(0);
-    let mut columns = [column; 3];
-    let mut shown = 3;
-    if most + 3 <= column {
-        names = [most; 3];
-    } else {
-        // Each as wide as it has to be, and without the last where that is too much.
-        columns = names.map(|name| name + 3);
-        if label + columns.iter().sum::<u16>() - 1 > text.width {
-            shown = 2;
-        }
-    }
-    for (finding, y) in findings.iter().zip(by + 2..first) {
-        c.text(text, y, finding.question.label(), c.colors.quiet);
-        let [less, more] = &finding.versions;
-        let mut x = label;
-        for (at, name) in [less.as_str(), more, "same"].into_iter().enumerate().take(shown) {
-            let place = text.within(x, 0);
-            x += columns[at];
-            let look = match finding.steady == Some(at) {
-                true => bold(c.colors.accent(c.colors.now)),
-                false => c.colors.text.into(),
+    // In a low window the picks take the rows that keep the heading apart.
+    let fits = y + i32::from(TITLE) + 2 + table.len() as i32 <= first;
+    let (title, apart) = if fits { (TITLE, 2) } else { (1, 1) };
+    c.standing(text, y, &told, title, bold(c.colors.bright));
+    let by = y + i32::from(title);
+    let (answered, (_, all)) = (blind.answered(), blind.count());
+    // Those that still have no room are scrolled to.
+    let room = (first - by - apart).max(0) as usize;
+    let most = table.len().saturating_sub(room);
+    let top = blind.top.get().min(most);
+    blind.top.set(top);
+    let arrows = [(top > 0, "↑"), (top < most, "↓")];
+    let arrows: Vec<&str> = arrows
+        .into_iter()
+        .filter_map(|(is_more, arrow)| is_more.then_some(arrow))
+        .collect();
+    let arrows = arrows.join(" ");
+    let told = format!("{answered} of {all} answered");
+    c.text(text.within(0, width(&arrows) as u16 + 1), by, &told, c.colors.quiet);
+    c.at_right(text, by, &arrows, c.colors.text);
+    for (row, y) in table[top..].iter().take(room).zip(by + apart..) {
+        for (x, told, look) in row {
+            let look = match look {
+                Look::Label => c.colors.quiet,
+                Look::Picks => c.colors.text.into(),
+                Look::Steady => bold(c.colors.accent(c.colors.now)),
             };
-            c.text(place, y, name, look);
-            c.text(place.within(names[at] + 1, 0), y, &finding.picks[at].to_string(), look);
+            c.text(text.within(*x, 0), y, told, look);
         }
     }
+}
+
+enum Look {
+    Label,
+    Picks,
+    Steady,
+}
+
+/// What stands in a row, and at which of its cells.
+type Row = Vec<(u16, String, Look)>;
+
+/// How often each version was picked: a row for each question, or for each version
+/// where they do not fit side by side.
+fn table(findings: &[Finding], room: u16) -> Vec<Row> {
+    let names = |finding: &Finding| {
+        let [less, more] = finding.versions.clone();
+        [less, more, "same".to_string()]
+    };
+    let widest = |at: usize| findings.iter().map(|finding| width(&names(finding)[at]) as u16).max();
+    let mut names_wide = [0, 1, 2].map(|at| widest(at).unwrap_or(0));
+    let most = names_wide.into_iter().max().unwrap_or(0);
+    // Room for the longest label and the space after it.
+    let label = (room / 4).clamp(9, 10);
+    // A name, a space, the picks and a space.
+    let even = room.saturating_sub(label) / 3;
+    let columns = if most + 3 <= even {
+        names_wide = [most; 3];
+        [even; 3]
+    } else {
+        names_wide.map(|name| name + 3)
+    };
+    let is_beside = label + columns.iter().sum::<u16>() - 1 <= room;
+    let mut rows = Vec::new();
+    for finding in findings {
+        let mut row = vec![(0, finding.question.label().to_string(), Look::Label)];
+        let mut x = label;
+        if !is_beside && label + most + 2 > room {
+            // Not even beside the label.
+            rows.push(std::mem::take(&mut row));
+            x = 0;
+        }
+        for (at, name) in names(finding).into_iter().enumerate() {
+            let look = || match finding.steady == Some(at) {
+                true => Look::Steady,
+                false => Look::Picks,
+            };
+            let count = x + 1 + if is_beside { names_wide[at] } else { most };
+            row.push((x, name, look()));
+            row.push((count, finding.picks[at].to_string(), look()));
+            match is_beside {
+                true => x += columns[at],
+                false => rows.push(std::mem::take(&mut row)),
+            }
+        }
+        if is_beside {
+            rows.push(row);
+        }
+    }
+    rows
 }
 
 /// What can be done, side by side with the keys for it, or one below the other
@@ -264,4 +322,44 @@ fn ends(c: &mut Canvas, more: u16, all: &[End], text: Cells, last: i32) -> i32 {
         }
     }
     first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blind::Question;
+
+    #[test]
+    fn every_pick_stands_whole_beside_its_name_at_any_width() {
+        let versions = [
+            ["raw", "tuned"],
+            ["60%", "140%"],
+            ["-2.5 dB", "+1.5 dB"],
+            ["-2 dB", "+2 dB"],
+        ];
+        let findings: Vec<Finding> = Question::ALL
+            .into_iter()
+            .zip(versions)
+            .map(|(question, versions)| Finding {
+                question,
+                versions: versions.map(String::from),
+                picks: [8, 0, 3],
+                steady: None,
+            })
+            .collect();
+        for room in 9..=80 {
+            let rows = table(&findings, room);
+            for row in &rows {
+                let ends = row.iter().map(|(x, told, _)| x + width(told) as u16);
+                let begins = row.iter().skip(1).map(|(x, ..)| *x).chain([room + 1]);
+                assert!(ends.zip(begins).all(|(end, begin)| end < begin), "{room}");
+            }
+            let told: Vec<&str> = rows.iter().flatten().map(|(_, told, _)| told.as_str()).collect();
+            let all = findings.iter().flat_map(|finding| {
+                let [less, more] = finding.versions.each_ref().map(String::as_str);
+                [finding.question.label(), less, "8", more, "0", "same", "3"]
+            });
+            assert!(told.into_iter().eq(all), "{room}");
+        }
+    }
 }

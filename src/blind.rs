@@ -3,6 +3,7 @@
 //! over. The test has a player of its own, so the queue, the history and what is
 //! kept of them have nothing to do with it.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
@@ -191,6 +192,8 @@ pub struct Blind {
     cancelled: Arc<AtomicBool>,
     /// Whether the song goes on afterwards.
     pub was_playing: bool,
+    /// The first row of the result that shows, where not all of them have room.
+    pub top: Cell<usize>,
 }
 
 impl Blind {
@@ -227,6 +230,7 @@ impl Blind {
             shown: Instant::now(),
             cancelled,
             was_playing: false,
+            top: Cell::new(0),
         })
     }
 

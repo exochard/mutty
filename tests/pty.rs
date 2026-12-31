@@ -758,32 +758,38 @@ fn a_blind_test_is_done_with_a_finger() {
     std::thread::sleep(Duration::from_millis(300));
     t.resize(8, 24);
     t.until("hardly anything", |text| !text.contains("Nothing changes"));
-    // The picks stay beside the whole names of what they are for.
-    let picks = |text: &str, many: usize| {
-        let rows = ["sound", "strength", "bass", "treble"].map(|label| {
-            let row = text.lines().find(|line| line.trim().starts_with(label));
-            let counts = row
-                .unwrap_or_default()
-                .split_whitespace()
-                .filter(|word| word.len() == 1);
-            counts.filter_map(|word| word.parse::<u32>().ok()).collect::<Vec<_>>()
-        });
-        rows.iter().all(|row| row.len() == many)
-    };
-    t.resize(37, 48);
-    t.until("all picks in a narrow window", |text| {
-        picks(text, 3)
-            && ["tuned", "140%", "-2 dB", "+2 dB", "same"]
-                .iter()
-                .all(|name| text.contains(name))
-    });
-    t.resize(30, 48);
-    t.until("the picks of both versions", |text| {
-        picks(text, 2)
-            && ["tuned", "140%", "-2 dB", "+2 dB"]
-                .iter()
-                .all(|name| text.contains(name))
-    });
+    // However small the window is, all of the picks can be reached.
+    for size in [(37, 48), (30, 48), (30, 20), (22, 24), (16, 24), (60, 10), (30, 10)] {
+        t.resize(8, 24);
+        t.until("hardly anything", |text| !text.contains("Close"));
+        t.resize(size.0, size.1);
+        t.until("the way out", |text| text.contains("Close"));
+        t.keys(&"k".repeat(16));
+        t.until("the first", |text| text.contains("sound") && !text.contains('↑'));
+        let mut seen = t.text();
+        for _ in 0..16 {
+            if !t.text().contains('↓') {
+                break;
+            }
+            let before = t.text();
+            t.keys("j");
+            seen += &t.until("the next row", |text| text != before);
+        }
+        assert!(!t.text().contains('↓'), "{size:?}\n{}", t.text());
+        for name in ["raw", "tuned", "60%", "140%", "-2 dB", "+2 dB", "same"] {
+            // Which questions were answered is up to chance.
+            let mut beside = seen.split(name).skip(1).map(|rest| rest.split_whitespace().next());
+            assert!(
+                beside.any(|word| word.is_some_and(|word| word.parse::<u32>().is_ok())),
+                "{name} in {size:?}\n{seen}"
+            );
+        }
+        for label in ["sound", "strength", "bass", "treble"] {
+            assert!(seen.contains(label), "{label} in {size:?}\n{seen}");
+        }
+    }
+    t.resize(8, 24);
+    t.until("hardly anything", |text| !text.contains("Close"));
     t.resize(48, 15);
     t.see("Close esc");
     t.resize(48, 48);

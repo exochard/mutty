@@ -1884,7 +1884,19 @@ impl App {
         }
     }
 
+    /// The drawing knows where the end is.
+    fn scroll_blind(&self, by: isize) {
+        if let Some(blind) = &self.blind {
+            blind.top.set(blind.top.get().saturating_add_signed(by));
+        }
+    }
+
     fn blind_key(&mut self, key: KeyEvent) -> Next {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_blind(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_blind(-1),
+            _ => {}
+        }
         if key.kind == KeyEventKind::Repeat {
             return Next::Go;
         }
@@ -4223,8 +4235,11 @@ impl App {
         let at = Position::new(mouse.column, mouse.row);
         let hit = self.hits.iter().find(|(r, _)| r.contains(at)).copied();
         if self.blind.is_some() {
-            if let (MouseEventKind::Down(MouseButton::Left), Some((_, Hit::Blind(part)))) = (mouse.kind, hit) {
-                self.in_blind(part);
+            match (mouse.kind, hit) {
+                (MouseEventKind::Down(MouseButton::Left), Some((_, Hit::Blind(part)))) => self.in_blind(part),
+                (MouseEventKind::ScrollDown, _) => self.scroll_blind(1),
+                (MouseEventKind::ScrollUp, _) => self.scroll_blind(-1),
+                _ => {}
             }
             return Next::Go;
         }
