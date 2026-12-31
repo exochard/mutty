@@ -1,0 +1,30 @@
+# Runs before anything goes to GitHub, on every system that mutty should work on.
+# Debian 12 has the oldest mpv that the README names, Arch and Tumbleweed the
+# newest. The steps are in scripts/ci.sh.
+name: Check
+
+on:
+  push:
+    branches: [main, 'ci/**']
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        system:
+          - debian-12
+          - debian-13
+          - ubuntu-24.04
+          - ubuntu-26.04
+          - fedora-45
+          - archlinux
+          - opensuse-tumbleweed
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: scripts/ci.sh ${{ matrix.system == 'ubuntu-24.04' && '--oldest-rust' || '' }}

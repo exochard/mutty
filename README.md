@@ -14,7 +14,7 @@
 
 ## Install
 
-You need Rust 1.90 or later and libmpv (mpv 0.35 or later). The package is `mpv` on Arch and `libmpv-dev` on Debian.
+You need Rust 1.90 or later and libmpv (mpv 0.35 or later). The package is `mpv` on Arch, `libmpv-dev` on Debian and Ubuntu, and `mpv-devel` on Fedora and openSUSE. Debian 12 and Ubuntu 24.04 are new enough; Ubuntu 22.04 is not.
 
 ```sh
 git clone https://github.com/exochard/mutty
