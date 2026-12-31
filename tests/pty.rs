@@ -823,8 +823,9 @@ fn a_blind_test_takes_over_what_is_picked_by_ear() {
             let is_whole = edges
                 .map(|part| part.iter().fold(0f32, |most, v| most.max(v.abs())))
                 .all(|peak| peak > 0.02);
-            if is_whole && let Some(difference) = sound.difference() {
-                return difference;
+            // Of the same stretch: a later one may have a silence in it.
+            if is_whole {
+                return Sound::difference_in(&last);
             }
         }
     };
@@ -957,8 +958,10 @@ impl Sound {
 
     /// Decibels that the first tone has over the second in what was heard last.
     fn difference(&self) -> Option<f64> {
-        let heard = self.0.lock().unwrap();
-        let last = heard.last_chunk::<{ Sound::STRETCH }>()?;
+        self.0.lock().unwrap().last_chunk().map(Sound::difference_in)
+    }
+
+    fn difference_in(last: &[f32; Sound::STRETCH]) -> f64 {
         let [low, high] = Sound::TONES.map(|tone| {
             let turn = std::f64::consts::TAU * tone / Sound::RATE as f64;
             let waves = last.iter().enumerate();
@@ -968,7 +971,7 @@ impl Sound {
             });
             sin.hypot(cos)
         });
-        Some(20.0 * (low / high).log10())
+        20.0 * (low / high).log10()
     }
 
     #[track_caller]
