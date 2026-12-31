@@ -44,7 +44,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-pub(crate) const VERSION: u32 = 10;
+pub(crate) const VERSION: u32 = 12;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -459,6 +459,13 @@ fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
     ))
 }
 
+/// The trim of a tuned song that has no room around it. A recipe makes up for what
+/// the room adds: 0.5 dB as it is meant and 1.7 at twice that, in the middle of 30
+/// songs. Recipes are shared between devices, so they are not made without one.
+fn level_without_room(recipe: &Recipe) -> f32 {
+    recipe.level + 10.0 * (1.0 + 4.0 * recipe.around * recipe.around).log10()
+}
+
 /// What `written_eq` plays of a recipe.
 fn equalized(recipe: Recipe) -> Recipe {
     Recipe {
@@ -466,7 +473,7 @@ fn equalized(recipe: Recipe) -> Recipe {
         bands: recipe.bands,
         preamp: recipe.preamp,
         hp_tone: recipe.hp_tone,
-        level: recipe.level,
+        level: level_without_room(&recipe),
         bare_level: recipe.bare_level,
         mix: recipe.mix,
         ..Recipe::PLAIN
@@ -478,7 +485,7 @@ fn equalized(recipe: Recipe) -> Recipe {
 fn written_eq(recipe: Recipe) -> String {
     let mut parts = vec!["aformat=channel_layouts=stereo".to_string()];
     let gain_db = if recipe.mix > 0.01 {
-        f64::from(recipe.level) + f64::from(recipe.preamp * recipe.mix)
+        f64::from(level_without_room(&recipe)) + f64::from(recipe.preamp * recipe.mix)
     } else {
         f64::from(recipe.bare_level)
     };
@@ -605,6 +612,7 @@ mod tests {
             strength: 1.0,
             bass: 0.0,
             treble: 0.0,
+            room: 0.0,
             headphones: None,
             headphones_strength: 0.85,
         }
@@ -623,6 +631,9 @@ mod tests {
         assert!(bare.contains("volume=-1.00dB"), "{bare}");
         assert!(!bare.contains("equalizer="));
         assert!(written_eq(recipe).contains("volume=-4.00dB"));
+        let roomy = |around| written_eq(Recipe { around, ..recipe });
+        assert!(roomy(0.173).contains("volume=-3.51dB"), "{}", roomy(0.173));
+        assert!(roomy(0.346).contains("volume=-2.30dB"), "{}", roomy(0.346));
     }
 
     #[test]

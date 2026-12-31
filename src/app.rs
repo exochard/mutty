@@ -1743,8 +1743,12 @@ impl App {
             Knob::Strength => format!("Strength: {to}%"),
             Knob::Bass => format!("Bass: {to:+} dB"),
             Knob::Treble => format!("Treble: {to:+} dB"),
+            Knob::Room => format!("Room: {to}%"),
         };
-        let to = if knob == Knob::Strength { to / 100.0 } else { to };
+        let to = match knob {
+            Knob::Strength | Knob::Room => to / 100.0,
+            Knob::Bass | Knob::Treble => to,
+        };
         self.set_ear(self.settings.tuning.taste().ear().turned(knob, to));
         self.say(told);
     }

@@ -662,6 +662,9 @@ strength = 100
 # Decibels of your own on top, up or down.
 bass = 0
 treble = 0
+# The room around a song, which puts it outside the head on earphones. Percent, up
+# to 200, 0 for none.
+room = 100
 # Headphone correction: empty for none, a built-in name (cmf-buds-pro-2), or
 # the path to an AutoEq ParametricEQ.txt or GraphicEQ.txt file.
 headphones = ""

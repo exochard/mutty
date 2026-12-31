@@ -41,7 +41,7 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
         || is_long
         || matches!(
             spec.name,
-            "seek" | "volume" | "strength" | "bass" | "treble" | "save" | "playlist-name"
+            "seek" | "volume" | "strength" | "bass" | "treble" | "room" | "save" | "playlist-name"
         )
     {
         let example = match spec.name {
@@ -51,6 +51,7 @@ fn rows(app: &App, spec: &Spec, typed: &str) -> Vec<Choice> {
             "strength" => Some(format!("{:.0}", app.settings.tuning.taste().strength * 100.0)),
             "bass" => Some(app.settings.tuning.taste().bass.to_string()),
             "treble" => Some(app.settings.tuning.taste().treble.to_string()),
+            "room" => Some(format!("{:.0}", app.settings.tuning.taste().room * 100.0)),
             "playlist" | "append" => takes.first().cloned(),
             _ => spec.takes.first().map(|s| (*s).to_string()),
         };

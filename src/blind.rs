@@ -48,6 +48,8 @@ pub struct Ear {
     pub strength: f64,
     pub bass: f64,
     pub treble: f64,
+    /// 1 for the room as it is meant.
+    pub room: f64,
 }
 
 impl Ear {
@@ -56,6 +58,7 @@ impl Ear {
             Knob::Strength => &mut self.strength,
             Knob::Bass => &mut self.bass,
             Knob::Treble => &mut self.treble,
+            Knob::Room => &mut self.room,
         } = to;
         self
     }
@@ -68,6 +71,7 @@ impl Ear {
             strength: exact(self.strength * 100.0).clamp(0.0, 200.0) / 100.0,
             bass: exact(self.bass).clamp(-9.0, 9.0),
             treble: exact(self.treble).clamp(-9.0, 9.0),
+            room: exact(self.room * 100.0).clamp(0.0, 200.0) / 100.0,
         }
     }
 }
@@ -94,11 +98,14 @@ impl Question {
 
     /// Those whose two versions differ. A tuning set to nothing is the song itself.
     fn asked(taste: &Taste) -> Vec<Question> {
-        let Ear { strength, bass, treble } = taste.ear();
-        let is_plain = strength == 0.0
-            && bass == 0.0
-            && treble == 0.0
-            && (taste.headphones.is_none() || taste.headphones_strength == 0.0);
+        let Ear {
+            strength,
+            bass,
+            treble,
+            room,
+        } = taste.ear();
+        let has_headphones = taste.headphones.is_some() && taste.headphones_strength > 0.0;
+        let is_plain = [strength, bass, treble, room] == [0.0; 4] && !has_headphones;
         let mut all = Self::ALL.to_vec();
         all.retain(|question| !(is_plain && *question == Question::Tuned));
         all
@@ -586,6 +593,7 @@ mod tests {
         strength: 1.0,
         bass: 0.0,
         treble: 8.0,
+        room: 1.0,
     };
 
     #[test]
@@ -682,6 +690,7 @@ mod tests {
             strength,
             bass: 0.0,
             treble: 0.0,
+            room: 0.0,
             headphones: None,
             headphones_strength: 0.85,
         };

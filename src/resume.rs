@@ -21,7 +21,7 @@ use crate::queue::Queue;
 /// counts too.
 const QUEUE_VERSION: u32 = library::SONG_VERSION * 1000 + 1;
 const PREVIOUS_STAND: u32 = library::SONG_VERSION * 1000 + 2;
-const STAND_VERSION: u32 = PREVIOUS_STAND + 3;
+const STAND_VERSION: u32 = PREVIOUS_STAND + 4;
 /// Between two writings while something changes, for the day the power goes.
 const PACE: Duration = Duration::from_secs(10);
 
@@ -43,13 +43,14 @@ impl<T: PartialEq> Chosen<T> {
     }
 }
 
-/// Strength, bass and treble where they were changed from the settings file, each
+/// Strength, bass, treble and room where they were changed from the settings file, each
 /// by itself.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turned {
     strength: Option<Chosen<f64>>,
     bass: Option<Chosen<f64>>,
     treble: Option<Chosen<f64>>,
+    room: Option<Chosen<f64>>,
 }
 
 impl Turned {
@@ -58,6 +59,7 @@ impl Turned {
             strength: Chosen::new(from.strength, to.strength),
             bass: Chosen::new(from.bass, to.bass),
             treble: Chosen::new(from.treble, to.treble),
+            room: Chosen::new(from.room, to.room),
         }
     }
 
@@ -68,6 +70,7 @@ impl Turned {
             strength: to(&self.strength, file.strength),
             bass: to(&self.bass, file.bass),
             treble: to(&self.treble, file.treble),
+            room: to(&self.room, file.room),
         }
     }
 
@@ -78,6 +81,7 @@ impl Turned {
             strength: from(&self.strength, now.strength),
             bass: from(&self.bass, now.bass),
             treble: from(&self.treble, now.treble),
+            room: from(&self.room, now.room),
         }
     }
 }
@@ -113,7 +117,7 @@ pub struct Saved {
     pub queue_at: u32,
     pub lyric_row: Option<usize>,
     pub headphones: Option<Chosen<String>>,
-    /// Strength, bass and treble, by ear or by hand.
+    /// Strength, bass, treble and room, by ear or by hand.
     pub turned: Turned,
 }
 
@@ -166,10 +170,30 @@ impl Keeper {
     fn read_stand(&self) -> (u64, Saved) {
         let path = self.folder.join("stand");
         read_kept(&path, STAND_VERSION).unwrap_or_else(|| {
-            // Earlier snapshots ended after the headphones, and before that after
-            // the lyric row.
-            if let Some((number, stand, browsing, queue_at, lyric_row, headphones)) =
+            // Earlier snapshots had no room, ended after the headphones, and before
+            // that after the lyric row.
+            if let Some((number, stand, browsing, queue_at, lyric_row, headphones, (strength, bass, treble))) =
                 read_kept(&path, STAND_VERSION - 1)
+            {
+                return (
+                    number,
+                    Saved {
+                        stand,
+                        browsing,
+                        queue_at,
+                        lyric_row,
+                        headphones,
+                        turned: Turned {
+                            strength,
+                            bass,
+                            treble,
+                            room: None,
+                        },
+                    },
+                );
+            }
+            if let Some((number, stand, browsing, queue_at, lyric_row, headphones)) =
+                read_kept(&path, STAND_VERSION - 2)
             {
                 return (
                     number,
@@ -183,7 +207,7 @@ impl Keeper {
                     },
                 );
             }
-            if let Some((number, stand, browsing, queue_at, lyric_row)) = read_kept(&path, STAND_VERSION - 2) {
+            if let Some((number, stand, browsing, queue_at, lyric_row)) = read_kept(&path, STAND_VERSION - 3) {
                 return (
                     number,
                     Saved {
@@ -291,19 +315,38 @@ mod tests {
         let path = keeper.folder.join("stand");
         let phones = Chosen::new(String::new(), "mine.txt".to_string());
         let kept = (7_u64, Stand::default(), Browsing::default(), 3_u32, Some(4_usize));
-        write_whole(&path, &pack(STAND_VERSION - 2, &kept).unwrap()).unwrap();
+        write_whole(&path, &pack(STAND_VERSION - 3, &kept).unwrap()).unwrap();
         let (number, saved) = keeper.read_stand();
         assert_eq!((number, saved.queue_at, saved.lyric_row), (7, 3, Some(4)));
         let kept = (kept.0, kept.1, kept.2, kept.3, kept.4, phones.clone());
-        write_whole(&path, &pack(STAND_VERSION - 1, &kept).unwrap()).unwrap();
+        write_whole(&path, &pack(STAND_VERSION - 2, &kept).unwrap()).unwrap();
         let (number, saved) = keeper.read_stand();
         assert_eq!((number, saved.queue_at, saved.headphones), (7, 3, phones));
         assert_eq!(saved.turned, Turned::default());
+        // Kept by 0.1.2.
+        let bass = Chosen::new(0.0, -2.0);
+        let none = None::<Chosen<f64>>;
+        let kept = (kept.0, kept.1, kept.2, kept.3, kept.4, kept.5, (&none, &bass, &none));
+        write_whole(&path, &pack(STAND_VERSION - 1, &kept).unwrap()).unwrap();
+        let (number, saved) = keeper.read_stand();
+        assert_eq!((number, saved.queue_at), (7, 3));
+        assert_eq!(
+            saved.turned,
+            Turned {
+                bass,
+                ..Turned::default()
+            }
+        );
     }
 
     #[test]
     fn a_value_of_the_tuning_is_let_go_by_itself() {
-        let ear = |strength, bass, treble| Ear { strength, bass, treble };
+        let ear = |strength, bass, treble| Ear {
+            strength,
+            bass,
+            treble,
+            room: 1.0,
+        };
         let turned = Turned::new(ear(1.0, 0.0, 0.0), ear(1.4, -2.0, 0.0));
         assert_eq!(turned.apply(ear(1.0, 0.0, 0.0)), ear(1.4, -2.0, 0.0));
         assert_eq!(

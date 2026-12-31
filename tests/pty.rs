@@ -764,8 +764,13 @@ fn strength_and_tone_set_by_hand_hold_after_a_restart() {
     t.see("Bass: -2 dB");
     t.keys(":strength 140\r");
     t.see("Strength: 140%");
+    t.keys(":room 40\r");
+    t.see("Room: 40%");
     let mut t = t.again(&[music()]);
     t.see("Tides");
+    t.keys(":room");
+    t.see("room 40");
+    t.keys("\x03");
     t.keys(":bass");
     t.see("bass -2");
     // Until the settings file asks for something else.
@@ -927,7 +932,9 @@ fn tones(test: &str, songs: &[&str], secs: u32, tuning: &str, audio: &str) -> (T
         assert!(made.unwrap().success());
         command.arg(song);
     }
-    settings(&home, tuning);
+    // In a room a steady tone gets louder or softer by its pitch, and here two of
+    // them are weighed against each other.
+    settings(&home, &tuning.replace("[tuning]", "[tuning]\nroom = 0"));
     let config = home.join("config/mutty/config.toml");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(config, text.replace("\"null\"", &format!("\"pcm\"\n{audio}"))).unwrap();
@@ -987,6 +994,30 @@ fn live_tuning_reload_reaches_the_playing_song() {
     fs::rename(t.home.join("next"), path).unwrap();
     t.see("Settings loaded");
     sound.until("new bass", &|d| d < -4.);
+}
+
+#[test]
+fn a_room_reaches_the_playing_song() {
+    let (mut t, sound) = tuned("live-room", &["1.flac"], 60);
+    sound.until("bass", &|d| d > 5.);
+    // The tuning is still coming in.
+    let start = Instant::now();
+    let mut dry = sound.difference().unwrap();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = sound.difference().unwrap();
+        if (now - dry).abs() < 0.01 {
+            break;
+        }
+        assert!(start.elapsed() < LIMIT, "it never settles: {now}");
+        dry = now;
+    }
+    t.keys(":room 200\r");
+    t.see("Room: 200%");
+    sound.until("the room", &|d| (d - dry).abs() > 1.);
+    t.keys(":room 0\r");
+    t.see("Room: 0%");
+    sound.until("no room", &|d| (d - dry).abs() < 0.1);
 }
 
 #[test]

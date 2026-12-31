@@ -7,6 +7,7 @@ use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, PoisonError};
 
+pub mod around;
 pub mod chain;
 
 use chain::{Chain, NUMBERS, Recipe, heard};

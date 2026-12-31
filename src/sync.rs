@@ -346,6 +346,7 @@ mod tests {
         strength: 1.0,
         bass: 0.0,
         treble: 0.0,
+        room: 1.0,
         headphones: 42,
         headphones_strength: 0.85,
     };

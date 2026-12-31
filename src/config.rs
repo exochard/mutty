@@ -190,6 +190,8 @@ pub struct Tune {
     /// Decibels on top.
     bass: f64,
     treble: f64,
+    /// Percent of the room around a song.
+    room: f64,
     /// Built-in headphone name (e.g. `cmf-buds-pro-2`) or path to an AutoEq file.
     pub headphones: String,
     /// Percent of the headphone correction curve to apply, 0 to 100.
@@ -219,6 +221,7 @@ impl Tune {
         self.strength = ear.strength * 100.0;
         self.bass = ear.bass;
         self.treble = ear.treble;
+        self.room = ear.room * 100.0;
     }
 
     pub fn taste(&self) -> Taste {
@@ -226,6 +229,7 @@ impl Tune {
             strength: self.strength / 100.0,
             bass: self.bass,
             treble: self.treble,
+            room: self.room / 100.0,
             headphones: self.profile.clone(),
             headphones_strength: self.headphones_strength / 100.0,
         }
@@ -813,10 +817,9 @@ fn check(file: File, theme_name: Option<&str>) -> Result<Settings> {
         (0.0..=100.0).contains(&file.audio.volume),
         "audio.volume goes from 0 to 100"
     );
-    ensure!(
-        (0.0..=200.0).contains(&file.tuning.strength),
-        "tuning.strength goes from 0 to 200"
-    );
+    for (name, share) in [("strength", file.tuning.strength), ("room", file.tuning.room)] {
+        ensure!((0.0..=200.0).contains(&share), "tuning.{name} goes from 0 to 200");
+    }
     ensure!(
         (0.0..=100.0).contains(&file.tuning.headphones_strength),
         "tuning.headphones_strength goes from 0 to 100"

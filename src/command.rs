@@ -25,6 +25,7 @@ pub enum Knob {
     Strength,
     Bass,
     Treble,
+    Room,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +172,7 @@ impl Command {
             Command::Turn(Knob::Strength, to) => format!("tuning strength {to:.0}%"),
             Command::Turn(Knob::Bass, to) => format!("bass {to:+} dB"),
             Command::Turn(Knob::Treble, to) => format!("treble {to:+} dB"),
+            Command::Turn(Knob::Room, to) => format!("room {to:.0}%"),
             Command::Blind => "blind test".into(),
             Command::Playlist(name) => format!("playlist {name}"),
             Command::Append(name) => format!("add to playlist {name}"),
@@ -317,6 +319,9 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             }),
             spec("treble", &["0"], "decibels of treble on top, -9 to 9", |c| {
                 matches!(c, Command::Turn(Knob::Treble, _))
+            }),
+            spec("room", &["100"], "how much room is around the song, up to 200", |c| {
+                matches!(c, Command::Turn(Knob::Room, _))
             }),
             spec("shuffle", &[], "in any order, or as they stand", |c| {
                 matches!(c, Command::Shuffle)
@@ -492,7 +497,7 @@ impl Spec {
     pub fn takes_any(&self) -> bool {
         matches!(
             self.name,
-            "seek" | "volume" | "headphones" | "strength" | "bass" | "treble" | "save" | "playlist-name"
+            "seek" | "volume" | "headphones" | "strength" | "bass" | "treble" | "room" | "save" | "playlist-name"
         )
     }
 
@@ -560,7 +565,7 @@ fn seek(word: &str) -> Option<Seek> {
 fn turn(knob: Knob, word: &str) -> Option<Command> {
     let to: f64 = word.trim_end_matches('%').parse().ok()?;
     let reach = match knob {
-        Knob::Strength => 0.0..=200.0,
+        Knob::Strength | Knob::Room => 0.0..=200.0,
         Knob::Bass | Knob::Treble => -9.0..=9.0,
     };
     reach.contains(&to).then_some(Command::Turn(knob, to))
@@ -593,6 +598,7 @@ impl FromStr for Command {
             ["strength", to] => turn(Knob::Strength, to),
             ["bass", to] => turn(Knob::Bass, to),
             ["treble", to] => turn(Knob::Treble, to),
+            ["room", to] => turn(Knob::Room, to),
             ["playlist" | "pl", ref rest @ ..] if !rest.is_empty() => Some(Command::Playlist(rest.join(" "))),
             ["append", ref rest @ ..] => Some(Command::Append(rest.join(" "))),
             ["unlist"] => Some(Command::Unlist),
@@ -722,6 +728,8 @@ mod tests {
         );
         assert_eq!("hp off".parse(), Ok(Command::Headphones("off".into())));
         assert_eq!("bass -2".parse(), Ok(Command::Turn(Knob::Bass, -2.0)));
+        assert_eq!("room 60".parse(), Ok(Command::Turn(Knob::Room, 60.0)));
+        assert!("room 201".parse::<Command>().is_err());
         assert_eq!("strength 140%".parse(), Ok(Command::Turn(Knob::Strength, 140.0)));
         assert!("treble nan".parse::<Command>().is_err() && "bass 10".parse::<Command>().is_err());
     }

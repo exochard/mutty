@@ -14,6 +14,8 @@
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
+use crate::around::Around;
+
 /// A moment of left and right.
 pub type Pair = [f64; 2];
 
@@ -106,6 +108,8 @@ pub struct Recipe {
     /// Mid/Side clarity staging: sub-bass center anchor, side low-mid
     /// de-congestion, and side air shimmer (bit-exact identity on mono).
     pub stage: f32,
+    /// How loud the room around the song is.
+    pub around: f32,
     /// Decibels that make the treated song as loud as it should be.
     pub level: f32,
     /// The same for the song as it is.
@@ -129,9 +133,10 @@ const UNMASK: usize = STRIKE + 2;
 const DETAIL: usize = STRIKE + 3;
 const ROOM: usize = STRIKE + 4;
 const STAGE: usize = STRIKE + 5;
-const LEVEL: usize = STRIKE + 6;
-const BARE_LEVEL: usize = STRIKE + 7;
-const MIX: usize = STRIKE + 8;
+const AROUND: usize = STRIKE + 6;
+const LEVEL: usize = STRIKE + 7;
+const BARE_LEVEL: usize = STRIKE + 8;
+const MIX: usize = STRIKE + 9;
 
 impl Recipe {
     /// The song as it is, but for the limiter.
@@ -150,6 +155,7 @@ impl Recipe {
         detail: 0.0,
         room: 0.0,
         stage: 0.0,
+        around: 0.0,
         level: 0.0,
         bare_level: 0.0,
         mix: 1.0,
@@ -176,6 +182,7 @@ impl Recipe {
             self.detail,
             self.room,
             self.stage,
+            self.around,
             self.level,
             self.bare_level,
             self.mix,
@@ -208,6 +215,7 @@ impl Recipe {
             detail,
             room,
             stage,
+            around,
             level,
             bare_level,
             mix,
@@ -224,6 +232,7 @@ impl Recipe {
             detail,
             room,
             stage,
+            around,
             level,
             bare_level,
             mix,
@@ -294,7 +303,7 @@ impl Filter {
     }
 
     /// Low and high pass of the first order. The two add up to what went in.
-    fn gentle(rate: f64, at: f64) -> [Self; 2] {
+    pub(crate) fn gentle(rate: f64, at: f64) -> [Self; 2] {
         if at >= rate * 0.49 {
             return [Self::IDENTITY, Self::default()];
         }
@@ -949,6 +958,8 @@ pub struct Chain {
     waiting: Delay,
     lift: Lift,
     room: Room,
+    /// Only while there is one: it costs as much as all the rest.
+    around: Option<Box<Around>>,
     bare: Delay,
     limiter: Limiter,
 }
@@ -995,6 +1006,7 @@ impl Chain {
             waiting: Delay::new(ahead),
             lift: Lift::new(rate),
             room: Room::new(rate),
+            around: (recipe.around > 0.).then(|| Box::new(Around::new(rate))),
             bare: Delay::new(ahead),
             limiter: Limiter::new(rate),
         };
@@ -1020,6 +1032,9 @@ impl Chain {
         self.recipe = recipe;
         for (value, goal) in self.values.iter_mut().zip(recipe.to_numbers()) {
             value.goal = goal.into();
+        }
+        if recipe.around > 0. && self.around.is_none() {
+            self.around = Some(Box::new(Around::new(self.rate)));
         }
     }
 
@@ -1076,6 +1091,9 @@ impl Chain {
             self.tune_hp();
         }
         let levels = [LEVEL, BARE_LEVEL, PREAMP].map(|i| factor(self.values[i].now));
+        if self.values[AROUND].now == 0. && self.values[AROUND].goal == 0. {
+            self.around = None;
+        }
         if self.gliding {
             self.level_steps = std::array::from_fn(|i| (levels[i] - self.levels[i]) / self.millisecond as f64);
             self.mix.1 = (self.values[MIX].now - self.mix.0) / self.millisecond as f64;
@@ -1155,6 +1173,11 @@ impl Chain {
         });
         sound = self.lift.pass(self.waiting.pass(sound), gains);
         sound = self.room.pass(sound, room, stage);
+        if let Some(around) = &mut self.around {
+            let back = around.pass(sound);
+            let share = self.values[AROUND].now;
+            sound = [sound[0] + back[0] * share, sound[1] + back[1] * share];
+        }
 
         // Stage 2: hardware calibration (after dynamics so detection always
         // responds to the music, never to headphone EQ).
@@ -1368,6 +1391,7 @@ mod tests {
             unmask: 0.8,
             detail: 0.3,
             stage: 0.7,
+            around: 0.2,
             ..Recipe::PLAIN
         }
     }
@@ -1713,6 +1737,39 @@ mod tests {
             assert_eq!(chain.values[HP_TONE].now, f64::from(recipe.hp_tone[0]));
             assert_eq!(chain.hp_active, recipe != Recipe::PLAIN);
         }
+    }
+
+    #[test]
+    fn a_room_comes_and_goes_without_a_step_and_leaves_nothing() {
+        let with = |around| Recipe {
+            around,
+            glide: 0.1,
+            ..Recipe::PLAIN
+        };
+        let mut chain = Chain::new(RATE, with(0.0));
+        let mut plain = Chain::new(RATE, Recipe::PLAIN);
+        assert_eq!(chain.latency(), plain.latency());
+        let (mut before, mut most, mut room) = (0.0, 0.0f64, 0.0f64);
+        for (i, v) in tone(400.0, 0.3, 6.0).enumerate() {
+            match i {
+                48_000 => chain.follow(with(0.173)),
+                144_000 => chain.follow(with(0.0)),
+                _ => {}
+            }
+            let rest = chain.pass([v, v])[0] - plain.pass([v, v])[0];
+            most = most.max(f64::abs(rest - before));
+            before = rest;
+            if (96_000..144_000).contains(&i) {
+                room = room.max(rest.abs());
+            }
+            if !(48_000..160_000).contains(&i) {
+                assert_eq!(rest, 0.0, "{i}");
+            }
+        }
+        assert!(room > 0.01, "{room}");
+        // No steeper than a tone of that size is by itself.
+        assert!(most < 1.5 * room * TAU * 400.0 / RATE, "{most} {room}");
+        assert!(chain.around.is_none());
     }
 
     #[test]
