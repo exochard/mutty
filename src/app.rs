@@ -1079,6 +1079,7 @@ impl App {
         self.tab = self.tab.min(self.settings.tabs.len() - 1);
         let (old, new) = (before.audio, self.settings.audio.clone());
         if new.replaygain != old.replaygain {
+            self.settle();
             self.even_out();
             self.follow();
         }
@@ -1330,7 +1331,7 @@ impl App {
         }
         let is_gone = |song: &Arc<Song>| gone.contains(song.path.as_path());
         self.marked.retain(|song| !is_gone(song));
-        self.catch_up();
+        self.settle();
         self.playback.failed = None;
         let row = self.queue.place(self.queue_at);
         let above = |place: &usize| self.queue.song(*place).is_some_and(is_gone);
@@ -1468,7 +1469,9 @@ impl App {
                     Some(to) => self.go_to(to),
                     None => self.read_position(),
                 }
-                // Its filter is new, and may not know what was sent before.
+                // Its filter is new, and may not know what was sent before. Nor may
+                // it have the loudness that was set while it was being opened.
+                self.even_out();
                 self.adjust();
             }
             // Another song has been chosen since.
@@ -1548,9 +1551,34 @@ impl App {
         }
     }
 
+    /// Leave mpv nothing to go on to, and catch up with it. From here on it stays at
+    /// the song that is on, so what is changed belongs to that one, until `follow`
+    /// lines up what comes next: whoever calls this calls that too.
+    fn settle(&mut self) {
+        while let Some((next, _)) = self.playback.next
+            && self.take_back() == Some(true)
+        {
+            self.started(next);
+        }
+    }
+
+    /// Whether mpv has begun the next song, which is taken back if not. Nothing is
+    /// known where mpv refuses.
+    fn take_back(&mut self) -> Option<bool> {
+        let next = self.playback.next.map(|(next, _)| next);
+        let has_begun = self.engine.take_back(self.playback.entry, next);
+        let has_begun = self.check(has_begun)?;
+        if !has_begun {
+            self.playback.next = None;
+            self.playback.next_end = None;
+            self.playback.next_filter = None;
+        }
+        Some(has_begun)
+    }
+
     /// Change what comes when, and tell mpv.
     fn reorder<T>(&mut self, change: impl FnOnce(&mut Queue) -> T) -> T {
-        self.catch_up();
+        self.settle();
         self.playback.failed = None;
         let result = change(&mut self.queue);
         self.follow();
@@ -2176,7 +2204,7 @@ impl App {
                     if old.is_some() {
                         self.stop_phone_live(false);
                         self.phone.disconnected();
-                        self.catch_up();
+                        self.settle();
                         let gone = paths(self.phone.catalog.songs.iter());
                         self.marked.retain(|s| !s.on_phone());
                         self.playback.failed = None;
@@ -2320,13 +2348,9 @@ impl App {
         if !self.playback.is_playing() {
             return;
         }
-        let cleared = self.engine.clear_next();
-        let Some(kept) = self.check(cleared) else {
-            return;
-        };
-        if self.playback.next.is_some_and(|(next, _)| kept == Some(next)) {
-            // mpv has gone on, so this would be lined up after the wrong song. The
-            // news of it is on its way, and with it this is asked for again.
+        // Where mpv has gone on, this would be lined up after the wrong song. The news
+        // of it is on its way, and with it this is asked for again.
+        if self.take_back() != Some(false) {
             return;
         }
         let current = self.queue.current().cloned();
@@ -2447,6 +2471,10 @@ impl App {
         let is_there = self.playback.is_playing() && self.engine.entry() == self.playback.entry;
         let song = self.queue.current().filter(|_| is_there);
         let has = self.playback.filter.as_deref();
+        if song.is_some() && has.is_some() != self.tuning.is_on {
+            // Songs were tuned, or no longer, while this one was being opened.
+            return self.put_filter();
+        }
         if let Some(filter) = song.and_then(|song| self.tuning.renewed(song, &self.settings.tuning.taste(), has)) {
             return self.set_filter(Some(filter));
         }
@@ -2457,7 +2485,8 @@ impl App {
 
     /// Give the song that plays the filter it should have, or take it away.
     fn put_filter(&mut self) {
-        let Some(song) = self.queue.current().filter(|_| self.playback.is_playing()) else {
+        let is_there = self.playback.is_playing() && self.engine.entry() == self.playback.entry;
+        let Some(song) = self.queue.current().filter(|_| is_there) else {
             return;
         };
         self.set_filter(self.tuning.filter(song, &self.settings.tuning.taste(), None));
@@ -2487,8 +2516,8 @@ impl App {
         }
         self.tuning.is_on = on;
         self.tuning.is_raw = false;
+        self.settle();
         self.even_out();
-        self.catch_up();
         self.put_filter();
         self.follow();
         true
@@ -2724,7 +2753,7 @@ impl App {
     /// Change what comes when, so that it can be taken back. Moves of one part
     /// in a row are one change, and what changes nothing is none.
     fn alter<T>(&mut self, told: String, moved: Option<u32>, change: impl FnOnce(&mut Queue) -> T) -> T {
-        self.catch_up();
+        self.settle();
         self.playback.failed = None;
         let before = self.queue.clone();
         let result = change(&mut self.queue);
@@ -2784,7 +2813,7 @@ impl App {
     }
 
     fn restore(&mut self, before: Before) {
-        self.catch_up();
+        self.settle();
         match before.sound {
             Sound::Same => {
                 self.playback.failed = None;
@@ -2797,7 +2826,11 @@ impl App {
             }
             Sound::Cut { at, paused } => {
                 self.queue.restore(before.queue);
-                self.play_from(self.queue.at().unwrap_or(0), at);
+                match self.queue.len() {
+                    // They went with the phone, and what plays was not among them.
+                    0 => self.halt(),
+                    _ => self.play_from(self.queue.at().unwrap_or(0), at),
+                }
                 if paused {
                     self.hold(true);
                 }

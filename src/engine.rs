@@ -213,11 +213,12 @@ impl Engine {
         self.mpv.playing()
     }
 
-    /// Take back what comes next. mpv keeps the song it has reached, and has
-    /// nothing to go on to after it, so the answer stays true.
-    pub fn clear_next(&self) -> Result<Option<EntryId>, mpv::Error> {
-        self.mpv.command(&["playlist-clear"])?;
-        Ok(self.mpv.chosen())
+    /// Take back what was lined up after the song `on`, so that mpv has nothing to
+    /// go on to. Whether it had gone on to it before, and maybe through it.
+    pub fn take_back(&self, on: Option<EntryId>, next: Option<EntryId>) -> Result<bool, mpv::Error> {
+        // Nothing but the next song can come after this one, so with this one gone
+        // it has begun.
+        Ok(self.mpv.clear_others()? != on && next.is_some())
     }
 
     /// Line up what follows the song that plays, once nothing else does.
@@ -362,4 +363,97 @@ fn property(id: u64, value: PropValue) -> Option<Update> {
         // Between files the properties have no value.
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folder::Folder;
+    use std::time::{Duration, Instant};
+
+    /// Silence of this length, and what plays it.
+    fn songs(name: &str, lengths: [f64; 3]) -> (Folder, [std::path::PathBuf; 3], Engine) {
+        let folder = Folder::new(name);
+        let files = [0, 1, 2].map(|at| {
+            let size = (lengths[at] * 8000.0) as u32 * 2;
+            let mut wave = Vec::from(*b"RIFF");
+            wave.extend((36 + size).to_le_bytes());
+            wave.extend(b"WAVEfmt ");
+            wave.extend(16u32.to_le_bytes());
+            wave.extend([1, 0, 1, 0]);
+            wave.extend(8000u32.to_le_bytes());
+            wave.extend(16000u32.to_le_bytes());
+            wave.extend([2, 0, 16, 0]);
+            wave.extend(b"data");
+            wave.extend(size.to_le_bytes());
+            wave.resize(wave.len() + size as usize, 0);
+            let file = folder.join(format!("{at}.wav"));
+            std::fs::write(&file, wave).unwrap();
+            file
+        });
+        let audio = Audio {
+            volume: 100.0,
+            replaygain: ReplayGain::No,
+            output: "null".into(),
+        };
+        let engine = Engine::start(&audio, std::sync::mpsc::channel::<EngineEvent>().0).unwrap();
+        (folder, files, engine)
+    }
+
+    fn play(file: &Path) -> Play<'_> {
+        Play {
+            file,
+            start: None,
+            end: None,
+            filter: None,
+        }
+    }
+
+    fn until(engine: &Engine, entry: Option<EntryId>) {
+        let start = Instant::now();
+        while engine.entry() != entry {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", engine.entry());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn mpv_does_not_go_on_to_what_was_taken_back() {
+        let (_folder, [a, b, c], mut engine) = songs("mutty-taken-back", [60.0; 3]);
+        let on = Some(engine.open(play(&a)).unwrap());
+        let next = engine.follow_with(Some(play(&b))).unwrap();
+        until(&engine, on);
+        assert!(!engine.take_back(on, next).unwrap());
+        // To its end, once it is open.
+        let start = Instant::now();
+        while engine.entry() == on {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            let _ = engine.seek(100.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        until(&engine, None);
+        // However late it comes, it is what plays.
+        let next = engine.follow_with(Some(play(&c))).unwrap();
+        until(&engine, next);
+    }
+
+    #[test]
+    fn a_song_that_has_begun_is_not_taken_back() {
+        let (_folder, [a, b, _], mut engine) = songs("mutty-begun", [0.1, 60.0, 0.1]);
+        let on = Some(engine.open(play(&a)).unwrap());
+        let next = engine.follow_with(Some(play(&b))).unwrap();
+        until(&engine, next);
+        assert!(engine.take_back(on, next).unwrap());
+        assert_eq!(engine.entry(), next);
+    }
+
+    #[test]
+    fn a_song_that_is_over_already_had_begun() {
+        let (_folder, [a, _, b], mut engine) = songs("mutty-over", [0.1, 60.0, 0.5]);
+        let on = Some(engine.open(play(&a)).unwrap());
+        let next = engine.follow_with(Some(play(&b))).unwrap();
+        until(&engine, next);
+        until(&engine, None);
+        assert!(engine.take_back(on, next).unwrap());
+    }
 }

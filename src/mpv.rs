@@ -104,6 +104,9 @@ mod ffi {
             format: c_int,
         ) -> c_int;
         pub fn mpv_get_property(ctx: *mut MpvHandle, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+        pub fn mpv_command_string(ctx: *mut MpvHandle, args: *const c_char) -> c_int;
+        pub fn mpv_get_property_string(ctx: *mut MpvHandle, name: *const c_char) -> *mut c_char;
+        pub fn mpv_free(data: *mut c_void);
         pub fn mpv_wait_event(ctx: *mut MpvHandle, timeout: f64) -> *mut MpvEvent;
         pub fn mpv_wakeup(ctx: *mut MpvHandle);
     }
@@ -293,9 +296,26 @@ impl Mpv {
         self.entry_at(c"playlist-playing-pos")
     }
 
-    /// The entry mpv has chosen, which between two songs it has yet to open.
-    pub fn chosen(&self) -> Option<EntryId> {
-        self.entry_at(c"playlist-current-pos")
+    /// Take away every entry but the one mpv has chosen, which between two songs it
+    /// has yet to open, and tell which that was. mpv runs both commands before it
+    /// does anything else, so it cannot go on in between. The title is only where
+    /// the answer is kept: without a terminal nothing else is done with it.
+    pub fn clear_others(&self) -> Result<Option<EntryId>, Error> {
+        let both = c"set term-title \"${?playlist/0/current==yes:${=playlist/0/id}}\
+            ${?playlist/1/current==yes:${=playlist/1/id}}\"; playlist-clear";
+        // SAFETY: live handle and NUL-terminated text.
+        let code = unsafe { ffi::mpv_command_string(self.raw(), both.as_ptr()) };
+        check(code, || "playlist-clear".into())?;
+        // SAFETY: as above.
+        let told = unsafe { ffi::mpv_get_property_string(self.raw(), c"term-title".as_ptr()) };
+        if told.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: mpv gave a NUL-terminated text, which is copied before it is freed.
+        let id = unsafe { CStr::from_ptr(told) }.to_string_lossy().parse();
+        // SAFETY: it is not used from here on.
+        unsafe { ffi::mpv_free(told.cast()) };
+        Ok(id.ok().map(EntryId))
     }
 
     fn entry_at(&self, place: &CStr) -> Option<EntryId> {
