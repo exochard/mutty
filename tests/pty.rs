@@ -727,8 +727,20 @@ fn a_blind_test_is_done_with_a_finger() {
     t.until("one below the other", |text| text.contains("End esc") && !is_row(text));
     t.resize(8, 24);
     t.until("hardly anything", |text| !text.contains("No difference"));
+    t.resize(26, 11);
+    t.until("the words and all answers", |text| {
+        [" A ", " B ", "1 of 32", "This one", "No difference", "End esc"]
+            .iter()
+            .all(|word| text.contains(word))
+    });
     t.resize(100, 12);
     t.until("a row of answers", is_row);
+    for (wide, high) in [(100, 11), (100, 12)] {
+        t.resize(wide, high);
+        t.until("both versions and a row of answers", |text| {
+            is_row(text) && text.contains(" A ") && text.contains(" B ")
+        });
+    }
     let low = t.find("This one");
     t.click(low);
     t.see("2 of 32");
@@ -746,6 +758,32 @@ fn a_blind_test_is_done_with_a_finger() {
     std::thread::sleep(Duration::from_millis(300));
     t.resize(8, 24);
     t.until("hardly anything", |text| !text.contains("Nothing changes"));
+    // The picks stay beside the whole names of what they are for.
+    let picks = |text: &str, many: usize| {
+        let rows = ["sound", "strength", "bass", "treble"].map(|label| {
+            let row = text.lines().find(|line| line.trim().starts_with(label));
+            let counts = row
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter(|word| word.len() == 1);
+            counts.filter_map(|word| word.parse::<u32>().ok()).collect::<Vec<_>>()
+        });
+        rows.iter().all(|row| row.len() == many)
+    };
+    t.resize(37, 48);
+    t.until("all picks in a narrow window", |text| {
+        picks(text, 3)
+            && ["tuned", "140%", "-2 dB", "+2 dB", "same"]
+                .iter()
+                .all(|name| text.contains(name))
+    });
+    t.resize(30, 48);
+    t.until("the picks of both versions", |text| {
+        picks(text, 2)
+            && ["tuned", "140%", "-2 dB", "+2 dB"]
+                .iter()
+                .all(|name| text.contains(name))
+    });
     t.resize(48, 15);
     t.see("Close esc");
     t.resize(48, 48);

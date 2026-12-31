@@ -67,16 +67,24 @@ impl Passage {
 
     /// How loud all versions of it can be, or the raw one of a quiet song would
     /// give itself away beside the other questions.
-    pub fn level(&self, taste: &Taste, is_equalizer: bool) -> Result<f64> {
-        let [raw, tuned] = [None, Some(taste)].map(|taste| total(&self.version(taste, is_equalizer)));
+    pub fn level(&self, taste: &Taste, is_equalizer: bool, cancelled: &AtomicBool) -> Result<f64> {
+        let [raw, tuned] = self
+            .made([None, Some(taste)], is_equalizer, cancelled)?
+            .map(|sound| total(&sound));
         Ok(raw.zip(tuned).map(|(raw, tuned)| raw.min(tuned)).context("silent")? - SPARE)
     }
 
     /// Both versions at this level, or both at that of the quieter one where it is
     /// below. Where mpv's equalizer stands in for the filter they have no more than
     /// it plays.
-    pub fn versions(&self, tastes: [Option<&Taste>; 2], is_equalizer: bool, level: f64) -> Result<[Sound; 2]> {
-        let made = tastes.map(|taste| self.version(taste, is_equalizer));
+    pub fn versions(
+        &self,
+        tastes: [Option<&Taste>; 2],
+        is_equalizer: bool,
+        level: f64,
+        cancelled: &AtomicBool,
+    ) -> Result<[Sound; 2]> {
+        let made = self.made(tastes, is_equalizer, cancelled)?;
         let [Some(a), Some(b)] = made.each_ref().map(|sound| total(sound)) else {
             anyhow::bail!("silent");
         };
@@ -87,6 +95,16 @@ impl Passage {
             at += 1;
             sound.iter().map(|pair| pair.map(|v| (v * down) as f32)).collect()
         }))
+    }
+
+    /// Each version takes long enough to be a burden once nobody waits for it.
+    fn made(&self, tastes: [Option<&Taste>; 2], is_equalizer: bool, cancelled: &AtomicBool) -> Result<[Vec<Pair>; 2]> {
+        let mut made = [Vec::new(), Vec::new()];
+        for (made, taste) in made.iter_mut().zip(tastes) {
+            ensure!(!cancelled.load(Ordering::Relaxed), "nobody waits for it");
+            *made = self.version(taste, is_equalizer);
+        }
+        Ok(made)
     }
 
     /// With its ends faded. `None` for the song as it is. It takes the same way
@@ -168,9 +186,16 @@ mod tests {
             headphones_strength: 0.85,
         };
         let [less, more] = [taste(-2.0), taste(2.0)];
-        let level = passage.level(&more, false).unwrap();
-        let [raw, tuned] = passage.versions([None, Some(&more)], false, level).unwrap();
-        let [low, high] = passage.versions([Some(&less), Some(&more)], false, level).unwrap();
+        let level = passage.level(&more, false, &AtomicBool::new(false)).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(passage.level(&more, false, &cancelled).is_err());
+        assert!(passage.versions([None, Some(&more)], false, level, &cancelled).is_err());
+        let [raw, tuned] = passage
+            .versions([None, Some(&more)], false, level, &AtomicBool::new(false))
+            .unwrap();
+        let [low, high] = passage
+            .versions([Some(&less), Some(&more)], false, level, &AtomicBool::new(false))
+            .unwrap();
         // The song is quiet, and nothing tells the question with the raw one.
         assert!((loudness(&raw) - loudness(&low)).abs() < 0.1);
         // Without its tone nothing is left of a tuning that is an equalizer's.
@@ -183,7 +208,9 @@ mod tests {
             ..recipe
         };
         assert!(bare(equalized(recipe)) == Recipe::PLAIN && bare(recipe) != Recipe::PLAIN);
-        let [_, by_equalizer] = passage.versions([None, Some(&more)], true, level).unwrap();
+        let [_, by_equalizer] = passage
+            .versions([None, Some(&more)], true, level, &AtomicBool::new(false))
+            .unwrap();
         assert!(by_equalizer != tuned);
         for [a, b] in [[&raw, &tuned], [&low, &high], [&raw, &by_equalizer]] {
             assert_eq!([a.len(), b.len()], [LONGEST; 2]);

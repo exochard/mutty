@@ -112,8 +112,16 @@ fn question(c: &mut Canvas, app: &App, (blind, more): (&Blind, u16), text: Cells
         color: c.colors.line,
         lit: Some((blind.progress(), c.colors.accent(c.colors.now))),
     };
-    c.stretches(text, bottom, app.settings.symbols.line, &[line]);
-    let top = by + 2;
+    // A low window has no free rows around A and B, and a lower one no line.
+    // Which of them sounds has to show before one is picked.
+    let top = if by + 2 < bottom { by + 2 } else { by + 1 };
+    if bottom > by + 1 {
+        c.stretches(text, bottom, app.settings.symbols.line, &[line]);
+    }
+    // The answers begin two rows below the line.
+    if top > bottom + 1 {
+        return;
+    }
     let rows = (bottom - 1 - top).max(1) as u16;
     let field = text.width.saturating_sub(2) / 2;
     for (at, letter) in ["A", "B"].into_iter().enumerate() {
@@ -174,24 +182,37 @@ fn result(c: &mut Canvas, blind: &Blind, more: u16, text: Cells, y: i32) {
     let all: &[End] = if steady.is_empty() { &NOTHING } else { &DONE };
     let last = (by + 8 + i32::from(more)).min(i32::from(c.clip.bottom()) - 1);
     let first = ends(c, more, all, text, last);
-    let label = 10.min(text.width / 4);
-    let column = (text.width - label) / 3;
-    let versions = findings.iter().flat_map(|finding| &finding.versions);
-    let count = versions.map(|name| width(name) as u16 + 1).max().unwrap_or(0);
+    // Room for the longest label and the space after it.
+    let label = (text.width / 4).clamp(9, 10);
+    let column = text.width.saturating_sub(label) / 3;
+    // The widest name of each version, and with it a space, the picks and a space.
+    let widest = |at: usize| findings.iter().map(|finding| width(&finding.versions[at]) as u16).max();
+    let mut names = [widest(0).unwrap_or(0), widest(1).unwrap_or(0), width("same") as u16];
+    let most = names.into_iter().max().unwrap_or(0);
+    let mut columns = [column; 3];
+    let mut shown = 3;
+    if most + 3 <= column {
+        names = [most; 3];
+    } else {
+        // Each as wide as it has to be, and without the last where that is too much.
+        columns = names.map(|name| name + 3);
+        if label + columns.iter().sum::<u16>() - 1 > text.width {
+            shown = 2;
+        }
+    }
     for (finding, y) in findings.iter().zip(by + 2..first) {
         c.text(text, y, finding.question.label(), c.colors.quiet);
         let [less, more] = &finding.versions;
-        for (at, name) in [less.as_str(), more, "same"].into_iter().enumerate() {
-            let place = Cells {
-                x: text.x + label + column * at as u16,
-                width: column.saturating_sub(1),
-            };
+        let mut x = label;
+        for (at, name) in [less.as_str(), more, "same"].into_iter().enumerate().take(shown) {
+            let place = text.within(x, 0);
+            x += columns[at];
             let look = match finding.steady == Some(at) {
                 true => bold(c.colors.accent(c.colors.now)),
                 false => c.colors.text.into(),
             };
             c.text(place, y, name, look);
-            c.text(place.within(count, 0), y, &finding.picks[at].to_string(), look);
+            c.text(place.within(names[at] + 1, 0), y, &finding.picks[at].to_string(), look);
         }
     }
 }

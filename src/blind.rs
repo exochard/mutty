@@ -253,6 +253,8 @@ impl Blind {
     /// Show what has been found out by now.
     pub fn end(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        // Whoever makes the rounds may be waiting for room for the next one.
+        self.rounds = sync_channel(1).1;
         self.player = None;
         self.round = None;
         self.is_over = true;
@@ -391,7 +393,7 @@ fn prepare(
         }
         // One that cannot be used is passed over, and named if none can.
         let found = Passage::find(&song.path, cancelled).and_then(|passage| {
-            let level = passage.level(taste, is_equalizer)?;
+            let level = passage.level(taste, is_equalizer, cancelled)?;
             Ok((passage, level))
         });
         let (passage, level) = match found {
@@ -409,7 +411,7 @@ fn prepare(
                 return;
             }
             let tastes = question.versions(taste.ear()).map(|ear| ear.map(|ear| taste.with(ear)));
-            let sounds = match passage.versions(tastes.each_ref().map(Option::as_ref), is_equalizer, level) {
+            let sounds = match passage.versions(tastes.each_ref().map(Option::as_ref), is_equalizer, level, cancelled) {
                 Ok(sounds) => Arc::new(sounds),
                 Err(error) => {
                     why = Some(format!("{} · {error:#}", song.title));
