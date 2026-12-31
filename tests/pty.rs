@@ -270,6 +270,12 @@ impl Term {
         }
     }
 
+    /// For what the text does not tell, like which cells are lit.
+    #[track_caller]
+    fn until_screen(&self, what: &str, test: impl Fn(&vt100::Screen) -> bool) {
+        self.until(what, |_| test(self.screen.lock().unwrap().screen()));
+    }
+
     #[track_caller]
     fn see(&self, wanted: &str) -> String {
         self.until(wanted, |text| text.contains(wanted))
@@ -839,7 +845,12 @@ fn a_blind_test_takes_over_what_is_picked_by_ear() {
         t.see(&format!("{at} of 32"));
         std::thread::sleep(Duration::from_millis(250));
         let a = bass();
+        // In the block of A, which is lit while A is heard.
+        let (x, y) = t.find("This one");
         t.keys("l");
+        // What sounds follows the screen by what the buffers hold. It would follow
+        // the key by that and by however long the player takes to get to it.
+        t.until_screen("B is heard", |screen| !screen.cell(y - 4, x).unwrap().inverse());
         let b = bass();
         t.keys(match b - a {
             more if more > 0.5 => "\r",
