@@ -22,6 +22,8 @@ const GAP: u16 = 5;
 /// Rows of the letters in the title, and of A and B.
 const TITLE: u16 = 4;
 const LETTER: u16 = 8;
+/// Cells of the longest word in it.
+const WORD: u16 = 8;
 /// The least cells between two things that can be done.
 const APART: u16 = 3;
 
@@ -50,7 +52,10 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
     };
     if blind.is_over {
         let width = (WIDE + 2 + 2 * PAD).min(window.width);
-        let table = table(&blind.findings(), width.saturating_sub(2 + 2 * PAD));
+        let inner = width.saturating_sub(2);
+        // Where the longest word needs it, less is left free beside it.
+        let pad = PAD.min(inner.saturating_sub(WORD) / 2);
+        let table = table(&blind.findings(), inner - 2 * pad);
         // As high as the usual four rows need, and higher where there are more.
         let height = (RESULT + more + table.len() as u16 - 4).min(window.height);
         c.step_back(&app.placed, None, None);
@@ -66,8 +71,8 @@ pub fn draw(c: &mut Canvas, app: &App, window: Rect) {
             c,
             (blind, more),
             &table,
-            Cells::of(area).within(PAD, PAD),
-            i32::from(area.y) + 1,
+            Cells::of(area).within(pad, pad),
+            i32::from(area.y),
         );
     }
     let area = c.open_box(window, "Blind test");
@@ -181,17 +186,23 @@ fn result(c: &mut Canvas, (blind, more): (&Blind, u16), table: &[Row], text: Cel
         }
     };
     let all: &[End] = if steady.is_empty() { &NOTHING } else { &DONE };
-    let below = i32::from(more) + 4 + table.len() as i32;
+    let rows = table.len() as i32;
+    let below = i32::from(more) + 5 + rows;
     let last = (y + i32::from(TITLE) + below).min(i32::from(c.clip.bottom()) - 1);
     let first = ends(c, more, all, text, last);
-    // In a low window the picks take the rows that keep the heading apart.
-    let fits = y + i32::from(TITLE) + 2 + table.len() as i32 <= first;
-    let (title, apart) = if fits { (TITLE, 2) } else { (1, 1) };
-    c.standing(text, y, &told, title, bold(c.colors.bright));
-    let by = y + i32::from(title);
-    let (answered, (_, all)) = (blind.answered(), blind.count());
+    // From where the picks stand: below the heading, close to it where that makes
+    // room for them, and instead of it where nothing else does.
+    let large = y + 1 + i32::from(TITLE) + 2;
+    let small = y + 3;
+    let (from, title) = if large + rows <= first {
+        (large, Some(TITLE))
+    } else if small < first {
+        (small, Some(1))
+    } else {
+        (y, None)
+    };
     // Those that still have no room are scrolled to.
-    let room = (first - by - apart).max(0) as usize;
+    let room = (first - from).max(0) as usize;
     let most = table.len().saturating_sub(room);
     let top = blind.top.get().min(most);
     blind.top.set(top);
@@ -201,10 +212,17 @@ fn result(c: &mut Canvas, (blind, more): (&Blind, u16), table: &[Row], text: Cel
         .filter_map(|(is_more, arrow)| is_more.then_some(arrow))
         .collect();
     let arrows = arrows.join(" ");
-    let told = format!("{answered} of {all} answered");
-    c.text(text.within(0, width(&arrows) as u16 + 1), by, &told, c.colors.quiet);
-    c.at_right(text, by, &arrows, c.colors.text);
-    for (row, y) in table[top..].iter().take(room).zip(by + apart..) {
+    if let Some(title) = title {
+        c.standing(text, y + 1, &told, title, bold(c.colors.bright));
+        let by = y + 1 + i32::from(title);
+        let (answered, (_, all)) = (blind.answered(), blind.count());
+        let told = format!("{answered} of {all} answered");
+        c.text(text.within(0, width(&arrows) as u16 + 1), by, &told, c.colors.quiet);
+        c.at_right(text, by, &arrows, c.colors.text);
+    } else if more == 0 {
+        c.at_right(text, last, &arrows, c.colors.text);
+    }
+    for (row, y) in table[top..].iter().take(room).zip(from..) {
         for (x, told, look) in row {
             let look = match look {
                 Look::Label => c.colors.quiet,
@@ -262,7 +280,13 @@ fn table(findings: &[Finding], room: u16) -> Vec<Row> {
             };
             let count = x + 1 + if is_beside { names_wide[at] } else { most };
             row.push((x, name, look()));
-            row.push((count, finding.picks[at].to_string(), look()));
+            if !is_beside && most + 2 > room {
+                // Not even beside the name.
+                rows.push(std::mem::take(&mut row));
+                row.push((0, finding.picks[at].to_string(), look()));
+            } else {
+                row.push((count, finding.picks[at].to_string(), look()));
+            }
             match is_beside {
                 true => x += columns[at],
                 false => rows.push(std::mem::take(&mut row)),
@@ -347,7 +371,7 @@ mod tests {
                 steady: None,
             })
             .collect();
-        for room in 9..=80 {
+        for room in WORD..=80 {
             let rows = table(&findings, room);
             for row in &rows {
                 let ends = row.iter().map(|(x, told, _)| x + width(told) as u16);

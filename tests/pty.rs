@@ -765,36 +765,73 @@ fn a_blind_test_is_done_with_a_finger() {
     t.resize(8, 24);
     t.until("hardly anything", |text| !text.contains("Nothing changes"));
     // However small the window is, all of the picks can be reached.
-    for size in [(37, 48), (30, 48), (30, 20), (22, 24), (16, 24), (60, 10), (30, 10)] {
-        t.resize(8, 24);
+    let versions = [
+        ("sound", ["raw", "tuned"]),
+        ("strength", ["60%", "140%"]),
+        ("bass", ["-2 dB", "+2 dB"]),
+        ("treble", ["-2 dB", "+2 dB"]),
+    ];
+    let named: Vec<&str> = versions
+        .iter()
+        .flat_map(|(label, [less, more])| [*label, less, "#", more, "#", "same", "#"])
+        .flat_map(str::split_whitespace)
+        .collect();
+    let is_number = |word: &str| word.parse::<u32>().is_ok() && !word.starts_with('+');
+    // The rows of the table: they hold nothing but its words and numbers.
+    let rows = |text: &str| -> Vec<String> {
+        let rows = text.lines().map(|row| row.replace(['│', '↑', '↓'], " "));
+        rows.map(|row| row.replace("Close esc", " ").trim().to_string())
+            .filter(|row| !row.is_empty())
+            .filter(|row| {
+                row.split_whitespace()
+                    .all(|word| named.contains(&word) || is_number(word))
+            })
+            .collect()
+    };
+    let sizes = [
+        (37, 48),
+        (30, 48),
+        (30, 20),
+        (22, 24),
+        (16, 24),
+        (12, 24),
+        (10, 24),
+        (60, 10),
+        (30, 10),
+        (60, 6),
+        (30, 5),
+        (12, 6),
+    ];
+    for size in sizes {
+        t.resize(5, 24);
         t.until("hardly anything", |text| !text.contains("Close"));
         t.resize(size.0, size.1);
         t.until("the way out", |text| text.contains("Close"));
-        t.keys(&"k".repeat(16));
-        t.until("the first", |text| text.contains("sound") && !text.contains('↑'));
-        let mut seen = t.text();
-        for _ in 0..16 {
-            if !t.text().contains('↓') {
-                break;
-            }
-            let before = t.text();
+        t.keys(&"k".repeat(40));
+        let mut text = t.until("the first", |text| {
+            rows(text).first().is_some_and(|row| row.starts_with("sound")) && !text.contains('↑')
+        });
+        let mut seen = rows(&text);
+        while text.contains('↓') {
+            let shown = rows(&text);
             t.keys("j");
-            seen += &t.until("the next row", |text| text != before);
+            text = t.until("the next row", |text| rows(text) != shown);
+            // One further, and nothing is passed over.
+            let now = rows(&text);
+            assert_eq!(now[..now.len() - 1], shown[1..], "{size:?}\n{text}");
+            seen.extend(now.last().cloned());
         }
-        assert!(!t.text().contains('↓'), "{size:?}\n{}", t.text());
-        for name in ["raw", "tuned", "60%", "140%", "-2 dB", "+2 dB", "same"] {
-            // Which questions were answered is up to chance.
-            let mut beside = seen.split(name).skip(1).map(|rest| rest.split_whitespace().next());
-            assert!(
-                beside.any(|word| word.is_some_and(|word| word.parse::<u32>().is_ok())),
-                "{name} in {size:?}\n{seen}"
-            );
-        }
-        for label in ["sound", "strength", "bass", "treble"] {
-            assert!(seen.contains(label), "{label} in {size:?}\n{seen}");
-        }
+        let words: Vec<&str> = seen.iter().flat_map(|row| row.split_whitespace()).collect();
+        let told: Vec<&str> = words
+            .iter()
+            .map(|word| if is_number(word) { "#" } else { word })
+            .collect();
+        assert_eq!(told, named, "{size:?}\n{}", t.text());
+        let picks = words.iter().filter(|word| is_number(word));
+        let picks: u32 = picks.map(|word| word.parse::<u32>().unwrap()).sum();
+        assert_eq!(picks, 2, "{size:?}: {words:?}");
     }
-    t.resize(8, 24);
+    t.resize(5, 24);
     t.until("hardly anything", |text| !text.contains("Close"));
     t.resize(48, 15);
     t.see("Close esc");
