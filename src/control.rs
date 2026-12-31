@@ -3,9 +3,9 @@
 //! contract as MPRIS.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::process::geteuid;
 use serde_json::json;
 
 use crate::command::Step;
@@ -67,7 +68,7 @@ impl Server {
         // Also a link that leads nowhere, which would be in the way.
         if fs::symlink_metadata(&path).is_ok() {
             // Do not hijack a socket held by an already-running player.
-            if UnixStream::connect(&path).is_ok() {
+            if is_answered(&path) {
                 return None;
             }
             let _ = fs::remove_file(&path);
@@ -141,9 +142,26 @@ fn inode(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+/// The process at the other end. Not through rustix, whose type for the number of a
+/// process has no room for the zero that one in another container has.
+fn peer(stream: &UnixStream) -> std::io::Result<libc::ucred> {
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the descriptor is open, and the kernel writes no more than `size`
+    // bytes, all of them plain numbers.
+    let done = unsafe {
+        let peer = (&raw mut peer).cast();
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, peer, &mut size)
+    };
+    match done {
+        0 => Ok(peer),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// Whether the one at the other end is the user who runs this player.
 fn is_ours(stream: &UnixStream) -> Result<bool> {
-    Ok(rustix::net::sockopt::socket_peercred(stream)?.uid == rustix::process::geteuid())
+    Ok(peer(stream)?.uid == geteuid().as_raw())
 }
 
 fn handle(mut stream: UnixStream, state: &Mutex<State>, ask: &(dyn Fn(Wish) + Send + Sync)) -> Result<()> {
@@ -293,6 +311,18 @@ fn number(raw: &str) -> Result<f64> {
     Ok(number)
 }
 
+/// Whether a player listens there. A connection alone does not tell: a child that
+/// a player was starting when it was killed keeps the socket open for a moment.
+fn is_answered(path: &Path) -> bool {
+    match send_to(path, "status") {
+        Ok(reply) => !reply.is_empty(),
+        // One that is busy has only not answered yet.
+        Err(why) => why
+            .downcast_ref::<std::io::Error>()
+            .is_none_or(|why| matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+    }
+}
+
 /// Send one control command to a running `mutty` instance over its local socket.
 pub fn send(cmd: &str) -> Result<String> {
     send_to(&socket_path(), cmd)
@@ -359,9 +389,8 @@ mod tests {
         let folder = Folder::new("mutty-control-race");
         for _ in 0..20 {
             let path = folder.join("sock");
-            // Left behind by one that was killed. Of this kind, because a listener
-            // answers on in a child that another test starts at this moment.
-            drop(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
+            // Left behind by one that was killed.
+            drop(UnixListener::bind(&path).unwrap());
             let players: Vec<_> = (0..8)
                 .map(|_| {
                     let path = path.clone();
@@ -372,6 +401,23 @@ mod tests {
             assert_eq!(players.len(), 1);
             assert!(send_to(&path, "status").is_ok());
         }
+    }
+
+    #[test]
+    fn a_socket_that_nobody_answers_is_not_in_the_way() {
+        let folder = Folder::new("mutty-control-child");
+        let path = folder.join("sock");
+        // As a child has it that a player was starting when it was killed.
+        let listener = UnixListener::bind(&path).unwrap();
+        let child = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(listener);
+        });
+        let player = Server::start_at(path.clone(), Arc::new(|_| {}));
+        child.join().unwrap();
+        assert!(player.is_some());
+        assert!(send_to(&path, "status").is_ok());
+        assert!(Server::start_at(path, Arc::new(|_| {})).is_none());
     }
 
     #[test]
