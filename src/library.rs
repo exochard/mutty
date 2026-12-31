@@ -752,13 +752,30 @@ fn is_set_aside(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let Some((stem, mark)) = name.split_once(".sync-conflict-") else {
+    let Some((stem, mark)) = name.rsplit_once(".sync-conflict-") else {
         return false;
     };
-    let Some((_, extension)) = mark.rsplit_once('.') else {
+    let Some((mark, extension)) = mark.rsplit_once('.') else {
         return false;
     };
-    path.with_file_name(format!("{stem}.{extension}")).is_file()
+    let mut parts = mark.split('-');
+    let mut is_number = |digits| {
+        let part = parts.next().unwrap_or_default();
+        part.len() == digits && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !is_number(8) || !is_number(6) {
+        return false;
+    }
+    // The beginning of the device's name, empty if unknown. Older versions leave
+    // it out.
+    let is_device =
+        |part: &str| matches!(part.len(), 0 | 7) && part.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'));
+    if !parts.next().is_none_or(is_device) || parts.next().is_some() {
+        return false;
+    }
+    // A link is not read as a song, so it cannot stand for the copy.
+    let kept = path.with_file_name(format!("{stem}.{extension}"));
+    fs::symlink_metadata(kept).is_ok_and(|meta| meta.is_file())
 }
 
 /// Whether a disk begins at a folder that is on this one.
@@ -1184,6 +1201,39 @@ mod tests {
             ScanNews::Songs(songs) => songs,
             _ => panic!("not all of it has been read"),
         }
+    }
+
+    #[test]
+    fn only_a_copy_beside_a_real_file_is_set_aside() {
+        let copy = "1.sync-conflict-20261229-213814-K2TKLRR.flac";
+        let (_folder, scanner) = music(
+            "no-conflict",
+            &[
+                ("1.flac", b"new"),
+                ("1.sync-conflict-remix.flac", b"a song of its own"),
+                ("1.sync-conflict-20261229-213814-remix.flac", b"another"),
+                ("b/elsewhere.flac", b"far away"),
+                (&format!("b/{copy}"), b"all that is read"),
+            ],
+        );
+        let inside = scanner.folder.join("b");
+        std::os::unix::fs::symlink(inside.join("elsewhere.flac"), inside.join("1.flac")).unwrap();
+        let songs = read(&scanner);
+        let mut names: Vec<_> = songs
+            .iter()
+            .map(|s| s.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "1.flac",
+                copy,
+                "1.sync-conflict-20261229-213814-remix.flac",
+                "1.sync-conflict-remix.flac",
+                "elsewhere.flac"
+            ]
+        );
     }
 
     #[test]
