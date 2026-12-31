@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,7 +64,8 @@ impl Server {
             let _ = fs::create_dir_all(parent);
         }
         let _turn = turn(&path);
-        if path.exists() {
+        // Also a link that leads nowhere, which would be in the way.
+        if fs::symlink_metadata(&path).is_ok() {
             // Do not hijack a socket held by an already-running player.
             if UnixStream::connect(&path).is_ok() {
                 return None;
@@ -72,6 +73,8 @@ impl Server {
             let _ = fs::remove_file(&path);
         }
         let listener = UnixListener::bind(&path).ok()?;
+        // Whatever the umask lets others do, the player is its owner's alone.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).ok()?;
         let waker = UnixStream::from(OwnedFd::from(listener.try_clone().ok()?));
         let state = Arc::new(Mutex::new(State {
             facts: Facts::default(),
@@ -138,11 +141,25 @@ fn inode(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+/// Whether the one at the other end is the user who runs this player.
+fn is_ours(stream: &UnixStream) -> Result<bool> {
+    Ok(rustix::net::sockopt::socket_peercred(stream)?.uid == rustix::process::geteuid())
+}
+
 fn handle(mut stream: UnixStream, state: &Mutex<State>, ask: &(dyn Fn(Wish) + Send + Sync)) -> Result<()> {
+    // Between the making of the socket and its closing to others, one of them may
+    // have come in.
+    ensure!(is_ours(&stream)?, "not from the owner of this player");
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let _ = stream.set_write_timeout(Some(TIMEOUT));
-    let mut line = String::new();
-    BufReader::new(stream.try_clone()?.take(LONGEST)).read_line(&mut line)?;
+    let mut line = Vec::new();
+    BufReader::new(stream.try_clone()?.take(LONGEST + 1)).read_until(b'\n', &mut line)?;
+    if line.len() as u64 > LONGEST {
+        // Its beginning may well be another command.
+        writeln!(stream, "err: longer than any command")?;
+        return Ok(());
+    }
+    let line = String::from_utf8_lossy(&line);
     let cmd = line.trim();
     if cmd.is_empty() {
         return Ok(());
@@ -206,7 +223,9 @@ fn parse_wish(cmd: &str, facts: &Facts) -> Result<Wish> {
     let mut parts = cmd.split_whitespace();
     let head = parts.next().unwrap_or_default().to_ascii_lowercase();
     let arg = parts.next();
-    match head.as_str() {
+    let takes = usize::from(matches!(head.as_str(), "seek" | "volume" | "shuffle" | "repeat"));
+    let given = cmd.split_whitespace().skip(1).count();
+    let wish = match head.as_str() {
         "play" => Ok(Wish::Play),
         "pause" => Ok(Wish::Pause),
         "toggle" | "play-pause" | "playpause" => Ok(Wish::PlayPause),
@@ -249,12 +268,18 @@ fn parse_wish(cmd: &str, facts: &Facts) -> Result<Wish> {
             _ => bail!("repeat expects off, all, or one"),
         },
         _ => bail!("unknown control command {cmd:?}"),
-    }
+    };
+    ensure!(wish.is_err() || given <= takes, "{cmd:?} says more than {head} takes");
+    wish
 }
 
 fn parse_clock(raw: &str) -> Result<f64> {
     let secs = match raw.split_once(':') {
-        Some((min, sec)) => number(min)? * 60.0 + number(sec)?,
+        Some((min, sec)) => {
+            let (min, sec) = (number(min)?, number(sec)?);
+            ensure!(min >= 0.0 && sec >= 0.0, "{raw:?} is not a time");
+            min * 60.0 + sec
+        }
         None => number(raw)?,
     };
     ensure!(secs.is_finite(), "{raw:?} is not a time");
@@ -322,6 +347,11 @@ mod tests {
         ] {
             assert!(parse_wish(no_number, &facts).is_err(), "{no_number}");
         }
+        for too_much in ["quit nothing", "next 3", "volume 50 60", "repeat one two"] {
+            assert!(parse_wish(too_much, &facts).is_err(), "{too_much}");
+        }
+        assert_eq!(parse_clock("1:30").unwrap(), 90.0);
+        assert!(parse_clock("1:-30").is_err());
     }
 
     #[test]
@@ -329,8 +359,9 @@ mod tests {
         let folder = Folder::new("mutty-control-race");
         for _ in 0..20 {
             let path = folder.join("sock");
-            // Left behind by one that was killed.
-            drop(UnixListener::bind(&path).unwrap());
+            // Left behind by one that was killed. Of this kind, because a listener
+            // answers on in a child that another test starts at this moment.
+            drop(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
             let players: Vec<_> = (0..8)
                 .map(|_| {
                     let path = path.clone();
@@ -341,6 +372,30 @@ mod tests {
             assert_eq!(players.len(), 1);
             assert!(send_to(&path, "status").is_ok());
         }
+    }
+
+    #[test]
+    fn a_command_cut_short_is_no_command() {
+        let folder = Folder::new("mutty-control-long");
+        let path = folder.join("sock");
+        let (tx, asked) = std::sync::mpsc::channel();
+        let ask = Arc::new(move |_| tx.send(()).unwrap());
+        let _player = Server::start_at(path.clone(), ask).unwrap();
+        let long = format!("volume {}50", " ".repeat(LONGEST as usize - 8));
+        assert!(send_to(&path, &long).is_err());
+        assert!(asked.try_recv().is_err());
+        assert_eq!(send_to(&path, "volume 50").unwrap(), "ok");
+        assert!(asked.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_in_the_way_and_nobody_else_gets_in() {
+        let folder = Folder::new("mutty-control-link");
+        let path = folder.join("sock");
+        std::os::unix::fs::symlink(folder.join("gone"), &path).unwrap();
+        let _player = Server::start_at(path.clone(), Arc::new(|_| {})).unwrap();
+        assert!(send_to(&path, "status").is_ok());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     }
 
     #[test]
