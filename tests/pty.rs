@@ -4454,3 +4454,57 @@ fn a_view_without_a_navigation_bar_keeps_its_panes_in_a_narrow_window() {
     });
     t.see("Queue empty");
 }
+
+#[test]
+fn songs_keep_their_order_while_what_comes_next_changes() {
+    let home = home("order");
+    let mut command = Command::new(BIN);
+    // Each is known by how much louder its first tone is.
+    for (name, low) in [("1.flac", 0.05), ("2.flac", 0.1), ("3.flac", 0.2)] {
+        let song = home.join(name);
+        let [first, second] = Sound::TONES;
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "aevalsrc={low}*sin(2*PI*{first}*t)+0.1*sin(2*PI*{second}*t):s={}:d=4:c=stereo",
+                Sound::RATE
+            ))
+            .arg(&song)
+            .status();
+        assert!(made.unwrap().success());
+        command.arg(song);
+    }
+    settings(&home, "[tuning]\non = true\nstrength = 0\nroom = 0");
+    let config = home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(config, text.replace("\"null\"", "\"pcm\"")).unwrap();
+    let sound = Sound::of(&home);
+    let mut t = Term::run(home, command);
+    t.see("1/3");
+    t.keys("r");
+    // Each time mpv is told anew what comes next, which stays the same.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        t.keys("c");
+        std::thread::sleep(Duration::from_millis(7));
+    }
+    let heard = sound.0.lock().unwrap().clone();
+    let mut order: Vec<(i32, usize)> = Vec::new();
+    for part in heard.as_chunks::<{ Sound::STRETCH }>().0 {
+        let difference = Sound::difference_in(part);
+        let song = [-6.02, 0.0, 6.02].iter().position(|d| (difference - d).abs() < 1.5);
+        let Some(song) = song.map(|song| song as i32 + 1) else {
+            continue;
+        };
+        match order.last_mut() {
+            Some((last, count)) if *last == song => *count += 1,
+            _ => order.push((song, 1)),
+        }
+    }
+    assert!(order.len() > 6, "{order:?}");
+    for pair in order.windows(2) {
+        assert_eq!(pair[1].0, pair[0].0 % 3 + 1, "{order:?}");
+    }
+    let whole = 4 * Sound::RATE / Sound::STRETCH;
+    assert!(order.iter().all(|(_, count)| *count <= whole + 1), "{order:?}");
+}

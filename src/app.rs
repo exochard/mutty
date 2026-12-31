@@ -289,7 +289,7 @@ pub struct Playback {
     phase: Phase,
     continuing: bool,
     /// The place in the queue that mpv goes on to by itself.
-    next: Option<(EntryId, usize)>,
+    next: Option<(EntryId, u32)>,
     /// Gapless end-trim currently active on `entry`, and on `next`.
     end: Option<f64>,
     next_end: Option<f64>,
@@ -1522,7 +1522,14 @@ impl App {
     }
 
     fn started(&mut self, entry: EntryId) {
-        if let Some((_, place)) = self.playback.next.take_if(|(next, _)| *next == entry) {
+        if let Some((_, id)) = self.playback.next.take_if(|(next, _)| *next == entry) {
+            let Some(place) = self.queue.place(id) else {
+                // Taken out of the queue in the moment it began.
+                return match self.queue.upcoming() {
+                    Some(place) => self.play_place(place),
+                    None => self.halt(),
+                };
+            };
             self.queue.jump(place);
             self.playback.entry = Some(entry);
             self.playback.end = self.playback.next_end.take();
@@ -2313,6 +2320,15 @@ impl App {
         if !self.playback.is_playing() {
             return;
         }
+        let cleared = self.engine.clear_next();
+        let Some(kept) = self.check(cleared) else {
+            return;
+        };
+        if self.playback.next.is_some_and(|(next, _)| kept == Some(next)) {
+            // mpv has gone on, so this would be lined up after the wrong song. The
+            // news of it is on its way, and with it this is asked for again.
+            return;
+        }
         let current = self.queue.current().cloned();
         let place = self.queue.upcoming();
         let next = place.and_then(|p| self.queue.song(p)).cloned();
@@ -2350,7 +2366,10 @@ impl App {
             filter: filter.as_deref(),
         });
         let entry = self.engine.follow_with(next);
-        self.playback.next = self.check(entry).flatten().zip(place);
+        self.playback.next = self
+            .check(entry)
+            .flatten()
+            .zip(place.and_then(|place| self.queue.id(place)));
         self.playback.next_end = self.playback.next.and(end_next);
         self.playback.next_filter = self.playback.next.and(filter);
     }
@@ -2413,7 +2432,8 @@ impl App {
             self.adjust();
         }
         // mpv has the next song without what it needs.
-        let next = self.playback.next.and_then(|(_, place)| self.queue.song(place));
+        let place = self.playback.next.and_then(|(_, id)| self.queue.place(id));
+        let next = place.and_then(|place| self.queue.song(place));
         if next.is_some_and(|song| songs.contains(&song.path)) {
             self.follow();
         }
@@ -2447,6 +2467,13 @@ impl App {
         let set = self.engine.filter(filter.as_deref());
         if self.check(set).is_some() {
             self.playback.filter = filter;
+        }
+        if let Some((begun, _)) = self.playback.next
+            && self.engine.entry() == Some(begun)
+        {
+            // It may have been given to the song after this one.
+            let set = self.engine.filter(self.playback.next_filter.as_deref());
+            self.check(set);
         }
     }
 

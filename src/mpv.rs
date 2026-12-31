@@ -290,7 +290,16 @@ impl Mpv {
 
     /// The entry that is open or being opened.
     pub fn playing(&self) -> Option<EntryId> {
-        let place = self.number(c"playlist-playing-pos")?;
+        self.entry_at(c"playlist-playing-pos")
+    }
+
+    /// The entry mpv has chosen, which between two songs it has yet to open.
+    pub fn chosen(&self) -> Option<EntryId> {
+        self.entry_at(c"playlist-current-pos")
+    }
+
+    fn entry_at(&self, place: &CStr) -> Option<EntryId> {
+        let place = self.number(place)?;
         let id = self.number(&cstring(&format!("playlist/{place}/id")).ok()?)?;
         Some(EntryId(id as i64))
     }

@@ -213,9 +213,15 @@ impl Engine {
         self.mpv.playing()
     }
 
-    /// Replace what follows the song that plays.
-    pub fn follow_with(&self, next: Option<Play<'_>>) -> Result<Option<EntryId>, mpv::Error> {
+    /// Take back what comes next. mpv keeps the song it has reached, and has
+    /// nothing to go on to after it, so the answer stays true.
+    pub fn clear_next(&self) -> Result<Option<EntryId>, mpv::Error> {
         self.mpv.command(&["playlist-clear"])?;
+        Ok(self.mpv.chosen())
+    }
+
+    /// Line up what follows the song that plays, once nothing else does.
+    pub fn follow_with(&self, next: Option<Play<'_>>) -> Result<Option<EntryId>, mpv::Error> {
         next.map(|play| {
             let start = play.start.filter(|s| *s > 0.0).map(|s| s.to_string());
             let end = play.end.map(|e| e.to_string());
