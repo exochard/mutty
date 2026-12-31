@@ -246,8 +246,11 @@ impl Engine {
     /// One serial selects the complete recipe published to the running filter.
     pub fn adjust(&self, label: &str, serial: f32) -> Result<(), mpv::Error> {
         let place = format!("c{}", mutty_filter::SENT);
-        self.mpv
-            .send(&["af-command", label, &place, &serial.to_string(), "ladspa"])
+        let serial = serial.to_string();
+        let command = ["af-command", label, &place, &serial, "ladspa"];
+        // mpv before 0.37 has no word for the target and asks every filter in the
+        // chain. That fails for the others, which nobody is told of here.
+        self.mpv.send(&command).or_else(|_| self.mpv.send(&command[..4]))
     }
 
     pub fn stop(&mut self) -> Result<(), mpv::Error> {
