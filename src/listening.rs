@@ -163,10 +163,14 @@ impl Listening {
             let _turn = lock(&path.with_extension("lock")).context("Cannot lock listening history")?;
             let mut latest = Self::read(path)?;
             // An older mutty reads only the first form, and may be used again.
-            let is_untimed = |bytes: Vec<u8>| postcard::take_from_bytes::<u32>(&bytes).is_ok_and(|(v, _)| v == UNTIMED);
+            let is_untimed = |bytes: &[u8]| postcard::take_from_bytes::<u32>(bytes).is_ok_and(|(v, _)| v == UNTIMED);
             let untimed = path.with_extension("untimed");
-            if !untimed.exists() && fs::read(path).is_ok_and(is_untimed) {
-                fs::copy(path, untimed)?;
+            if !untimed.exists()
+                && let Ok(before) = fs::read(path)
+                && is_untimed(&before)
+            {
+                // Whole or not at all: one that is there is never made again.
+                write_whole(&untimed, &before)?;
             }
             latest.others = self.others.clone();
             latest.choose();
