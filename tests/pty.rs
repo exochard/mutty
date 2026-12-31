@@ -626,6 +626,65 @@ fn a_blind_test_says_when_too_few_songs_can_be_heard() {
 }
 
 #[test]
+fn a_blind_test_has_the_audio_output_for_itself() {
+    let home = home("blind-alone");
+    settings(&home, "");
+    let mut command = Command::new(BIN);
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let song = home.join(name).with_extension("opus");
+        fs::copy(music().join("4.opus"), &song).unwrap();
+        command.arg(song);
+    }
+    let mut t = Term::run(home, command);
+    t.see("0:02 / 1:00");
+    let tasks = PathBuf::from(format!("/proc/{}/task", t.child.id()));
+    // mpv has a thread of this name for every output that is open. One that ends
+    // while they are counted is none.
+    let outputs = || {
+        let threads = fs::read_dir(&tasks).unwrap().flatten();
+        let names = threads.filter_map(|thread| fs::read_to_string(thread.path().join("comm")).ok());
+        names.filter(|name| name.trim() == "ao").count()
+    };
+    assert_eq!(outputs(), 1);
+    t.keys(":blind\r");
+    t.see("1 of 32");
+    assert_eq!(outputs(), 1, "that of the song is still open");
+    t.keys("\x1b");
+    t.see("0:03 / 1:00");
+    // Also when the song has only just been asked for.
+    t.keys(":next\r:blind\r");
+    t.see("1 of 32");
+    assert_eq!(outputs(), 1);
+    t.keys("\x1b");
+    t.see("2/8");
+    t.see("0:02 / 1:00");
+    assert!(!t.text().contains("does not play"));
+}
+
+#[test]
+fn a_blind_test_without_an_output_asks_nothing() {
+    let home = home("blind-mute");
+    settings(&home, "");
+    let config = home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&config).unwrap().replace("null", "nonsense");
+    fs::write(config, text).unwrap();
+    let mut command = Command::new(BIN);
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let song = home.join(name).with_extension("opus");
+        fs::copy(music().join("4.opus"), &song).unwrap();
+        command.arg(song);
+    }
+    let mut t = Term::run(home, command);
+    t.see("does not work");
+    t.keys(":blind\r");
+    t.see("Listening to your songs");
+    let shown = t.until("the end of it", |text| {
+        text.contains("does not work") || text.contains("of 32")
+    });
+    assert!(!shown.contains("of 32"), "{shown}");
+}
+
+#[test]
 fn a_blind_test_is_done_with_a_finger() {
     let home = home("by-finger");
     settings(&home, "touch = \"on\"\n[tuning]\non = true");

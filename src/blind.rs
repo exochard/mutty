@@ -14,20 +14,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::command::Knob;
 use crate::engine;
 use crate::library::Song;
-use crate::mpv::{Load, Mpv};
+use crate::mpv::{Event, Load, Mpv};
 use crate::tuning::Taste;
 use crate::tuning::passage::{Passage, Sound};
 
 /// Songs in a test. Each question is asked once of every song, and only a version
 /// that was picked every time is steady. Four questions answered by eight fair
 /// coins each find something in 3 % of tests, by five in 23 %.
-const SONGS: usize = 8;
+pub const SONGS: usize = 8;
 /// What has just come up cannot have been answered yet.
 const GLANCE: Duration = Duration::from_millis(250);
 /// What the versions are away from the present setting.
@@ -188,7 +188,6 @@ pub struct Blind {
     player: Option<Player>,
     /// When what is shown came up.
     shown: Instant,
-    since: Instant,
     cancelled: Arc<AtomicBool>,
     /// Whether the song goes on afterwards.
     pub was_playing: bool,
@@ -201,7 +200,6 @@ impl Blind {
         (output, volume): (&str, f64),
         tell: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        ensure!(songs.len() >= SONGS, "Open at least {SONGS} songs first");
         let questions = Question::asked(&taste);
         let all = SONGS * questions.len();
         let now = taste.ear();
@@ -227,7 +225,6 @@ impl Blind {
             failed: None,
             player: Some(player),
             shown: Instant::now(),
-            since: Instant::now(),
             cancelled,
             was_playing: false,
         })
@@ -321,9 +318,9 @@ impl Blind {
         (at as f64 / long as f64).min(1.0)
     }
 
-    /// Whether nothing of it can be heard, though mpv had time to begin.
+    /// Whether nothing of it can be heard.
     pub fn is_silent(&self) -> bool {
-        self.since.elapsed() > Duration::from_secs(2) && self.player.as_ref().is_some_and(Player::is_dead)
+        self.player.as_ref().is_some_and(Player::is_dead)
     }
 
     pub fn findings(&self) -> Vec<Finding> {
@@ -393,8 +390,12 @@ fn prepare(
             break;
         }
         // One that cannot be used is passed over, and named if none can.
-        let passage = match Passage::find(&song.path, cancelled) {
-            Ok(passage) => passage,
+        let found = Passage::find(&song.path, cancelled).and_then(|passage| {
+            let level = passage.level(taste, is_equalizer)?;
+            Ok((passage, level))
+        });
+        let (passage, level) = match found {
+            Ok(found) => found,
             Err(error) => {
                 why = Some(format!("{} · {error:#}", song.title));
                 continue;
@@ -408,7 +409,7 @@ fn prepare(
                 return;
             }
             let tastes = question.versions(taste.ear()).map(|ear| ear.map(|ear| taste.with(ear)));
-            let sounds = match passage.versions(tastes.each_ref().map(Option::as_ref), is_equalizer) {
+            let sounds = match passage.versions(tastes.each_ref().map(Option::as_ref), is_equalizer, level) {
                 Ok(sounds) => Arc::new(sounds),
                 Err(error) => {
                     why = Some(format!("{} · {error:#}", song.title));
@@ -507,9 +508,17 @@ impl Player {
         *playing = sounds.map(|(sounds, _)| sounds);
     }
 
-    /// Whether mpv takes no more, as without an output that works.
+    /// Whether mpv has given up, as without an output that works. What it plays
+    /// has no end. It says so once.
     fn is_dead(&self) -> bool {
-        self.mpv.as_ref().is_none_or(|mpv| mpv.playing().is_none())
+        let Some(mpv) = &self.mpv else { return true };
+        loop {
+            match mpv.wait_event(0.0) {
+                Event::EndFile(..) | Event::Shutdown => return true,
+                Event::Nothing => return false,
+                _ => {}
+            }
+        }
     }
 }
 

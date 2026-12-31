@@ -78,6 +78,7 @@ mod ffi {
 
     pub const ERROR_AO_INIT_FAILED: c_int = -14;
 
+    pub const EVENT_NONE: c_int = 0;
     pub const EVENT_SHUTDOWN: c_int = 1;
     pub const EVENT_START_FILE: c_int = 6;
     pub const EVENT_END_FILE: c_int = 7;
@@ -319,6 +320,7 @@ impl Mpv {
         // data stay valid until the next call, and are copied out before that.
         let ev = unsafe { &*ffi::mpv_wait_event(self.raw(), timeout) };
         match ev.event_id {
+            ffi::EVENT_NONE => Event::Nothing,
             ffi::EVENT_SHUTDOWN => Event::Shutdown,
             ffi::EVENT_START_FILE => {
                 // SAFETY: START_FILE carries an mpv_event_start_file.
@@ -410,6 +412,8 @@ pub enum Load {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// Nothing happened in time.
+    Nothing,
     Shutdown,
     StartFile(EntryId),
     EndFile(EntryId, EndReason),

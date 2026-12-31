@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use mutty_filter::chain::{Chain, Pair, Recipe, factor, heard};
 
 use super::measure::{Loudness, Measure};
@@ -21,6 +21,10 @@ const AHEAD: usize = 2 * RATE;
 /// Both ends of the passage, which is heard over and over, fade.
 const FADE: usize = RATE / 50;
 const TENTH: usize = RATE / 10;
+
+/// Decibels below the quieter of the raw and the tuned song, since versions of
+/// another strength or tone come out a little quieter.
+const SPARE: f64 = 0.5;
 
 /// A song with its fullest passage.
 pub struct Passage {
@@ -61,28 +65,22 @@ impl Passage {
         Ok(Passage { measure, source, ahead })
     }
 
-    /// Both versions, the louder one turned down to the other as they are heard,
-    /// with their ends faded. Where mpv's equalizer stands in for the filter they
-    /// have no more than it plays.
-    pub fn versions(&self, tastes: [Option<&Taste>; 2], is_equalizer: bool) -> Result<[Sound; 2]> {
-        let made = tastes.map(|taste| {
-            let mut sound = self.version(taste, is_equalizer);
-            let last = sound.len() - 1;
-            for (i, pair) in sound.iter_mut().enumerate() {
-                let edge = (i.min(last - i) as f64 / FADE as f64).min(1.0);
-                *pair = pair.map(|v| v * edge);
-            }
-            sound
-        });
-        let loud = made.each_ref().map(|sound| {
-            let mut meter = Loudness::new();
-            sound.iter().for_each(|pair| meter.hear(*pair));
-            meter.total()
-        });
-        let [Some(a), Some(b)] = loud else {
+    /// How loud all versions of it can be, or the raw one of a quiet song would
+    /// give itself away beside the other questions.
+    pub fn level(&self, taste: &Taste, is_equalizer: bool) -> Result<f64> {
+        let [raw, tuned] = [None, Some(taste)].map(|taste| total(&self.version(taste, is_equalizer)));
+        Ok(raw.zip(tuned).map(|(raw, tuned)| raw.min(tuned)).context("silent")? - SPARE)
+    }
+
+    /// Both versions at this level, or both at that of the quieter one where it is
+    /// below. Where mpv's equalizer stands in for the filter they have no more than
+    /// it plays.
+    pub fn versions(&self, tastes: [Option<&Taste>; 2], is_equalizer: bool, level: f64) -> Result<[Sound; 2]> {
+        let made = tastes.map(|taste| self.version(taste, is_equalizer));
+        let [Some(a), Some(b)] = made.each_ref().map(|sound| total(sound)) else {
             anyhow::bail!("silent");
         };
-        let least = a.min(b);
+        let least = a.min(b).min(level);
         let mut at = 0;
         Ok(made.map(|sound| {
             let down = factor(least - [a, b][at]);
@@ -91,8 +89,8 @@ impl Passage {
         }))
     }
 
-    /// `None` for the song as it is. It takes the same way through the limiter,
-    /// so that both are late by as much.
+    /// With its ends faded. `None` for the song as it is. It takes the same way
+    /// through the limiter, so that both are late by as much.
     fn version(&self, taste: Option<&Taste>, is_equalizer: bool) -> Vec<Pair> {
         let recipe = match taste {
             Some(taste) if is_equalizer => equalized(self.measure.recipe(taste)),
@@ -103,8 +101,20 @@ impl Passage {
         let late = chain.latency();
         let rest = std::iter::repeat_n([0.0; 2], late);
         let sound = self.source.iter().copied().chain(rest);
-        sound.map(|pair| chain.pass(pair)).skip(self.ahead + late).collect()
+        let mut sound: Vec<Pair> = sound.map(|pair| chain.pass(pair)).skip(self.ahead + late).collect();
+        let last = sound.len() - 1;
+        for (i, pair) in sound.iter_mut().enumerate() {
+            let edge = (i.min(last - i) as f64 / FADE as f64).min(1.0);
+            *pair = pair.map(|v| v * edge);
+        }
+        sound
     }
+}
+
+fn total(sound: &[Pair]) -> Option<f64> {
+    let mut meter = Loudness::new();
+    sound.iter().for_each(|pair| meter.hear(*pair));
+    meter.total()
 }
 
 /// Where the so many parts begin that have the most power together.
@@ -158,8 +168,11 @@ mod tests {
             headphones_strength: 0.85,
         };
         let [less, more] = [taste(-2.0), taste(2.0)];
-        let [raw, tuned] = passage.versions([None, Some(&more)], false).unwrap();
-        let [low, high] = passage.versions([Some(&less), Some(&more)], false).unwrap();
+        let level = passage.level(&more, false).unwrap();
+        let [raw, tuned] = passage.versions([None, Some(&more)], false, level).unwrap();
+        let [low, high] = passage.versions([Some(&less), Some(&more)], false, level).unwrap();
+        // The song is quiet, and nothing tells the question with the raw one.
+        assert!((loudness(&raw) - loudness(&low)).abs() < 0.1);
         // Without its tone nothing is left of a tuning that is an equalizer's.
         let recipe = passage.measure.recipe(&more);
         assert!(recipe.strike + recipe.contrast + recipe.unmask + recipe.detail > 0.0);
@@ -170,7 +183,7 @@ mod tests {
             ..recipe
         };
         assert!(bare(equalized(recipe)) == Recipe::PLAIN && bare(recipe) != Recipe::PLAIN);
-        let [_, by_equalizer] = passage.versions([None, Some(&more)], true).unwrap();
+        let [_, by_equalizer] = passage.versions([None, Some(&more)], true, level).unwrap();
         assert!(by_equalizer != tuned);
         for [a, b] in [[&raw, &tuned], [&low, &high], [&raw, &by_equalizer]] {
             assert_eq!([a.len(), b.len()], [LONGEST; 2]);

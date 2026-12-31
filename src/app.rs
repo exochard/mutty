@@ -1776,6 +1776,9 @@ impl App {
         };
         let mut songs = some(queued.collect());
         songs.extend(some(self.browser.songs().collect()));
+        if songs.len() < blind::SONGS {
+            return self.complain(format!("No blind test: Open at least {} songs first", blind::SONGS));
+        }
         let tx = self.tx.clone();
         // Without a main loop there is nobody to tell.
         let tell = move || drop(tx.send(Msg::Blind));
@@ -1784,22 +1787,44 @@ impl App {
             return self.complain(format!("No blind test: {why:#}"));
         }
         let taste = (self.settings.tuning.taste(), self.tuning.is_equalizer());
+        let was_playing = self.playback.is_playing() && !self.playback.paused;
+        self.make_room();
         match Blind::start(songs, taste, (&self.settings.audio.output, self.volume), tell) {
             Ok(mut blind) => {
-                blind.was_playing = self.playback.is_playing() && !self.playback.paused;
-                if blind.was_playing {
-                    self.hold(true);
-                }
+                blind.was_playing = was_playing;
                 (self.help, self.menu, self.typing) = (None, None, None);
                 self.blind = Some(blind);
             }
-            Err(why) => self.complain(format!("No blind test: {why:#}")),
+            Err(why) => {
+                self.go_back(was_playing);
+                self.complain(format!("No blind test: {why:#}"));
+            }
         }
     }
 
     fn close_blind(&mut self) {
-        if self.blind.take().is_some_and(|blind| blind.was_playing) {
-            self.hold(false);
+        // Its player goes before the song takes the output back.
+        if let Some(was_playing) = self.blind.take().map(|blind| blind.was_playing) {
+            self.go_back(was_playing);
+        }
+    }
+
+    /// Stop the song where it is. One that is only paused keeps the audio output,
+    /// and one that is exclusive then refuses the test.
+    fn make_room(&mut self) {
+        self.catch_up();
+        if self.playback.is_playing() {
+            let secs = self.playback.wanted.unwrap_or_else(|| self.playback.position());
+            // What takes its place meanwhile, as when it is deleted, is silent too.
+            self.hold(true);
+            self.halt();
+            self.wait_at(secs);
+        }
+    }
+
+    fn go_back(&mut self, was_playing: bool) {
+        if was_playing && self.playback.is_on() {
+            self.pause();
         }
     }
 
@@ -1814,7 +1839,7 @@ impl App {
                 true => blind.end(),
                 false => self.close_blind(),
             }
-            self.complain("The audio output does not work");
+            self.complain(engine::no_sound(&self.settings.audio.output));
         }
     }
 

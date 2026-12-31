@@ -336,7 +336,7 @@ fn listen<T: From<EngineEvent>>(mpv: &Mpv, stop: &AtomicBool, tx: &Sender<T>) {
                 (Some(entry), Some(change)) => EngineEvent::Update(entry, change),
                 _ => continue,
             },
-            mpv::Event::EndFile(_, EndReason::Stopped) | mpv::Event::Other => continue,
+            mpv::Event::EndFile(_, EndReason::Stopped) | mpv::Event::Other | mpv::Event::Nothing => continue,
         };
         if tx.send(event.into()).is_err() {
             return;
