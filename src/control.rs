@@ -171,7 +171,9 @@ fn handle(mut stream: UnixStream, state: &Mutex<State>, ask: &(dyn Fn(Wish) + Se
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let _ = stream.set_write_timeout(Some(TIMEOUT));
     let mut line = Vec::new();
-    BufReader::new(stream.try_clone()?.take(LONGEST + 1)).read_until(b'\n', &mut line)?;
+    // Without a descriptor more: a player that has none left answers all the same,
+    // or the next one would take it for dead.
+    BufReader::new((&stream).take(LONGEST + 1)).read_until(b'\n', &mut line)?;
     if line.len() as u64 > LONGEST {
         // Its beginning may well be another command.
         writeln!(stream, "err: longer than any command")?;
@@ -410,8 +412,10 @@ mod tests {
         // As a child has it that a player was starting when it was killed.
         let listener = UnixListener::bind(&path).unwrap();
         let child = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
+            // It is gone once somebody has asked, whoever that is.
+            let asked = listener.accept();
             drop(listener);
+            drop(asked);
         });
         let player = Server::start_at(path.clone(), Arc::new(|_| {}));
         child.join().unwrap();
