@@ -748,8 +748,9 @@ fn a_blind_test_is_done_with_a_finger() {
     t.until("a row of answers", is_row);
     for (wide, high) in [(100, 11), (100, 12)] {
         t.resize(wide, high);
+        // Both sizes show the same words. Only the row tells which one is drawn.
         t.until("both versions and a row of answers", |text| {
-            is_row(text) && text.contains(" A ") && text.contains(" B ")
+            text.lines().nth(usize::from(high) - 2).is_some_and(is_row) && text.contains(" A ") && text.contains(" B ")
         });
     }
     let low = t.find("This one");
