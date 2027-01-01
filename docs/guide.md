@@ -8,10 +8,9 @@
 | --- | --- |
 | `Enter` | play the song, record or folder under the cursor |
 | `Space`&nbsp;`n`&nbsp;`p` | pause, next, previous |
-| `←`&nbsp;`→` | seek 5 seconds, or 60 with `Shift` |
+| `h`&nbsp;`l` or `←`&nbsp;`→` | seek 5 seconds, or 60 with `Shift` and an arrow |
 | `j`&nbsp;`k` | move down or up within the focused pane |
-| `h`&nbsp;`l` | move to a neighbouring list |
-| `Alt-h`&nbsp;`Alt-j`&nbsp;`Alt-k`&nbsp;`Alt-l` | move to the pane on the left, below, above or on the right |
+| `Alt-h`&nbsp;`Alt-j`&nbsp;`Alt-k`&nbsp;`Alt-l` | move to the pane on the left, below, above or on the right; in a small window also to the list that is hidden |
 | `Tab`&nbsp;`Shift-Tab` | cycle through the lists |
 | `/` | search artists and songs as you type; `Enter` goes there, `Esc` goes back |
 | `{`&nbsp;`}` | previous or next album |

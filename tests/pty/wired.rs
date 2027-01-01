@@ -184,10 +184,10 @@ fn run(full: bool) {
         .env("ANDROID_ADB_SERVER_PORT", "5037");
     let mut t = Term::run(dir, cmd);
     t.see("Orchard");
-    t.keys("h");
+    t.keys("\x1bh");
     t.see(&model);
     if full {
-        t.keys("lG\r");
+        t.keys("\x1blG\r");
         t.see("0:01 / 1:00");
         t.keys(" :seek 51%\r");
         local(&t);

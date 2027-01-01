@@ -1447,7 +1447,7 @@ fn the_mouse_chooses_plays_and_seeks() {
     t.until("half a minute", |text| {
         text.contains("0:30 /") || text.contains("0:31 /")
     });
-    t.keys("h");
+    t.keys("\x1bh");
     t.see("Places");
     let record = t.find("■ Tides");
     t.click(record);
@@ -1607,7 +1607,7 @@ fn what_is_added_comes_next_and_can_be_taken_back() {
     t.see("1/6");
     comes(&t, &["+1 Orchard", "+2 Lantern", "Tides", "Lantern"]);
     // In the queue a song moves instead of being there twice.
-    t.keys("lja");
+    t.keys("\x1bjja");
     comes(&t, &["+1 Orchard", "+2 Lantern"]);
     t.keys("kJ");
     comes(&t, &["+1 Lantern", "+2 Orchard"]);
@@ -1633,7 +1633,7 @@ fn the_cursor_stays_at_the_end_when_the_last_song_goes() {
     t.see("Orchard");
     t.keys("G\rgaaa");
     t.see("Orchard added, +3");
-    t.keys("lGd");
+    t.keys("\x1bjGd");
     t.see("Orchard removed");
     t.keys("d");
     t.see("Lantern removed");
@@ -1994,7 +1994,7 @@ fn changing_what_comes_next_keeps_a_pause() {
     t.see("Orchard");
     t.keys("G\r");
     t.see("4/4  0:01");
-    t.keys(" gajald");
+    t.keys(" gaja\x1bjd");
     // Of the two songs that were added the first is gone.
     let text = t.see("paused  4/5");
     let title = text.lines().find(|line| line.contains("4/5")).unwrap();
@@ -2054,7 +2054,7 @@ fn the_page_of_keys_shields_what_it_covers() {
 fn short_key_help_keeps_each_heading_with_its_first_command() {
     let mut t = Term::start("short-help", &[music()]);
     t.see("Orchard");
-    t.resize(90, 28);
+    t.resize(90, 27);
     t.keys("\r?");
     let page = t.see("pane below");
     assert!(!page.contains("Files"), "{page}");
@@ -2110,6 +2110,80 @@ fn cancelling_search_returns_to_the_queue_or_song() {
     t.until("back to song", |s| {
         !s.contains("/orch") && s.contains("format   Opus") && !s.contains("Library")
     });
+}
+
+#[test]
+fn h_and_l_seek_and_leave_the_cursor_where_it_is() {
+    let mut t = Term::start("seek-keys", &[music()]);
+    t.see("Orchard");
+    // Paused, so that only the keys move the time.
+    t.keys("G\r 0");
+    t.see("paused");
+    // A seek may end a frame before the second.
+    let at = |t: &Term, secs: u32| {
+        t.until(&format!("{secs} seconds"), |text| {
+            [secs.saturating_sub(1), secs]
+                .iter()
+                .any(|s| text.contains(&format!("0:{s:02} / 1:00")))
+        })
+    };
+    at(&t, 0);
+    t.keys("l");
+    at(&t, 5);
+    t.keys("ll");
+    at(&t, 15);
+    t.keys("h");
+    let text = at(&t, 10);
+    assert!(!text.contains("Places"), "{text}");
+    t.keys(":");
+    t.see("Library ·");
+    t.keys("\x1b");
+    t.until("no commands", |text| !text.contains("commands"));
+    // The page of keys covers a list, and the song goes on below it.
+    t.keys("?");
+    t.see("back, forward 5 s");
+    t.keys("l");
+    at(&t, 15);
+    t.keys("?");
+    t.until("no keys", |text| !text.contains("back, forward 5 s"));
+    // In the menu they go from one column to the next, and the song stays.
+    t.keys("gxl");
+    t.see("Add to queue");
+    t.keys("\x1b");
+    t.until("no menu", |text| !text.contains("Add to queue"));
+    t.keys("l");
+    at(&t, 20);
+}
+
+#[test]
+fn alt_opens_what_the_window_has_shut() {
+    let mut t = Term::start("alt-drawer", &[music()]);
+    t.see("Orchard");
+    t.keys("\x1bh");
+    t.see("Places");
+    t.keys("\x1bl:");
+    let text = t.see("Library ·");
+    assert!(!text.contains("Places"), "{text}");
+    t.keys("\x1b");
+    t.until("no commands", |text| !text.contains("commands"));
+    // Switched off, it stays away.
+    t.keys("b\x1bh:");
+    let text = t.see("Library ·");
+    assert!(!text.contains("Places"), "{text}");
+}
+
+#[test]
+fn alt_turns_the_pages_of_a_narrow_window() {
+    let mut t = Term::start("alt-pages", &[music()]);
+    t.see("Orchard");
+    t.resize(48, 36);
+    t.see("···");
+    t.keys("\x1bh:");
+    t.see("Albums ·");
+    t.keys("\x1b");
+    t.until("no commands", |text| !text.contains("commands"));
+    t.keys("\x1bl:");
+    t.see("Library ·");
 }
 
 #[test]
@@ -2271,7 +2345,7 @@ fn standing_in_a_folder_opens_it_however_deep_its_songs_are() {
     fs::copy(music().join("1.mp3"), album.join("1.mp3")).unwrap();
     let mut t = Term::run(home, Command::new(BIN));
     t.see("0:01       Harbour");
-    t.keys("h");
+    t.keys("\x1bh");
     t.see("  standing-");
 }
 
@@ -2855,7 +2929,7 @@ fn the_open_place_is_open_the_next_time() {
     fs::write(home.join("config/mutty/config.toml"), text).unwrap();
     let mut t = Term::run(home, Command::new(BIN));
     t.until("both", |text| text.contains("Harbour") && text.contains("Orchard"));
-    t.keys("hG");
+    t.keys("\x1bhG");
     t.see("Places");
     t.keys("gjj");
     let one = |text: &str| text.contains("Orchard") && !text.contains("Harbour");
@@ -2944,8 +3018,8 @@ fn volume_and_choices_stay_across_songs_and_restarts() {
     t.see("theme nord");
     t.keys("\x1b");
     t.until("closed prompt", |text| !text.contains("colours:"));
-    // Index stays hidden when pressing `h`.
-    t.keys("h");
+    // Index stays hidden when pressing `Alt-h`.
+    t.keys("\x1bh");
     assert!(!t.text().contains("Places"));
 
     // CLI `--theme` overrides for that run without forgetting `:theme nord`.
@@ -3012,7 +3086,7 @@ fn the_index_opens_beside_the_records_and_can_be_put_away() {
     t.see("Orchard");
     let (alone, _) = t.find("0:01       Harbour");
     // It is a drawer in a window of this size: there while the cursor is in it.
-    t.keys("h");
+    t.keys("\x1bh");
     let text = t.see("Places");
     let is_place = |line: &str| line.contains("  music ") && line.contains("   4 ");
     assert!(text.lines().any(is_place) && text.contains("1 / 2"), "{text}");
@@ -3020,18 +3094,18 @@ fn the_index_opens_beside_the_records_and_can_be_put_away() {
     t.keys("j");
     t.see("2 / 2");
     // It says how many songs of a record were added, not which.
-    t.keys("lGakah");
+    t.keys("\x1blGaka\x1bh");
     t.until("two of Fields", |text| {
         text.lines()
             .any(|line| line.contains("■ Fields") && line.contains("  2 next"))
     });
-    t.keys("l");
+    t.keys("\x1bl");
     t.until("the records alone", |text| !text.contains("Places"));
     // Only what the screen has can be switched, and only that is offered.
-    t.keys(":toggle ind\t\rh");
+    t.keys(":toggle ind\t\r\x1bh");
     t.see("Orchard");
     assert!(!t.text().contains("Places"), "{}", t.text());
-    t.keys("bh");
+    t.keys("b\x1bh");
     t.see("Places");
     t.keys(":toggle tabs\r");
     t.see("This screen has no tabs");
@@ -3296,7 +3370,7 @@ fn a_whole_folder_is_never_meant() {
     let mut t = Term::run(home, command);
     t.see("Orchard");
     // Up from the first record of the index are the places.
-    t.keys("hggk");
+    t.keys("\x1bhggk");
     t.keys("D");
     t.see("Choose a song or a record");
     t.keys("e");
@@ -3700,7 +3774,7 @@ fn m3u8_playlists_keep_order_and_resume() {
     let mut t = Term::run(dir.clone(), Command::new(BIN));
     t.see("Orchard");
     // Open Index drawer, step into Playlists, and check exact track order.
-    t.keys("h");
+    t.keys("\x1bh");
     t.see("Playlists");
     t.see("Late Mix");
     t.keys("k");
@@ -4013,7 +4087,7 @@ mod phone {
             .env("PATH", &**dir);
         let mut t = Term::run(dir, cmd);
         t.see("Orchard");
-        t.keys("h");
+        t.keys("\x1bh");
         if matches!(which, "unauthorized" | "offline") {
             let badge = if which == "offline" {
                 "offline"
@@ -4027,7 +4101,7 @@ mod phone {
         }
         t.see("DeviceAlpha");
         t.see("ready");
-        t.keys("lG\r");
+        t.keys("\x1blG\r");
         t.see("4/4");
         t.keys(" :seek 51%\r");
         t.see("0:30 / 1:00");
@@ -4163,7 +4237,7 @@ mod phone {
                 "swap" => {
                     swap.store(true, Ordering::SeqCst);
                     t.see("Phone disconnected");
-                    t.keys("h");
+                    t.keys("\x1bh");
                     t.see("DeviceBeta");
                 }
                 "reconnect" => {

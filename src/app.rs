@@ -3806,10 +3806,36 @@ impl App {
                 })
             }
         };
-        if let Some((pane, _)) = found {
-            self.focus = *pane;
+        let found = found.map(|(pane, _)| *pane).or_else(|| match to {
+            PaneMove::Across(side) => self.shut_beside(side, &lists),
+            _ => None,
+        });
+        if let Some(pane) = found {
+            self.focus = pane;
             self.sync_phone_page();
         }
+    }
+
+    /// The list on that side which the window has shut: a drawer, or the page
+    /// before or after this one.
+    fn shut_beside(&self, side: Side, visible: &[(Pane, Rect)]) -> Option<Pane> {
+        let all = self.lists(None);
+        if self.is_phone_view() {
+            let pages: Vec<_> = all.into_iter().filter(|(pane, _)| pane.is_list()).collect();
+            let here = pages.iter().position(|(pane, _)| *pane == self.focus)?;
+            let there = match side {
+                Side::Left => here.checked_sub(1)?,
+                Side::Right => here + 1,
+                Side::Up | Side::Down => return None,
+            };
+            return pages.get(there).map(|(pane, _)| *pane);
+        }
+        let from = all.iter().find(|(pane, _)| *pane == self.focus)?.1;
+        let shut = |pane: Pane| pane.is_list() && visible.iter().all(|(other, _)| *other != pane);
+        let beside = all.iter().filter(|(pane, area)| shut(*pane) && lies(*area, side, from));
+        beside
+            .min_by_key(|(_, area)| distance(*area, side, from))
+            .map(|(pane, _)| *pane)
     }
 
     /// Whether the view on screen shows one page at a time. That takes a bar to
@@ -4030,6 +4056,13 @@ impl App {
         if self.menu.is_some() {
             self.catch_up();
             self.settle_menu();
+            // The letters that seek go along its columns, while the arrows still seek.
+            if let (KeyCode::Char(_), Some(Command::Seek(Seek::By(secs)))) = (key.code, &command)
+                && let Some(menu) = &mut self.menu
+            {
+                menu.go_beside(*secs > 0.0);
+                return Next::Go;
+            }
             return self.run_in_menu(command.as_ref());
         }
         if self.form.is_some() {

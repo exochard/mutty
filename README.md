@@ -31,8 +31,9 @@ Then run `mutty`, or give it a folder, songs or an M3U playlist.
 | --- | --- |
 | `Enter` | play |
 | `Space` `n` `p` | pause, next, previous |
-| `←` `→` | seek |
-| `h` `j` `k` `l` | move; hold `Alt` to jump between panes |
+| `j` `k` | down, up |
+| `h` `l` | back and forward in the song, like `←` `→` |
+| `Alt` with `h` `j` `k` `l` | go to another pane |
 | `/` | search |
 | `a` `A` | add to the queue, play next |
 | `f` | give the song the whole screen |
