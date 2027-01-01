@@ -1166,11 +1166,10 @@ fn the_gain_of_the_tags_waits_until_no_tuned_sound_is_left() {
             .last_chunk::<{ Sound::STRETCH }>()
             .map_or(0., |s| peak(s))
     };
+    // It is read much faster than it would be heard, and must not end.
+    t.keys("r");
     for _ in 0..3 {
-        sound.until("tuned", &|_| {
-            eprintln!("{}", last());
-            (0.3..0.7).contains(&last())
-        });
+        sound.until("tuned", &|_| (0.3..0.7).contains(&last()));
         sound.goes_on();
         t.keys("S");
         sound.until("the gain of its tags", &|_| last() > 0.72);
