@@ -1602,6 +1602,7 @@ impl App {
         self.playback.sample_rate = 0.0;
         self.playback.phase = Phase::Asked;
         self.playback.continuing = false;
+        self.playback.drops_tuned = false;
         self.playback.position = 0.0;
         self.playback.read_at = None;
         self.playback.wanted = None;
@@ -2816,12 +2817,13 @@ impl App {
 
     /// Keep a queue to go back to.
     fn keep(&mut self, mut queue: Queue, mut sound: Sound, told: String) {
-        if self.phone.state.is_none() {
-            // A song that was still on after its phone had gone cannot come back.
-            queue = queue.local();
-            if matches!(sound, Sound::Cut { .. }) && queue.at().is_none() {
-                sound = Sound::Began;
-            }
+        // A song that was still on after its phone had gone cannot come back, and a
+        // phone that is there again has given it another name.
+        let was_on = queue.at().is_some();
+        let known = &self.phone.catalog.paths;
+        queue = queue.without(|song| song.on_phone() && !known.contains_key(&song.path));
+        if was_on && queue.at().is_none() && matches!(sound, Sound::Cut { .. }) {
+            sound = Sound::Began;
         }
         if let Some(work) = &mut self.at_work {
             work.is_late = true;

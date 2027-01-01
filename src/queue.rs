@@ -85,11 +85,16 @@ pub struct Queue {
 impl Queue {
     /// Connection-local URIs must never become playable after a restart.
     pub fn local(&self) -> Self {
-        let mut local = self.clone();
+        self.without(Song::on_phone)
+    }
+
+    /// The same queue, as if these songs had never been in it.
+    pub fn without(&self, is_gone: impl Fn(&Song) -> bool) -> Self {
+        let mut left = self.clone();
         let on = self.at.and_then(|at| self.id(at));
-        local.change().retain(|e| !e.song.on_phone());
-        local.at = on.and_then(|id| local.place(id));
-        local
+        left.change().retain(|e| !is_gone(&e.song));
+        left.at = on.and_then(|id| left.place(id));
+        left
     }
 
     /// A queue that was kept, with the song it stopped at on again.
