@@ -4236,6 +4236,23 @@ mod phone {
             t.see("Midnight");
             return finish(t);
         }
+        if which == "undo-late" {
+            // It goes on without its phone, from its copy, until another one begins.
+            t.keys(":phone files\r");
+            t.see("Cherry, artist=Red");
+            t.keys("\r");
+            t.see("0:01 / 1:00");
+            swap.store(true, Ordering::SeqCst);
+            t.see("Phone disconnected");
+            t.keys(":focus places\rg\x1blg\r");
+            t.see("1/4");
+            t.keys("u");
+            t.see("Undone");
+            std::thread::sleep(Duration::from_millis(500));
+            let text = t.text();
+            assert!(!text.contains("does not") && !text.contains("/ 1:00"), "{text}");
+            return finish(t);
+        }
         if which == "undo-gone" {
             t.keys(":phone files\r");
             t.see("Cherry, artist=Red");
@@ -4386,6 +4403,7 @@ mod phone {
     #[test]
     fn undo_after_unplug_starts_no_other_song() {
         exercise("undo-gone");
+        exercise("undo-late");
     }
     #[test]
     fn play_phone_file_after_unplug() {
@@ -4845,6 +4863,15 @@ fn repeat_goes_on_with_the_first_song_when_the_last_disk_is_away() {
     t.keys("n");
     t.see("does not play");
     t.until("the first song", |text| {
+        text.contains("1/2") && !text.contains("paused")
+    });
+    // With one song repeating too.
+    t.keys("r ");
+    t.see("repeat one");
+    t.see("paused");
+    t.keys("n");
+    t.see("does not play");
+    t.until("the first song again", |text| {
         text.contains("1/2") && !text.contains("paused")
     });
 }

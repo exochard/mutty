@@ -5,7 +5,6 @@ use std::sync::Arc;
 use crate::command::Scope;
 use crate::files::{Change, Fact, To};
 use crate::library::{Date, Song};
-use crate::text::fold;
 use crate::typed::Typed;
 
 pub struct Form {
@@ -113,8 +112,7 @@ impl Form {
             new.extend(row.new_one().map_err(|why| (at, why))?.map(|text| (row, text)));
         }
         let is_alone = self.rows.iter().any(|row| row.fact == Fact::Artist);
-        let owner = |song: &Arc<Song>| fold(&song.album_artist);
-        let is_one_owner = self.songs.windows(2).all(|two| owner(&two[0]) == owner(&two[1]));
+        let is_one_owner = self.songs.windows(2).all(|two| two[0].owner() == two[1].owner());
         let change = |song: &Arc<Song>| {
             let mut facts: Vec<(Fact, To)> = Vec::new();
             for (row, text) in &new {
@@ -230,7 +228,7 @@ mod tests {
 
     #[test]
     fn a_new_name_reaches_every_spelling_of_the_old_one() {
-        let songs = vec![song("Run", "Mina", "Mina", 1), song("Hide", "MINA", "MINA", 2)];
+        let songs = vec![song("Run", "Mina", "Mina", 1), song("Hide", "The MINA", "The MINA", 2)];
         let mut form = Form::new(String::new(), songs, Scope::Artist, false);
         type_in(&mut form, "artist", "Ada");
         let told = |of: &str| {
@@ -242,7 +240,7 @@ mod tests {
         };
         assert_eq!(
             facts(&form),
-            [("Run".into(), told("Mina")), ("Hide".into(), told("MINA"))]
+            [("Run".into(), told("Mina")), ("Hide".into(), told("The MINA"))]
         );
     }
 

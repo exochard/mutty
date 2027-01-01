@@ -640,7 +640,16 @@ pub fn told(album: &str, results: &[(PathBuf, Verdict)]) -> Result<String, Strin
     if unknown == results.len() {
         Ok(format!("{album}: no official release found"))
     } else if !suspects.is_empty() {
-        Err(format!("{album}: {} suspect ({})", suspects.len(), suspects.join(", ")))
+        let more = if unknown > 0 {
+            format!(", {unknown} unknown")
+        } else {
+            String::new()
+        };
+        Err(format!(
+            "{album}: {} suspect ({}){more}",
+            suspects.len(),
+            suspects.join(", ")
+        ))
     } else if unknown > 0 {
         let known = results.len() - unknown;
         Ok(format!(

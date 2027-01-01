@@ -301,6 +301,8 @@ pub struct Playback {
     read_at: Option<Instant>,
     /// Where to go once the song is open.
     wanted: Option<f64>,
+    /// Tuned sound of it may be ready that the gain of its tags must not reach.
+    drops_tuned: bool,
     /// The song is on, but opens only when it is asked for.
     waits: bool,
     pub length: f64,
@@ -459,7 +461,8 @@ enum Sound {
     /// Another one began where nothing had played.
     Began,
     /// It was cut off there, or while it was paused there.
-    Cut { at: f64, paused: bool },
+    /// `is_told` is whether the history has that play already.
+    Cut { at: f64, paused: bool, is_told: bool },
 }
 
 struct Before {
@@ -1468,13 +1471,17 @@ impl App {
                 }
                 self.playback.phase = Phase::Open;
                 self.playback.failed = None;
+                let drops_tuned = std::mem::take(&mut self.playback.drops_tuned);
                 match self.playback.wanted.take() {
                     Some(to) => self.go_to(to),
+                    None if drops_tuned => self.go_to(self.playback.position()),
                     None => self.read_position(),
                 }
                 // Its filter is new, and may not know what was sent before. Nor may
                 // it have the loudness that was set while it was being opened.
-                self.even_out();
+                if !drops_tuned {
+                    self.even_out();
+                }
                 self.adjust();
             }
             // Another song has been chosen since.
@@ -2531,8 +2538,9 @@ impl App {
             // full scale with that gain. So that is dropped, and `heard` sets the gain
             // once the song runs again.
             self.engine.replaygain_next(self.settings.audio.replaygain);
-            if self.playback.phase == Phase::Open {
-                self.go_to(self.playback.position());
+            match self.playback.phase {
+                Phase::Open => self.go_to(self.playback.position()),
+                _ => self.playback.drops_tuned = true,
             }
         } else {
             self.even_out();
@@ -2598,12 +2606,10 @@ impl App {
         let title = self.queue.current().map(|s| s.title.clone()).unwrap_or_default();
         self.complain(format!("{title} does not play: {why}"));
         let is_away = |song: &Arc<Song>| self.away.iter().any(|folder| song.path.starts_with(folder));
-        let places = self
-            .queue
-            .at()
-            .into_iter()
-            .chain(self.queue.ahead_places(self.queue.len()));
-        let mut ahead = places.filter_map(|at| self.queue.song(at));
+        // All of them come round when something repeats, be it one song that fails.
+        let (at, len) = (self.queue.at().unwrap_or(0), self.queue.len());
+        let before = if self.queue.repeat == Repeat::Off { 0 } else { at };
+        let mut ahead = (at..len).chain(0..before).filter_map(|at| self.queue.song(at));
         // With their disk away it would only take long to run through them all,
         // and a queue of broken files on repeat would go round for ever.
         if ahead.all(is_away) || self.playback.next.is_none() || is_all {
@@ -2778,6 +2784,7 @@ impl App {
             true => Sound::Cut {
                 at: self.playback.position(),
                 paused: self.playback.paused,
+                is_told: self.playback.phase == Phase::Open || self.playback.continuing || self.playback.waits,
             },
             false => Sound::Began,
         }
@@ -2808,7 +2815,14 @@ impl App {
     }
 
     /// Keep a queue to go back to.
-    fn keep(&mut self, queue: Queue, sound: Sound, told: String) {
+    fn keep(&mut self, mut queue: Queue, mut sound: Sound, told: String) {
+        if self.phone.state.is_none() {
+            // A song that was still on after its phone had gone cannot come back.
+            queue = queue.local();
+            if matches!(sound, Sound::Cut { .. }) && queue.at().is_none() {
+                sound = Sound::Began;
+            }
+        }
         if let Some(work) = &mut self.at_work {
             work.is_late = true;
         }
@@ -2857,15 +2871,15 @@ impl App {
                 self.queue.restore(before.queue);
                 self.halt();
             }
-            Sound::Cut { at, paused } => {
+            Sound::Cut { at, paused, is_told } => {
                 self.queue.restore(before.queue);
                 match self.queue.len() {
                     // They went with the phone, and what plays was not among them.
                     0 => self.halt(),
                     _ => {
                         self.play_from(self.queue.at().unwrap_or(0), at);
-                        // It is the same play as before, and history has it.
-                        self.playback.continuing = true;
+                        // It is the same play as before.
+                        self.playback.continuing = is_told;
                     }
                 }
                 if paused {
@@ -4090,7 +4104,7 @@ impl App {
             self.catch_up();
             self.settle_menu();
             // The letters that seek go along its columns, while the arrows still seek.
-            if let (KeyCode::Char(_), Some(Command::Seek(Seek::By(secs)))) = (key.code, &command)
+            if let (KeyCode::Char('h' | 'l'), Some(Command::Seek(Seek::By(secs)))) = (key.code, &command)
                 && let Some(menu) = &mut self.menu
             {
                 menu.go_beside(*secs > 0.0);
