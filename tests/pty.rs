@@ -1237,7 +1237,8 @@ fn headphones_carry_over_to_the_next_song_and_survive_reload() {
     t.see("Settings loaded");
     assert!(t.see("2/2").contains("phones"));
     sound.goes_on();
-    assert!(sound.difference().unwrap() < 0.);
+    // It begins as it is, until it has been measured for these headphones.
+    sound.until("profile in the next song", &|d| d < 0.);
 }
 
 #[test]

@@ -290,6 +290,9 @@ pub struct Playback {
     continuing: bool,
     /// The place in the queue that mpv goes on to by itself.
     next: Option<(EntryId, u32)>,
+    /// What mpv went on from since a song was last heard, by its place in the queue and
+    /// the second it was at. Why it did may still have to be told.
+    passed: Vec<(EntryId, u32, f64)>,
     /// Gapless end-trim currently active on `entry`, and on `next`.
     end: Option<f64>,
     next_end: Option<f64>,
@@ -1484,6 +1487,7 @@ impl App {
                 }
                 self.playback.phase = Phase::Open;
                 self.playback.failed = None;
+                self.playback.passed.clear();
                 let drops_tuned = std::mem::take(&mut self.playback.drops_tuned);
                 match self.playback.wanted.take() {
                     Some(to) => self.go_to(to),
@@ -1502,10 +1506,21 @@ impl App {
             EngineEvent::Ended(_, Ok(())) if self.playback.next.is_none() => self.stopped(),
             EngineEvent::Ended(_, Ok(())) => {}
             EngineEvent::Ended(_, Err(why)) => self.failed(&why),
-            EngineEvent::NoSound(entry) if self.playback.entry != Some(entry) => {}
-            // No other song would do better, so the queue stays where it is.
-            EngineEvent::NoSound(_) => {
-                self.stay(self.playback.position());
+            // No other song would do better, so the queue stays where it is, or goes back
+            // to where it was.
+            EngineEvent::NoSound(entry) => {
+                let secs = if self.playback.entry == Some(entry) {
+                    self.playback.position()
+                } else {
+                    let passed = self.playback.passed.iter().find(|(passed, ..)| *passed == entry);
+                    let Some((place, secs)) = passed.and_then(|(_, id, secs)| Some((self.queue.place(*id)?, *secs)))
+                    else {
+                        return;
+                    };
+                    self.queue.jump(place);
+                    secs
+                };
+                self.stay(secs);
                 self.complain(engine::no_sound(&self.settings.audio.output));
             }
             EngineEvent::Update(_, Update::Length(secs)) => self.playback.length = secs,
@@ -1561,6 +1576,11 @@ impl App {
                     None => self.halt(),
                 };
             };
+            let before = self.queue.at().and_then(|at| self.queue.id(at));
+            if let Some((before, id)) = self.playback.entry.zip(before) {
+                let secs = self.playback.position();
+                self.playback.passed.push((before, id, secs));
+            }
             self.queue.jump(place);
             self.playback.entry = Some(entry);
             self.playback.end = self.playback.next_end.take();
@@ -2737,6 +2757,7 @@ impl App {
         if let Some(entry) = self.check(entry) {
             self.playback.entry = Some(entry);
             self.playback.next = None;
+            self.playback.passed.clear();
             self.playback.end = end;
             self.playback.next_end = None;
             self.playback.filter = filter;
@@ -5155,6 +5176,35 @@ mod tests {
             change(&mut app);
             assert_eq!((app.queue.at(), app.queue.len()), (Some(1), 2));
         }
+    }
+
+    #[test]
+    fn an_output_that_does_not_work_keeps_the_song_that_was_asked_for() {
+        if !is_apart("an_output_that_does_not_work_keeps_the_song_that_was_asked_for") {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let songs = ["a", "b"].map(|name| {
+            let file = home.join(name).with_extension("wav");
+            std::fs::write(&file, engine::tests::wave(60.0)).unwrap();
+            Arc::new(crate::library::read_alone(&file))
+        });
+        let (mut app, rx) = player(&home, "[audio]\noutput = \"nonsense\"");
+        app.play_songs(songs.to_vec(), 0);
+        // mpv tries the second one too before anything of that is heard here.
+        let (mut news, mut count) = (Vec::new(), 0);
+        while count < 2 {
+            let msg = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            count += usize::from(matches!(msg, Msg::Engine(EngineEvent::NoSound(_))));
+            news.push(msg);
+        }
+        app.settle();
+        app.follow();
+        for msg in news {
+            app.update(msg);
+        }
+        assert_eq!((app.queue.at(), app.playback.is_playing()), (Some(0), false));
+        assert!(app.message.unwrap().text.contains("does not work"));
     }
 
     #[test]
