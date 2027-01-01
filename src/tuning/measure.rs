@@ -165,8 +165,13 @@ impl Parts {
         }
     }
 
-    /// The loudest stretch that was passed over, in place of the parts.
+    /// The loudest stretch that was passed over, where nothing is heard in the parts.
     fn instead(&self) -> Option<Parts> {
+        let mut kept = Loudness::new();
+        self.iter().for_each(|sound| kept.hear(sound));
+        if kept.total().is_some() {
+            return None;
+        }
         let loudest = self.passed.iter().max_by(|a, b| power(a).total_cmp(&power(b)))?;
         (!loudest.is_empty()).then(|| Parts {
             kept: vec![loudest.clone()],
@@ -370,7 +375,8 @@ impl Measure {
 
     /// What the song needs.
     pub fn recipe(&self, taste: &Taste) -> Recipe {
-        self.levelled(self.treatment(taste), &self.parts)
+        let instead = self.parts.instead();
+        self.levelled(self.treatment(taste), instead.as_ref().unwrap_or(&self.parts))
     }
 
     /// Stage 1 (universal musical refinement) + Stage 2 (hardware calibration),
@@ -468,7 +474,7 @@ impl Measure {
         let (Some(treated_open), Some(bare_open), Some(whole)) =
             (treated_l.total(), bare_l.total(), self.loudness.total())
         else {
-            return parts.instead().map_or(recipe, |parts| self.levelled(recipe, &parts));
+            return recipe;
         };
         let peak_db = |p: f64| decibels(p * p);
         let treated = whole + treated_open - bare_open;
