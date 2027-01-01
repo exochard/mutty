@@ -244,7 +244,10 @@ impl Engine {
 
     /// Line up silence after the song that plays, where nothing else follows.
     pub fn follow_with_silence(&mut self, silence: Play<'_>) -> Result<(), mpv::Error> {
-        self.silence = self.follow_with(Some(silence))?;
+        // mpv can have gone on to it while its news are on their way.
+        if self.silence.is_none() || self.entry() != self.silence {
+            self.silence = self.follow_with(Some(silence))?;
+        }
         Ok(())
     }
 
@@ -474,6 +477,9 @@ pub mod tests {
         let on = Some(engine.open(play(&a)).unwrap());
         engine.follow_with_silence(play(&silence)).unwrap();
         until(&engine, engine.silence);
+        assert!(!engine.take_back(on, None).unwrap());
+        // One silence is enough, and a second would hide the first.
+        engine.follow_with_silence(play(&silence)).unwrap();
         let next = engine.follow_with(Some(play(&b))).unwrap();
         assert!(!engine.take_back(on, next).unwrap());
     }

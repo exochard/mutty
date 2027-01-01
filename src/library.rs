@@ -498,14 +498,16 @@ impl Scanner {
     }
 
     /// Read again what mutty itself has changed, so that nothing shows as it was
-    /// until the folder is read.
-    pub fn amend(&self, changed: &[PathBuf]) -> Result<()> {
-        let (is_disk, mut known) = self.remembered();
+    /// until the folder is read. Tells those songs as they are now.
+    pub fn amend(&self, changed: &[PathBuf]) -> Vec<Arc<Song>> {
         let ours: Vec<&PathBuf> = changed.iter().filter(|path| path.starts_with(&self.folder)).collect();
-        // Without anything kept all of it is read anyway.
-        if known.is_empty() || ours.is_empty() {
-            return Ok(());
+        if ours.is_empty() {
+            return Vec::new();
         }
+        let (is_disk, mut known) = self.remembered();
+        // Without anything kept all of it is read anyway.
+        let is_kept = !known.is_empty();
+        let mut read = Vec::new();
         let mut covers = HashMap::new();
         for path in ours {
             known.remove(path);
@@ -516,10 +518,15 @@ impl Scanner {
             if let Ok(meta) = fs::symlink_metadata(path)
                 && let Ok(song) = self.read(path, beside.as_ref())
             {
+                read.push(Arc::new(song.clone()));
                 known.insert(path.clone(), Cached::new(song, stamp(&meta), beside.as_ref()));
             }
         }
-        self.remember(is_disk, &known.into_values().collect::<Vec<_>>())
+        if is_kept {
+            // The scan that comes next finds out by itself.
+            let _ = self.remember(is_disk, &known.into_values().collect::<Vec<_>>());
+        }
+        read
     }
 
     /// A song and its cover, for which its file is opened once if all is well.
@@ -1404,7 +1411,7 @@ mod tests {
         let (songs, fresh) = scanner.read_all(vec![found], known, false, &|_| true);
         assert_eq!((&songs[0].song, songs[0].art, fresh), (&before[0], before[0].art, 1));
         // What mutty has changed itself shows at once, with its cover.
-        scanner.amend(std::slice::from_ref(&song)).unwrap();
+        scanner.amend(std::slice::from_ref(&song));
         let known = &scanner.remembered().1[&song];
         assert_eq!((known.song.title.as_str(), known.art), ("Hide", before[0].art));
     }

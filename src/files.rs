@@ -90,7 +90,7 @@ pub enum Filed {
         back: Vec<Change>,
         /// What could not be done, and why.
         failed: Vec<(Change, String)>,
-        /// The songs among them that no folder of the library has.
+        /// The songs among them as they are now.
         read: Vec<Arc<Song>>,
     },
 }
@@ -121,16 +121,10 @@ pub fn make(changes: Vec<Change>, folders: &[Scanner], tell: impl Fn(Filed)) {
     }
     // They are taken back from the last on.
     back.reverse();
-    for folder in folders {
-        // The scan that comes next finds out by itself.
-        let _ = folder.amend(&paths);
-    }
+    let mut read: Vec<Arc<Song>> = folders.iter().flat_map(|folder| folder.amend(&paths)).collect();
     let is_apart = |path: &&PathBuf| path.exists() && !folders.iter().any(|f| path.starts_with(&f.folder));
-    let read = paths
-        .iter()
-        .filter(is_apart)
-        .map(|path| library::read_alone(path).into());
-    let read = read.collect();
+    let apart = paths.iter().filter(is_apart);
+    read.extend(apart.map(|path| library::read_alone(path).into()));
     tell(Filed::Done { back, failed, read });
 }
 

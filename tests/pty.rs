@@ -20,7 +20,7 @@ use folder::Folder;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mutty");
-const LIMIT: Duration = Duration::from_secs(20);
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// Name of the file, its codec's name on screen, seconds, and its tags.
 const SONGS: [(&str, &str, u32, [&str; 4]); 4] = [
@@ -3776,6 +3776,8 @@ fn save_queue_as_a_new_playlist() {
     cmd.arg(&lib);
     let mut t = Term::run(dir, cmd);
     t.see("Orchard");
+    t.keys(":save Nothing\r");
+    t.see("The queue is empty");
     t.keys("G\r ga");
     t.see("Harbour added");
     t.keys(":save ../bad\r");

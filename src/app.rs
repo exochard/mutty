@@ -1325,6 +1325,18 @@ impl App {
         }
         // Last, since a queue that came back has the names it had.
         self.renew(&read);
+        // A change of the same song goes by these before its folder is read again.
+        let now = crate::app::read(&read);
+        let mut is_other = false;
+        for song in self.folders.values_mut().flatten() {
+            if let Some(now) = now.get(song.path.as_path()) {
+                *song = Arc::clone(now);
+                is_other = true;
+            }
+        }
+        if is_other {
+            self.show_folders();
+        }
         if let Some(trouble) = trouble {
             self.complain(trouble);
         }
@@ -1992,7 +2004,7 @@ impl App {
 
     fn save_queue(&mut self, name: &str) {
         let queue = self.without_gone(&self.queue);
-        if queue.len() == 0 || (0..queue.len()).any(|i| queue.song(i).is_some_and(|s| s.on_phone())) {
+        if (0..queue.len()).any(|i| queue.song(i).is_some_and(|s| s.on_phone())) {
             return self.complain("Playlists need local files");
         }
         if self.saving.is_some() {
@@ -5016,7 +5028,10 @@ mod tests {
         command
             .env("XDG_RUNTIME_DIR", &*home)
             .env("ANDROID_ADB_SERVER_PORT", "1");
-        assert!(command.status().unwrap().success());
+        // Without the name of a test it runs none, and is content.
+        let ran = command.output().unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && told.contains("1 passed"), "{ran:?}");
         false
     }
 
@@ -5138,6 +5153,47 @@ mod tests {
             assert_eq!((app.queue.at(), app.coming_at().is_some()), (Some(0), true));
             change(&mut app);
             assert_eq!((app.queue.at(), app.queue.len()), (Some(1), 2));
+        }
+    }
+
+    #[test]
+    fn a_song_can_be_edited_again_before_its_folder_is_read() {
+        use crate::files::{Fact, To};
+        if !is_apart("a_song_can_be_edited_again_before_its_folder_is_read") {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let file = home.join("song.opus");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=d=1",
+                "-metadata",
+                "title=Run",
+            ])
+            .arg(&file)
+            .status();
+        assert!(made.unwrap().success());
+        let (mut app, rx) = player(&home, "[audio]\noutput = \"null\"");
+        let size = |app: &App| app.folders[&home][0].size;
+        app.folders
+            .insert(home.clone(), vec![crate::library::read_alone(&file).into()]);
+        for title in ["A longer title", "One that is longer still"] {
+            let (song, before) = (app.folders[&home][0].clone(), size(&app));
+            let told = vec![(Fact::Title, To::Be(title.into()))];
+            app.change(vec![Change::Tell(song, told)], Then::Keep("Told".into()));
+            while app.at_work.is_some() {
+                // The news of the scan are held back, as by another folder that comes first.
+                if let Msg::Filed(news) = rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    app.filed(news);
+                }
+            }
+            assert_eq!(app.message.as_ref().unwrap().text, "Told");
+            assert!(size(&app) != before && size(&app) == file.metadata().unwrap().len());
         }
     }
 
