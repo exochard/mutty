@@ -861,7 +861,9 @@ fn a_blind_test_takes_over_what_is_picked_by_ear() {
     // How much bass the version has that sounds now.
     let bass = || {
         let heard = || sound.0.lock().unwrap().len();
-        let after = heard() + Sound::RATE;
+        // The output `pcm` holds up to 1.4 s of the version before, and holds more of
+        // it the less time the player gets.
+        let after = heard() + 3 * Sound::RATE;
         let start = Instant::now();
         loop {
             assert!(start.elapsed() < LIMIT, "nothing is heard");
@@ -1117,6 +1119,8 @@ fn live_replaygain_follows_the_tuning_switch() {
         "volume = 100\nreplaygain = \"track\"",
         -12,
     );
+    // Its 60 s are over in three, and a song that has ended takes no gain.
+    t.keys("r");
     let peak = || {
         sound
             .0
