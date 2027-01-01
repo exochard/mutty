@@ -258,7 +258,7 @@ fn verify_cli(source: &Source, paths: &[PathBuf]) -> Result<()> {
             match scanned.news {
                 library::ScanNews::Songs(songs) => all.extend(songs),
                 library::ScanNews::Failed(why) => eprintln!("{why}"),
-                library::ScanNews::Reading(..) | library::ScanNews::Playlists(_) => {}
+                library::ScanNews::Reading(..) | library::ScanNews::Playlists(_) | library::ScanNews::Replaced(_) => {}
             }
         }
         all

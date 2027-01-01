@@ -62,6 +62,7 @@ pub enum Wish {
     /// So many percent up or down.
     VolumeBy(f64),
     Shuffle(bool),
+    ToggleShuffle,
     Repeat(Repeat),
     Tune,
     Quit,

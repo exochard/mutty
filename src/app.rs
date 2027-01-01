@@ -23,7 +23,7 @@ use crate::desktop::{Clock, Desktop, Facts, Status, Wish};
 use crate::disk::Disk;
 use crate::edges::{self, Edges};
 use crate::engine::{self, Engine, EngineEvent, Play, Update};
-use crate::files::{self, Change, Filed};
+use crate::files::{self, Change, Expected, Filed};
 use crate::focus::{Action, Focus, IndexRow};
 use crate::form::Form;
 use crate::layout::{Hidden, Pane, Placed, Room};
@@ -904,7 +904,7 @@ impl App {
             Wish::Volume(share) => self.turn_volume(Volume::To(share * 100.0)),
             Wish::VolumeBy(percent) => self.turn_volume(Volume::By(percent)),
             Wish::Shuffle(on) if on == self.queue.shuffled => {}
-            Wish::Shuffle(_) => return self.run(&Command::Shuffle),
+            Wish::Shuffle(_) | Wish::ToggleShuffle => return self.run(&Command::Shuffle),
             Wish::Repeat(repeat) => self.reorder(|queue| queue.repeat = repeat),
             Wish::Tune => self.tune(),
             Wish::Quit => return self.leave(),
@@ -1213,6 +1213,7 @@ impl App {
                 self.playlists.insert(scanned.folder, playlists);
                 self.sync_places();
             }
+            ScanNews::Replaced(songs) => self.tuning.forget(&songs),
             ScanNews::Songs(songs) => {
                 if let Err(why) = self.browser.listening.discover(songs.iter().map(|s| s.path.as_path())) {
                     self.complain(format!("{why:#}"));
@@ -1497,7 +1498,12 @@ impl App {
             }
             EngineEvent::Update(_, Update::Length(secs)) => self.playback.length = secs,
             EngineEvent::Update(_, Update::Codec(name)) => self.playback.codec = name,
-            EngineEvent::Update(_, Update::SampleRate(rate)) => self.playback.sample_rate = rate,
+            EngineEvent::Update(_, Update::SampleRate(rate)) => {
+                self.playback.sample_rate = rate;
+                if self.queue.upcoming().is_none() {
+                    self.follow();
+                }
+            }
         }
     }
 
@@ -1923,6 +1929,8 @@ impl App {
             // A key pressed for what was there a moment ago is not an answer.
             BlindPart::Pick | BlindPart::Neither if !blind.is_settled() => {}
             BlindPart::Pick if blind.is_over => self.take_over_blind(),
+            // Nor is one for a version that has just been chosen and not heard yet.
+            BlindPart::Pick if !blind.is_heard() => {}
             BlindPart::Pick => blind.answer(true),
             BlindPart::Neither => blind.answer(false),
             BlindPart::End if blind.is_over || blind.count().0 <= 1 => self.close_blind(),
@@ -1983,7 +1991,8 @@ impl App {
     }
 
     fn save_queue(&mut self, name: &str) {
-        if (0..self.queue.len()).any(|i| self.queue.song(i).is_some_and(|s| s.on_phone())) {
+        let queue = self.without_gone(&self.queue);
+        if queue.len() == 0 || (0..queue.len()).any(|i| queue.song(i).is_some_and(|s| s.on_phone())) {
             return self.complain("Playlists need local files");
         }
         if self.saving.is_some() {
@@ -1992,8 +2001,8 @@ impl App {
         let Some(folder) = self.here.as_ref().or_else(|| self.settings.folders.first()).cloned() else {
             return self.complain("Open a music folder first");
         };
-        let tracks = (0..self.queue.len())
-            .filter_map(|i| self.queue.song(i).map(|s| s.path.clone()))
+        let tracks = (0..queue.len())
+            .filter_map(|i| queue.song(i).map(|s| s.path.clone()))
             .collect();
         let tx = self.tx.clone();
         let name = name.to_string();
@@ -2010,7 +2019,8 @@ impl App {
         let Some(song) = self.subject().cloned() else {
             return self.say("Nothing plays");
         };
-        if song.on_phone() {
+        // What shows is the song of the phone then, and not the one that waits here.
+        if self.phone.is_live() || song.on_phone() {
             return self.say("Choose local songs for favorites");
         }
         let paths = [song.path.as_path()];
@@ -2122,7 +2132,7 @@ impl App {
             }
             Command::PlaylistName(name) => (Edit::Name(name.clone()), format!("Named {name}")),
             Command::TrashPlaylist => {
-                let change = Change::Trash(list.path.clone(), Some(list.source.clone()));
+                let change = Change::Trash(list.path.clone(), Expected::Playlist(list.source.clone()));
                 return self.confirm_trash(format!("Playlist · {}", list.name), vec![change]);
             }
             Command::Unlist => {
@@ -2404,13 +2414,32 @@ impl App {
             end: end_next,
             filter: filter.as_deref(),
         });
-        let entry = self.engine.follow_with(next);
+        let Some(next) = next else {
+            return self.follow_with_silence();
+        };
+        let entry = self.engine.follow_with(Some(next));
         self.playback.next = self
             .check(entry)
             .flatten()
             .zip(place.and_then(|place| self.queue.id(place)));
         self.playback.next_end = self.playback.next.and(end_next);
         self.playback.next_filter = self.playback.next.and(filter);
+    }
+
+    /// After the last song, where it is tuned. Nobody is told of it: for the queue the
+    /// song is over when its file is.
+    fn follow_with_silence(&mut self) {
+        let (taste, rate) = (self.settings.tuning.taste(), self.playback.sample_rate);
+        let current = self.queue.current();
+        let silence = current.and_then(|song| self.tuning.silence(song, &taste, rate));
+        let silence = silence.as_ref().map(|(file, filter)| Play {
+            file,
+            start: None,
+            end: None,
+            filter: Some(filter),
+        });
+        let set = self.engine.follow_with(silence);
+        self.check(set);
     }
 
     // ── Tuning ─────────────────────────────────────────────────────────────
@@ -2473,7 +2502,7 @@ impl App {
         // mpv has the next song without what it needs.
         let place = self.playback.next.and_then(|(_, id)| self.queue.place(id));
         let next = place.and_then(|place| self.queue.song(place));
-        if next.is_some_and(|song| songs.contains(&song.path)) {
+        if next.is_none_or(|song| songs.contains(&song.path)) {
             self.follow();
         }
     }
@@ -2815,13 +2844,19 @@ impl App {
         result
     }
 
+    /// A queue without the songs of a phone that is gone. One of them can still be
+    /// on, from its copy.
+    fn without_gone(&self, queue: &Queue) -> Queue {
+        let known = &self.phone.catalog.paths;
+        queue.without(|song| song.on_phone() && !known.contains_key(&song.path))
+    }
+
     /// Keep a queue to go back to.
     fn keep(&mut self, mut queue: Queue, mut sound: Sound, told: String) {
         // A song that was still on after its phone had gone cannot come back, and a
         // phone that is there again has given it another name.
         let was_on = queue.at().is_some();
-        let known = &self.phone.catalog.paths;
-        queue = queue.without(|song| song.on_phone() && !known.contains_key(&song.path));
+        queue = self.without_gone(&queue);
         if was_on && queue.at().is_none() && matches!(sound, Sound::Cut { .. }) {
             sound = Sound::Began;
         }
@@ -3492,7 +3527,7 @@ impl App {
         };
         let changes = songs
             .iter()
-            .map(|song| Change::Trash(song.path.clone(), None))
+            .map(|song| Change::Trash(song.path.clone(), Expected::Song(song.size)))
             .collect();
         self.confirm_trash(name, changes);
     }
@@ -4959,7 +4994,151 @@ pub fn cache_folder() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
     use crate::library::by_place;
+
+    /// Whatever a player keeps goes by the environment, which a test can only have to
+    /// itself in a process of its own. Whether this is that one.
+    fn is_apart(test: &str) -> bool {
+        if std::env::var_os("MUTTY_APART").is_some() {
+            return true;
+        }
+        let home = Folder::new(&format!("mutty-{test}"));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &format!("app::tests::{test}"), "--nocapture"]);
+        for name in ["HOME", "MUTTY_APART"] {
+            command.env(name, &*home);
+        }
+        for name in ["CONFIG", "CACHE", "STATE", "DATA"] {
+            command.env(format!("XDG_{name}_HOME"), home.join(name));
+        }
+        command
+            .env("XDG_RUNTIME_DIR", &*home)
+            .env("ANDROID_ADB_SERVER_PORT", "1");
+        assert!(command.status().unwrap().success());
+        false
+    }
+
+    /// A player with these settings, and what its workers tell it.
+    fn player(home: &Path, settings: &str) -> (App, std::sync::mpsc::Receiver<Msg>) {
+        let source = Source {
+            path: home.join("settings.toml"),
+            theme: None,
+        };
+        std::fs::write(&source.path, format!("folders = [{home:?}]\n{settings}")).unwrap();
+        let settings = source.load().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let engine = Engine::start(&settings.audio, tx.clone()).unwrap();
+        let covers = Arc::new(Store::new(home.join("covers")));
+        let app = App::new(settings, source, None, engine, covers, Arc::default(), tx);
+        (app, rx)
+    }
+
+    #[test]
+    fn tuned_sound_gets_no_gain_when_the_tuning_ends_as_a_song_opens() {
+        use std::io::Read;
+        use std::process::Command;
+        if !is_apart("tuned_sound_gets_no_gain_when_the_tuning_ends_as_a_song_opens") {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::env::set_current_dir(&home).unwrap();
+        // Raw, and raised by its tags, it goes up to 0.8. Tuned it is louder already.
+        let file = home.join("song.flac");
+        let wave = "aevalsrc=0.1*sin(2*PI*75*t)+0.1*sin(2*PI*1000*t):s=48000:d=240:c=stereo";
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", wave])
+            .args(["-metadata", "REPLAYGAIN_TRACK_GAIN=12 dB"])
+            .args(["-metadata", "REPLAYGAIN_TRACK_PEAK=0.2"])
+            .arg(&file)
+            .status();
+        assert!(made.unwrap().success());
+        // The output waits for whoever reads the pipe, so there is sound in mpv that
+        // has not been played.
+        assert!(Command::new("mkfifo").arg("audiodump.wav").status().unwrap().success());
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = heard.clone();
+        std::thread::spawn(move || {
+            while let Ok(mut pipe) = std::fs::File::open("audiodump.wav") {
+                let mut block = [0; 3840];
+                while pipe.read_exact(&mut block).is_ok() {
+                    let samples = block.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v).abs());
+                    // As numbers the letters of a header are far larger than any sound.
+                    let peak = samples.filter(|v| *v < 100.0).fold(0f32, f32::max);
+                    kept.lock().unwrap().push(peak);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let last = |count: usize| {
+            let heard = heard.lock().unwrap();
+            let last = &heard[heard.len().saturating_sub(count)..];
+            last.iter().copied().fold(0f32, f32::max)
+        };
+        let (mut app, rx) = player(
+            &home,
+            "[tuning]\non = true\n[audio]\noutput = \"pcm\"\nvolume = 100\nreplaygain = \"track\"",
+        );
+        let song = Arc::new(crate::library::read_alone(&file));
+        let go_on = |app: &mut App, what: &str, until: &dyn Fn(&App) -> bool| {
+            let start = Instant::now();
+            while !until(app) {
+                assert!(start.elapsed() < Duration::from_secs(30), "{what}: {}", last(10));
+                app.tend_tuning();
+                while let Ok(msg) = rx.recv_timeout(Duration::from_millis(5)) {
+                    app.update(msg);
+                }
+            }
+        };
+        app.play_songs(vec![song.clone()], 0);
+        go_on(&mut app, "tuned", &|app| app.recipe().is_some() && last(10) > 0.3);
+        app.play_songs(vec![song], 0);
+        let start = Instant::now();
+        // A second and a half into it mpv has all ready that it ever has.
+        while app.engine.entry() != app.playback.entry || app.engine.position().is_none_or(|at| at < 1.5) {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // It sounds, and nobody here knows yet.
+        assert!(app.playback.phase == Phase::Asked && last(10) > 0.3);
+        app.set_tuning(false);
+        go_on(&mut app, "the gain of its tags", &|_| last(10) > 0.72);
+        let most = last(usize::MAX);
+        assert!(most < 0.95, "{most}");
+    }
+
+    #[test]
+    fn the_next_song_may_begin_while_the_queue_is_changed() {
+        if !is_apart("the_next_song_may_begin_while_the_queue_is_changed") {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let songs = [0.2, 60.0].map(|secs| {
+            let file = home.join(format!("{secs}.wav"));
+            std::fs::write(&file, engine::tests::wave(secs)).unwrap();
+            Arc::new(crate::library::read_alone(&file))
+        });
+        let (mut app, _rx) = player(&home, "[audio]\noutput = \"null\"");
+        let changes: [fn(&mut App); 3] = [
+            |app| app.add(Scope::Chosen, true),
+            App::remove,
+            |app| app.carry(Step::Previous),
+        ];
+        for change in changes {
+            app.play_songs(songs.to_vec(), 0);
+            app.focus = Pane::Queue;
+            let first = app.playback.entry;
+            // mpv goes on, and nothing of that has been heard here.
+            let start = Instant::now();
+            while app.engine.entry() == first || app.engine.entry().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!((app.queue.at(), app.coming_at().is_some()), (Some(0), true));
+            change(&mut app);
+            assert_eq!((app.queue.at(), app.queue.len()), (Some(1), 2));
+        }
+    }
 
     #[test]
     fn what_has_not_been_read_tells_nothing() {

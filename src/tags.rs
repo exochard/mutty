@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::text::{clean, fold};
+use crate::text::{clean, fold_artist};
 
 /// A file in its parts.
 #[derive(Clone)]
@@ -490,9 +490,9 @@ pub const CHANGED: &str = "another program has changed it since";
 /// Free bytes behind the frames of a tag that grows.
 const ROOM: usize = 1024;
 
-/// Whether two names are the same to a reader.
+/// Whether two names of artists are the same to a reader.
 fn is_same(a: &str, b: &str) -> bool {
-    fold(&clean(a)) == fold(&clean(b))
+    fold_artist(&clean(a)) == fold_artist(&clean(b))
 }
 
 fn set_first(values: &mut Vec<String>, text: String) {

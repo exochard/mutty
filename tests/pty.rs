@@ -597,7 +597,7 @@ fn a_blind_test_changes_nothing_without_steady_picks_and_gives_the_song_back() {
     for name in ["raw", "tuned", "strength", "bass", "treble"] {
         assert!(!shown.contains(name), "{name} gives it away:\n{shown}");
     }
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(600));
     // One key that is held down is one answer.
     t.keys("\r\r\r");
     t.see("2 of 32");
@@ -756,7 +756,7 @@ fn a_blind_test_is_done_with_a_finger() {
     let low = t.find("This one");
     t.click(low);
     t.see("2 of 32");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(600));
     t.resize(48, 48);
     t.until("the buttons", |text| {
         !text.contains("enter") && text.contains("This one")
@@ -3988,7 +3988,7 @@ mod phone {
                 "_data" => "/storage/emulated/0/Music/It's, $1.opus",
                 "title" if which == "stale-list" && !end.load(Ordering::Acquire) => "Old catalog",
                 "title" => "Cherry, artist=Red\u{1b}🍒",
-                "artist" => "The Trio",
+                "artist" | "album_artist" => "The Trio",
                 "album" => "Midnight",
                 "_size" => &size,
                 "duration" => "60000",
@@ -4252,6 +4252,21 @@ mod phone {
             assert!(!text.contains("does not") && !text.contains("/ 1:00"), "{text}");
             return finish(t);
         }
+        if which == "save-gone" {
+            t.keys(":phone files\r");
+            t.see("Cherry, artist=Red");
+            t.keys("\r");
+            t.see("0:01 / 1:00");
+            t.keys(":focus places\rg\x1blgjjja");
+            t.see("Way added, +1");
+            swap.store(true, Ordering::SeqCst);
+            t.see("Phone disconnected");
+            t.keys("n");
+            t.see("Way  Otto");
+            t.keys(":save Mix\r");
+            t.see("Saved Mix · 1 songs");
+            return finish(t);
+        }
         if which == "undo-gone" {
             t.keys(":phone files\r");
             t.see("Cherry, artist=Red");
@@ -4349,6 +4364,13 @@ mod phone {
                     t.see("Phone audio ended");
                 }
                 _ => {
+                    // The local song that waits is not the one that shows.
+                    t.resize(48, 36);
+                    t.see("‹‹");
+                    let heart = t.find("♥");
+                    t.click(heart);
+                    t.see("Choose local songs for favorites");
+                    t.resize(120, 40);
                     t.keys(":phone stop\r");
                     t.see("Phone live audio stopped");
                     assert_eq!(
@@ -4403,6 +4425,10 @@ mod phone {
     fn undo_after_unplug_starts_no_other_song() {
         exercise("undo-gone");
         exercise("undo-late");
+    }
+    #[test]
+    fn a_queue_is_saved_once_its_phone_song_is_over() {
+        exercise("save-gone");
     }
     #[test]
     fn play_phone_file_after_unplug() {
@@ -4937,4 +4963,116 @@ fn a_record_keeps_together_when_a_song_is_edited_from_a_playlist() {
     t.keys(":focus places\rg");
     let text = t.until("both", |text| text.contains("Two") && text.contains("Ada"));
     assert!(!text.contains("2 records"), "{text}");
+}
+
+#[test]
+fn the_last_song_is_heard_to_its_end() {
+    // Silence and then a tone for the last 20 ms, at a rate that is not the usual one.
+    let home = home("whole-end");
+    let song = home.join("1.flac");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("aevalsrc=if(gte(t\\,1.98)\\,0.5*sin(2*PI*1000*t)\\,0):s=44100:d=2:c=stereo")
+        .arg(&song)
+        .status();
+    assert!(made.unwrap().success());
+    settings(&home, "[tuning]\non = true\nstrength = 0\nroom = 0");
+    let config = home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(config, text.replace("\"null\"", "\"pcm\"")).unwrap();
+    let sound = Sound::of(&home);
+    let mut command = Command::new(BIN);
+    command.arg(song);
+    let _t = Term::run(home, command);
+    // The tone goes up to a quarter of full scale for 882 samples.
+    let heard = || sound.0.lock().unwrap().iter().filter(|v| v.abs() > 0.05).count();
+    let start = Instant::now();
+    while heard() < 700 {
+        assert!(start.elapsed() < LIMIT, "{} samples of the tone", heard());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_song_that_cannot_be_measured_again_plays_as_it_is() {
+    let (mut t, sound) = tones("unmeasured", &["1.flac"], 240, "[tuning]\non = true\nbass = 9", "", 0);
+    sound.until("bass", &|d| d > 5.);
+    fs::remove_file(t.home.join("1.flac")).unwrap();
+    t.keys(":bass 3\r");
+    t.see("Bass: +3 dB");
+    sound.until("the song as it is", &|d| d.abs() < 0.3);
+}
+
+#[test]
+fn a_pick_waits_until_its_version_was_heard() {
+    let songs = [
+        "1.flac", "2.flac", "3.flac", "4.flac", "5.flac", "6.flac", "7.flac", "8.flac",
+    ];
+    let (mut t, _sound) = tones("ear-early", &songs, 20, "[tuning]\non = false", "", 0);
+    t.keys(":blind\r");
+    t.see("1 of 32");
+    std::thread::sleep(Duration::from_millis(600));
+    t.keys("l\r");
+    std::thread::sleep(Duration::from_millis(600));
+    let text = t.text();
+    assert!(text.contains("1 of 32"), "{text}");
+    // Both are known by now, also right after going back.
+    t.keys("h\r");
+    t.see("2 of 32");
+}
+
+#[test]
+fn shuffle_from_outside_counts_every_time() {
+    use std::os::unix::net::UnixStream;
+    let t = long_ones("ctl-shuffle", "", 2);
+    let socket = t.home.join("run/mutty.sock");
+    let ask = |what: &[u8]| {
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.write_all(what).unwrap();
+        let mut told = String::new();
+        s.read_to_string(&mut told).unwrap();
+        told
+    };
+    for _ in 0..10 {
+        assert!(ask(b"shuffle\n").contains("ok"));
+        assert!(ask(b"shuffle\n").contains("ok"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(ask(b"status\n").contains("\"shuffled\":false"));
+    }
+}
+
+#[test]
+fn a_recipe_goes_with_the_recording_it_was_made_for() {
+    let home = home("same-size");
+    let lib = home.join("lib");
+    fs::create_dir(&lib).unwrap();
+    for (name, size) in [("lib/1.wav", 0.01), ("loud.wav", 0.3)] {
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("aevalsrc={size}*sin(2*PI*440*t):s=48000:d=6:c=stereo"))
+            .arg(home.join(name))
+            .status();
+        assert!(made.unwrap().success());
+    }
+    settings(&home, "[tuning]\non = true");
+    let kept = home.join("cache/mutty/tuning");
+    let until_kept = |before: &[u8]| {
+        let start = Instant::now();
+        loop {
+            match fs::read(&kept) {
+                Ok(now) if now != before => return now,
+                _ => assert!(start.elapsed() < LIMIT, "it was not measured"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut command = Command::new(BIN);
+    command.arg(&lib);
+    let t = Term::run(home.clone(), command);
+    let quiet = until_kept(&[]);
+    t.has_read(&lib);
+    let _t = t.again_after(&[&lib], || {
+        fs::rename(home.join("loud.wav"), lib.join("1.wav")).unwrap()
+    });
+    until_kept(&quiet);
 }

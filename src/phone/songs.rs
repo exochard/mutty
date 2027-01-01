@@ -77,6 +77,8 @@ fn index(attempt: u64, mut query: impl FnMut(&'static str) -> Result<Column>) ->
     let sizes = query("_size")?;
     let titles = query("title")?;
     let artists = query("artist")?;
+    // Not every phone has this one, and without it each song goes by its artist.
+    let owners = query("album_artist").unwrap_or_default();
     let albums = query("album")?;
     let durations = query("duration")?;
     let tracks = query("track")?;
@@ -115,7 +117,11 @@ fn index(attempt: u64, mut query: impl FnMut(&'static str) -> Result<Column>) ->
             song.title = title;
         }
         song.artist = label(artist);
-        song.album_artist.clone_from(&song.artist);
+        let owner = owners
+            .get(&id)
+            .map(|owner| label(owner))
+            .filter(|owner| !owner.is_empty());
+        song.album_artist = owner.unwrap_or_else(|| song.artist.clone());
         song.album = label(album);
         song.format = clean(&path.extension().unwrap_or_default().to_string_lossy()).to_ascii_uppercase();
         song.secs = duration.parse::<u64>().unwrap_or_default() as f64 / 1000.0;
@@ -194,6 +200,41 @@ mod tests {
         .unwrap();
         assert_eq!(list.songs.len(), 1);
         assert_eq!(list.songs[0].title, "Bee");
+    }
+
+    #[test]
+    fn a_record_of_several_artists_stays_one() {
+        let list = |has_owner: bool| {
+            index(3, |column| {
+                // Older phones do not have it.
+                ensure!(has_owner || column != "album_artist", "no such column");
+                let value = |id| match (column, id) {
+                    ("_data", _) => "/sdcard/x.mp3",
+                    ("artist", 1) => "Mina",
+                    ("artist", _) => "Otto",
+                    ("album_artist", 3) => "NULL",
+                    ("album_artist", _) => "Several",
+                    _ => "1001",
+                };
+                Ok((1..=3).map(|id| (id, value(id).to_owned())).collect())
+            })
+            .unwrap()
+        };
+        let owners = |list: Catalog| {
+            let mut all: Vec<_> = list
+                .songs
+                .iter()
+                .map(|s| (s.artist.clone(), s.album_artist.clone()))
+                .collect();
+            all.sort();
+            all
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            owners(list(true)),
+            [pair("Mina", "Several"), pair("Otto", "Otto"), pair("Otto", "Several")]
+        );
+        assert_eq!(list(false).songs.len(), 3);
     }
 
     #[test]

@@ -44,7 +44,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-pub(crate) const VERSION: u32 = 12;
+pub(crate) const VERSION: u32 = 13;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -124,6 +124,16 @@ impl Tuning {
         written(controls(recipe, self.next_number(), 0.0, before.is_some())).ok()
     }
 
+    /// Silence to play after the last song, and its filter: the end of the song is
+    /// still in there, and only what follows brings it out. It has to have the rate
+    /// of the song, or the filter would begin anew.
+    pub fn silence(&self, song: &Song, taste: &Taste, rate: f64) -> Option<(PathBuf, String)> {
+        let filter = self
+            .filter(song, taste, Some(song))
+            .filter(|_| rate > 0.0 && !self.is_equalizer())?;
+        Some((format!("av://lavfi:anullsrc=r={rate}:cl=stereo:d=0.1").into(), filter))
+    }
+
     /// The equalizer that a song which plays should have by now, unless it has
     /// it. One that runs takes no other recipe.
     pub fn renewed(&self, song: &Song, taste: &Taste, has: Option<&str>) -> Option<String> {
@@ -137,7 +147,10 @@ impl Tuning {
         if self.mode != Some(Mode::Ladspa) {
             return None;
         }
-        let recipe = self.recipe(song, taste).filter(|_| self.is_on)?;
+        // Until it is heard it keeps what it has. One that cannot be heard would do so
+        // for good.
+        self.known.find(song, taste.key()).filter(|_| self.is_on)?;
+        let recipe = self.recipe(song, taste).unwrap_or(Recipe::PLAIN);
         let serial = self.next_number();
         let publish = PUBLISH.get()?;
         // SAFETY: both sides are built from the same chain module. The
@@ -207,6 +220,15 @@ impl Tuning {
     /// scanning cleanly, leaving other folders and offline disks untouched.
     pub fn prune_folder(&mut self, folder: &Path, keep: &HashSet<&Path>) {
         self.known.prune_folder(folder, keep);
+    }
+
+    /// Drop what was found out about files that hold another recording now.
+    pub fn forget(&mut self, songs: &[PathBuf]) {
+        for song in songs {
+            self.known.songs.remove(song);
+            self.known.others.remove(song);
+        }
+        self.known.save();
     }
 
     /// Take in what other devices found out about files that are the same here,

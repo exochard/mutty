@@ -267,20 +267,19 @@ impl Share {
             let favorites = own.own_choices();
             let favorites = favorites.filter_map(|(path, is, when)| Some((self.relative(path)?, is, when)));
             let mut favorites: Vec<_> = favorites.collect();
-            // A choice still holds elsewhere when its folder is not one of the
-            // music folders here any more.
+            // Choices and plays still hold elsewhere when their folder is not one of
+            // the music folders here any more.
             let chosen: HashSet<String> = favorites.iter().map(|(path, ..)| path.clone()).collect();
-            let before = read_history(&self.history_file).unwrap_or_default().favorites;
-            favorites.extend(before.into_iter().filter(|(path, ..)| !chosen.contains(path)));
+            let before = read_history(&self.history_file).unwrap_or_default();
+            favorites.extend(before.favorites.into_iter().filter(|(path, ..)| !chosen.contains(path)));
             // Plays without a time are from before a device kept its own apart,
             // and may be known to the others already.
             let plays = own.own_plays().filter(|(_, when)| *when > 0);
-            let history = History {
-                favorites,
-                plays: plays
-                    .filter_map(|(path, when)| Some((self.relative(path)?, when)))
-                    .collect(),
-            };
+            let plays = plays.filter_map(|(path, when)| Some((self.relative(path)?, when)));
+            let mut plays: Vec<_> = plays.collect();
+            let played: HashSet<(String, u64)> = plays.iter().cloned().collect();
+            plays.extend(before.plays.into_iter().filter(|play| !played.contains(play)));
+            let history = History { favorites, plays };
             publish(&self.history_file, &serde_json::to_vec(&history)?)
         })
     }
@@ -539,16 +538,17 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_outlives_its_music_folder_here() {
+    fn choices_and_plays_outlive_their_music_folder_here() {
         let folder = Folder::new("mutty-sync-gone");
         let mut share = open(&folder, "/music", &folder);
         let gone = History {
             favorites: vec![("a".into(), false, 9), ("b".into(), true, u64::MAX)],
-            plays: Vec::new(),
+            plays: vec![("a".into(), 7), ("a".into(), 8)],
         };
         fs::write(&share.history_file, serde_json::to_vec(&gone).unwrap()).unwrap();
         run(&mut share, Vec::new());
         let kept = read_history(&share.history_file).unwrap();
         assert_eq!(kept.favorites, [("a".into(), false, 9)]);
+        assert_eq!(kept.plays, [("a".into(), 7), ("a".into(), 8)]);
     }
 }

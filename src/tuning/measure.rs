@@ -146,6 +146,9 @@ struct Parts {
     every: usize,
     heard: usize,
     keeping: bool,
+    /// The stretch that is passed over now, and the loudest before it. A song can be
+    /// silent in all the others.
+    passed: [Vec<[f32; 2]>; 2],
 }
 
 impl Parts {
@@ -158,7 +161,17 @@ impl Parts {
             every: 3,
             heard: 0,
             keeping: false,
+            passed: Default::default(),
         }
+    }
+
+    /// The loudest stretch that was passed over, in place of the parts.
+    fn instead(&self) -> Option<Parts> {
+        let loudest = self.passed.iter().max_by(|a, b| power(a).total_cmp(&power(b)))?;
+        (!loudest.is_empty()).then(|| Parts {
+            kept: vec![loudest.clone()],
+            ..Parts::new()
+        })
     }
 
     fn hear(&mut self, sound: Pair) {
@@ -170,17 +183,21 @@ impl Parts {
                 self.every *= 2;
             }
             self.keeping = stretch.is_multiple_of(self.every);
+            let [now, loudest] = &mut self.passed;
+            if power(now) > power(loudest) {
+                std::mem::swap(now, loudest);
+            }
+            now.clear();
             if self.keeping {
                 self.kept.push(Vec::with_capacity(Self::STRETCH));
             }
         }
         self.heard += 1;
-        if self.keeping {
-            self.kept
-                .last_mut()
-                .expect("started stretch")
-                .push(sound.map(|v| v as f32));
-        }
+        let part = match self.keeping {
+            true => self.kept.last_mut().expect("started stretch"),
+            false => &mut self.passed[0],
+        };
+        part.push(sound.map(|v| v as f32));
     }
 
     fn iter(&self) -> impl Iterator<Item = Pair> {
@@ -205,6 +222,10 @@ impl Parts {
             })
         })
     }
+}
+
+fn power(part: &[[f32; 2]]) -> f64 {
+    part.iter().flatten().map(|v| f64::from(*v).powi(2)).sum()
 }
 
 /// Hears a song once and keeps what a recipe is made from.
@@ -349,7 +370,7 @@ impl Measure {
 
     /// What the song needs.
     pub fn recipe(&self, taste: &Taste) -> Recipe {
-        self.levelled(self.treatment(taste))
+        self.levelled(self.treatment(taste), &self.parts)
     }
 
     /// Stage 1 (universal musical refinement) + Stage 2 (hardware calibration),
@@ -418,7 +439,7 @@ impl Measure {
 
     /// The recipe with levels at which the treated song and the raw song are
     /// equally loud without slamming the limiter.
-    fn levelled(&self, recipe: Recipe) -> Recipe {
+    fn levelled(&self, recipe: Recipe, parts: &Parts) -> Recipe {
         let mut chain = Chain::new(RATE as f64, recipe);
         let [mut treated_l, mut bare_l] = [Loudness::new(), Loudness::new()];
         let mut treated_peak = 0.0f64;
@@ -428,8 +449,8 @@ impl Measure {
         let ms_len = RATE / 1000;
         // Kept for the trims tried below: only the limiter hears those. mpv hands
         // the filter no finer numbers either.
-        let mut wet: Vec<[f32; 2]> = Vec::with_capacity(self.parts.kept.iter().map(Vec::len).sum());
-        for sound in self.parts.iter() {
+        let mut wet: Vec<[f32; 2]> = Vec::with_capacity(parts.kept.iter().map(Vec::len).sum());
+        for sound in parts.iter() {
             let changed = chain.process_wet(sound);
             wet.push(changed.map(|v| v as f32));
             let p = changed[0].abs().max(changed[1].abs());
@@ -447,7 +468,7 @@ impl Measure {
         let (Some(treated_open), Some(bare_open), Some(whole)) =
             (treated_l.total(), bare_l.total(), self.loudness.total())
         else {
-            return recipe;
+            return parts.instead().map_or(recipe, |parts| self.levelled(recipe, &parts));
         };
         let peak_db = |p: f64| decibels(p * p);
         let treated = whole + treated_open - bare_open;
@@ -489,7 +510,7 @@ impl Measure {
             if ab.is_none() {
                 let mut bare = DryReference::new(RATE as f64, bare_level as f32);
                 let mut meter = Loudness::new();
-                for sound in self.parts.iter() {
+                for sound in parts.iter() {
                     meter.hear(bare.pass(sound));
                 }
                 ab = meter.total();
@@ -785,9 +806,7 @@ mod tests {
     fn retained_parts_do_not_meet_in_a_step() {
         let parts = Parts {
             kept: vec![vec![[1.; 2]; RATE], vec![[-1.; 2]; RATE]],
-            every: 3,
-            heard: 0,
-            keeping: false,
+            ..Parts::new()
         };
         let samples: Vec<_> = parts.iter().collect();
         assert!(samples.windows(2).all(|p| (p[1][0] - p[0][0]).abs() < 0.01));
@@ -1010,6 +1029,29 @@ mod tests {
                 assert!(part.iter().all(|pair| *pair == [at as f32; 2]), "{at}");
             }
         }
+    }
+
+    #[test]
+    fn a_quiet_song_behind_a_long_silence_is_raised_too() {
+        let recipe = |silence: f64| {
+            let mut measure = Measure::new();
+            sound(10, |t| {
+                [if t < silence * std::f64::consts::TAU {
+                    0.0
+                } else {
+                    0.02 * (1000.0 * t).sin()
+                }; 2]
+            })
+            .for_each(|pair| measure.hear(pair));
+            measure.recipe(&Taste {
+                strength: 0.0,
+                ..even()
+            })
+        };
+        let (without, behind) = (recipe(0.0), recipe(4.0));
+        assert!(without.level > 6.0, "{}", without.level);
+        assert!((without.level - behind.level).abs() < 0.5, "{}", behind.level);
+        assert!((without.bare_level - behind.bare_level).abs() < 0.5);
     }
 
     #[test]

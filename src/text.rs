@@ -130,6 +130,12 @@ pub fn found<'a>(text: &'a str, words: &[String]) -> Vec<(&'a str, bool)> {
     letters.into_iter().map(|(letter, at)| (letter, is_hit(&at))).collect()
 }
 
+/// The name of an artist without case, accents or a leading "the".
+pub fn fold_artist(name: &str) -> String {
+    let name = fold(name);
+    name.strip_prefix("the ").unwrap_or(&name).to_string()
+}
+
 /// Lower case without accents on Latin letters, so "gravita" finds "gravità".
 pub fn fold(s: &str) -> String {
     s.chars()

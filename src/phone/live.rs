@@ -152,20 +152,67 @@ pub fn query_track(addr: SocketAddr, serial: &str) -> Option<PhoneTrack> {
         && let Ok(bt_raw) = adb::exec(addr, serial, "dumpsys bluetooth_manager")
         && let Some(bt) = parse_bluetooth_manager(&String::from_utf8_lossy(&bt_raw))
     {
-        if track.title.is_empty() {
-            track.title = bt.title;
-        }
-        if track.artist.is_empty() {
-            track.artist = bt.artist;
-        }
-        if track.album.is_empty() {
-            track.album = bt.album;
-        }
-        if track.duration_secs <= 0.0 {
-            track.duration_secs = bt.duration_secs;
-        }
+        complete(&mut track, bt);
     }
     Some(track)
+}
+
+/// Take from Bluetooth what the session leaves open, as long as that is about the
+/// same song. It can still be about the one before.
+fn complete(track: &mut PhoneTrack, bt: PhoneTrack) {
+    /// What follows a name at the start of a description.
+    fn after<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+        let rest = text.strip_prefix(name)?;
+        if rest.is_empty() {
+            Some(rest)
+        } else {
+            rest.strip_prefix(", ")
+        }
+    }
+    let told = [&track.title, &track.artist, &track.album].map(String::as_str);
+    let told = told
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = if told.is_empty() {
+        Some("")
+    } else {
+        after(&told, &bt.title)
+    };
+    let album = rest.and_then(|rest| {
+        if rest.is_empty() {
+            Some(rest)
+        } else {
+            after(rest, &bt.artist)
+        }
+    });
+    let Some(album) = album else { return };
+    *track = PhoneTrack {
+        album: if album.is_empty() { bt.album } else { album.to_string() },
+        title: bt.title,
+        artist: bt.artist,
+        duration_secs: bt.duration_secs,
+        ..*track
+    };
+}
+
+/// Title, artist and album as Android joins them, with "null" for what is not known.
+/// With more commas than that nobody says whose they are. Several artists are the
+/// usual reason.
+fn described(text: &str) -> [String; 3] {
+    let parts: Vec<&str> = text.split(", ").collect();
+    let name = |parts: &[&str]| {
+        Some(clean(&parts.join(", ")))
+            .filter(|name| name != "null")
+            .unwrap_or_default()
+    };
+    match &parts[..] {
+        [title @ .., "null", album] if !title.is_empty() => [name(title), String::new(), name(&[album])],
+        [title, artist @ .., album] if !artist.is_empty() => [name(&[title]), name(artist), name(&[album])],
+        [title, artist @ ..] => [name(&[title]), name(artist), String::new()],
+        [] => Default::default(),
+    }
 }
 
 /// Parse untrusted `dumpsys media_session` output for active session state & description.
@@ -211,26 +258,8 @@ pub fn parse_media_session(raw: &str) -> Option<PhoneTrack> {
         } else if let Some(desc) = trimmed.strip_prefix("metadata:")
             && let Some((_, rest)) = desc.split_once("description=")
         {
-            let parts: Vec<&str> = rest.split(", ").collect();
-            if let Some(t) = parts.first() {
-                let t = clean(t);
-                if !t.is_empty() && t != "null" {
-                    current.title = t;
-                    has_data = true;
-                }
-            }
-            if let Some(a) = parts.get(1) {
-                let a = clean(a);
-                if !a.is_empty() && a != "null" {
-                    current.artist = a;
-                }
-            }
-            if let Some(al) = parts.get(2) {
-                let al = clean(al);
-                if !al.is_empty() && al != "null" {
-                    current.album = al;
-                }
-            }
+            [current.title, current.artist, current.album] = described(rest);
+            has_data |= !current.title.is_empty();
         }
     }
     if in_active && has_data && best.as_ref().is_none_or(|b| !b.playing && current.playing) {
@@ -519,6 +548,54 @@ Sessions Stack - have 2 sessions:
             parse_bluetooth_manager("Title: Pneuma\nArtist: TOOL\nAlbum: Fear Inoculum\nDuration: 713000ms\n").unwrap();
         assert_eq!(bt.title, "Pneuma");
         assert!((bt.duration_secs - 713.0).abs() < 1e-6);
+    }
+
+    /// What is shown while the phone tells these two things.
+    fn shown(description: &str, bluetooth: &'static str) -> [String; 3] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session = format!(
+            "active=true\nstate=PlaybackState {{state=3, position=0}}\nmetadata: size=3, description={description}\n"
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let phone = thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                read_req(&mut socket);
+                socket.write_all(b"OKAY").unwrap();
+                let is_session = read_req(&mut socket).ends_with("media_session");
+                let told = if is_session { &session } else { bluetooth };
+                socket.write_all(format!("OKAY{told}").as_bytes()).unwrap();
+            }
+        });
+        let track = query_track(addr, "FAKE1").unwrap();
+        stop.store(true, Ordering::Release);
+        drop(TcpStream::connect(addr).unwrap());
+        phone.join().unwrap();
+        [track.title, track.artist, track.album]
+    }
+
+    #[test]
+    fn a_comma_in_a_title_ends_nothing() {
+        let bluetooth = "Title: Hello, Goodbye\nArtist: Beatles\nAlbum: Magical, Mystery\n";
+        assert_eq!(
+            shown("Hello, Goodbye, Beatles, Magical, Mystery", bluetooth),
+            ["Hello, Goodbye", "Beatles", "Magical, Mystery"]
+        );
+        // Nobody says where the title ends, and nothing of it gets lost.
+        assert_eq!(shown("Run, Mina, Otto, Tides", ""), ["Run", "Mina, Otto", "Tides"]);
+        assert_eq!(shown("Hello, Goodbye, null, null", ""), ["Hello, Goodbye", "", ""]);
+    }
+
+    #[test]
+    fn the_song_before_lends_nothing_to_this_one() {
+        let bluetooth = "Title: Run\nArtist: Mina\nAlbum: Tides\nDuration: 9000ms\n";
+        assert_eq!(shown("Hide, null, null", bluetooth), ["Hide", "", ""]);
+        assert_eq!(shown("Run, null, null", bluetooth), ["Run", "Mina", "Tides"]);
+        assert_eq!(shown("Run, Otto, null", bluetooth), ["Run", "Otto", ""]);
     }
 
     #[test]

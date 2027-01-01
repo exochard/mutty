@@ -97,8 +97,18 @@ impl Queue {
         left
     }
 
-    /// A queue that was kept, with the song it stopped at on again.
-    pub fn resumed(mut self) -> Self {
+    /// The entries that were on, each where it was last, for the next time.
+    pub fn heard(&self) -> Vec<u32> {
+        let mut left: HashSet<u32> = self.entries.iter().map(|entry| entry.id).collect();
+        let mut heard: Vec<u32> = self.began.iter().rev().copied().filter(|id| left.remove(id)).collect();
+        heard.reverse();
+        heard
+    }
+
+    /// A queue that was kept, and what was `heard` of it, with the song it stopped
+    /// at on again.
+    pub fn resumed(mut self, heard: Vec<u32>) -> Self {
+        self.began = heard;
         self.at.take_if(|at| *at >= self.entries.len());
         self.begin();
         self
@@ -594,11 +604,11 @@ mod tests {
         Arc::make_mut(&mut phone).path = "mutty-phone://1/3".into();
         let mut q = Queue::default();
         q.replace([phone.clone(), song(1), phone, song(2)], 3);
-        let kept = q.local().resumed();
+        let kept = q.local().resumed(Vec::new());
         assert_eq!(order(&kept), [1, 2]);
         assert_eq!(kept.at(), Some(1));
         q.jump(2);
-        assert_eq!(q.local().resumed().at(), None);
+        assert_eq!(q.local().resumed(Vec::new()).at(), None);
         assert_eq!(order(&q), [3, 1, 3, 2]);
     }
 

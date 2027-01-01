@@ -31,6 +31,9 @@ use crate::tuning::passage::{Passage, Sound};
 pub const SONGS: usize = 8;
 /// What has just come up cannot have been answered yet.
 const GLANCE: Duration = Duration::from_millis(250);
+/// Samples of a version that have to be written before it can be picked. Up to 0.12 s
+/// of them still wait in the pipe and in mpv then.
+const KNOWN: usize = RATE / 5;
 /// What the versions are away from the present setting.
 const STRENGTH: f64 = 0.4;
 const TONE: f64 = 2.0;
@@ -274,6 +277,12 @@ impl Blind {
         mpv.map_or(Ok(()), |mpv| mpv.command(&["set", "volume", &volume.to_string()]))
     }
 
+    /// Whether the version that is chosen has been heard by now.
+    pub fn is_heard(&self) -> bool {
+        let heard = |player: &Player| player.sounded[player.side.load(Ordering::Relaxed)].load(Ordering::Relaxed);
+        self.player.as_ref().is_some_and(|player| heard(player) >= KNOWN)
+    }
+
     /// Hear A (0) or B (1).
     pub fn hear(&mut self, side: usize) {
         if let Some((round, player)) = self.round.as_ref().zip(self.player.as_ref()) {
@@ -467,6 +476,8 @@ struct Player {
     side: Arc<AtomicUsize>,
     /// Samples into the passage.
     at: Arc<AtomicUsize>,
+    /// Samples that were written of each version of the passage.
+    sounded: Arc<[AtomicUsize; 2]>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -489,10 +500,11 @@ impl Player {
         ])?;
         let playing = Arc::new(Mutex::new(None));
         let (side, at) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let ours = (playing.clone(), side.clone(), at.clone());
+        let sounded = Arc::<[AtomicUsize; 2]>::default();
+        let ours = (playing.clone(), side.clone(), at.clone(), sounded.clone());
         let thread = std::thread::Builder::new()
             .name("blind-sound".into())
-            .spawn(move || write(File::from(writer), &ours.0, &ours.1, &ours.2))?;
+            .spawn(move || write(File::from(writer), &ours.0, &ours.1, &ours.2, &ours.3))?;
         // mpv opens a descriptor of its own.
         let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
         mpv.load(Path::new(&path), Load::Now, &[])?;
@@ -502,6 +514,7 @@ impl Player {
             playing,
             side,
             at,
+            sounded,
             thread: Some(thread),
         })
     }
@@ -511,6 +524,9 @@ impl Player {
         if let Some((_, side)) = &sounds {
             self.side.store(*side, Ordering::Relaxed);
         }
+        self.sounded
+            .iter()
+            .for_each(|sounded| sounded.store(0, Ordering::Relaxed));
         *playing = sounds.map(|(sounds, _)| sounds);
     }
 
@@ -541,7 +557,7 @@ impl Drop for Player {
 }
 
 /// Write what is to be heard until nobody reads it.
-fn write(mut pipe: File, playing: &Mutex<Playing>, side: &AtomicUsize, at: &AtomicUsize) {
+fn write(mut pipe: File, playing: &Mutex<Playing>, side: &AtomicUsize, at: &AtomicUsize, sounded: &[AtomicUsize; 2]) {
     let mut bytes = Vec::with_capacity(CHUNK * 8);
     let mut heard = 0;
     // The passage that sounds, which ends with the chunk after it was changed.
@@ -579,6 +595,9 @@ fn write(mut pipe: File, playing: &Mutex<Playing>, side: &AtomicUsize, at: &Atom
             if is_same {
                 heard = wanted;
                 let end = current.as_ref().map_or(0, |sounds| sounds[0].len() + REST);
+                if from + CHUNK + REST <= end {
+                    sounded[heard].fetch_add(CHUNK, Ordering::Relaxed);
+                }
                 at.store(if from + CHUNK < end { from + CHUNK } else { 0 }, Ordering::Relaxed);
             } else {
                 current.clone_from(&playing);
@@ -728,7 +747,8 @@ mod tests {
         let playing = Arc::new(Mutex::new(None));
         let (side, at) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let ours = (playing.clone(), side.clone(), at.clone());
-        let thread = std::thread::spawn(move || write(File::from(writer), &ours.0, &ours.1, &ours.2));
+        let thread =
+            std::thread::spawn(move || write(File::from(writer), &ours.0, &ours.1, &ours.2, &Default::default()));
         let count = RATE;
         let rising = |sign: f32| (0..count).map(|i| [sign * (i + 1) as f32; 2]).collect::<Sound>();
         *playing.lock().unwrap() = Some(Arc::new([rising(1.0), rising(-1.0)]));

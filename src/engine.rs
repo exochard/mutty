@@ -371,29 +371,34 @@ fn property(id: u64, value: PropValue) -> Option<Update> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::folder::Folder;
     use std::time::{Duration, Instant};
+
+    /// So many seconds of silence.
+    pub fn wave(secs: f64) -> Vec<u8> {
+        let size = (secs * 8000.0) as u32 * 2;
+        let mut wave = Vec::from(*b"RIFF");
+        wave.extend((36 + size).to_le_bytes());
+        wave.extend(b"WAVEfmt ");
+        wave.extend(16u32.to_le_bytes());
+        wave.extend([1, 0, 1, 0]);
+        wave.extend(8000u32.to_le_bytes());
+        wave.extend(16000u32.to_le_bytes());
+        wave.extend([2, 0, 16, 0]);
+        wave.extend(b"data");
+        wave.extend(size.to_le_bytes());
+        wave.resize(wave.len() + size as usize, 0);
+        wave
+    }
 
     /// Silence of this length, and what plays it.
     fn songs(name: &str, lengths: [f64; 3]) -> (Folder, [std::path::PathBuf; 3], Engine) {
         let folder = Folder::new(name);
         let files = [0, 1, 2].map(|at| {
-            let size = (lengths[at] * 8000.0) as u32 * 2;
-            let mut wave = Vec::from(*b"RIFF");
-            wave.extend((36 + size).to_le_bytes());
-            wave.extend(b"WAVEfmt ");
-            wave.extend(16u32.to_le_bytes());
-            wave.extend([1, 0, 1, 0]);
-            wave.extend(8000u32.to_le_bytes());
-            wave.extend(16000u32.to_le_bytes());
-            wave.extend([2, 0, 16, 0]);
-            wave.extend(b"data");
-            wave.extend(size.to_le_bytes());
-            wave.resize(wave.len() + size as usize, 0);
             let file = folder.join(format!("{at}.wav"));
-            std::fs::write(&file, wave).unwrap();
+            std::fs::write(&file, wave(lengths[at])).unwrap();
             file
         });
         let audio = Audio {

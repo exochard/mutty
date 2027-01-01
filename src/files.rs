@@ -18,7 +18,7 @@ use rustix::io::Errno;
 use crate::library::{self, Scanner, Song, UNKNOWN};
 use crate::tags::{self, Rendered, Say, Swap, Tagged};
 use crate::term::contain;
-use crate::text::{clean, fold, quoted};
+use crate::text::{clean, fold_artist, quoted};
 
 /// What can be changed about a song.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +49,18 @@ pub enum Change {
     Tell(Arc<Song>, Vec<(Fact, To)>),
     /// Put back what the tags said.
     Retell(PathBuf, Told),
-    Trash(PathBuf, Option<Arc<[u8]>>),
+    Trash(PathBuf, Expected),
     Fetch(Trashed),
+}
+
+/// What a file has to be to go to the trash.
+pub enum Expected {
+    /// The song that was shown, by its size.
+    Song(u64),
+    /// A playlist that says this.
+    Playlist(Arc<[u8]>),
+    /// What came from there.
+    Any,
 }
 
 /// What takes back a change to the tags, and what tells the song by.
@@ -161,24 +171,34 @@ impl Change {
             }
             Change::Tell(song, facts) => Change::Retell(
                 song.path.clone(),
-                rewrite(&song.path, writers, |bytes| tell(song, bytes, facts))?,
+                rewrite(&song.path, writers, |bytes| {
+                    ensure!(bytes.len() as u64 == song.size, tags::CHANGED);
+                    tell(song, bytes, facts)
+                })?,
             ),
             Change::Retell(path, told) => {
                 Change::Retell(path.clone(), rewrite(path, writers, |bytes| retell(bytes, told))?)
             }
-            Change::Trash(path, snapshot) => {
-                if let Some(snapshot) = snapshot {
-                    ensure!(
-                        fs::symlink_metadata(path)?.is_file(),
-                        "playlist is no longer a regular file"
-                    );
-                    ensure!(fs::read(path)? == **snapshot, "playlist changed since the last scan");
+            Change::Trash(path, expected) => {
+                match expected {
+                    Expected::Playlist(snapshot) => {
+                        ensure!(
+                            fs::symlink_metadata(path)?.is_file(),
+                            "playlist is no longer a regular file"
+                        );
+                        ensure!(fs::read(path)? == **snapshot, "playlist changed since the last scan");
+                    }
+                    Expected::Song(size) => {
+                        let meta = fs::metadata(path)?;
+                        ensure!(meta.is_file() && meta.len() == *size, tags::CHANGED);
+                    }
+                    Expected::Any => {}
                 }
                 Change::Fetch(trash(path)?)
             }
             Change::Fetch(trashed) => {
                 fetch(trashed)?;
-                Change::Trash(trashed.from.clone(), None)
+                Change::Trash(trashed.from.clone(), Expected::Any)
             }
         })
     }
@@ -303,7 +323,7 @@ fn reads_as(fact: Fact, to: &To, before: &Song, after: &Song) -> bool {
         To::Be(text) => now == clean(text) || fact == Fact::Title && clean(text).ends_with(&now),
         // Who has another name keeps it. Where no tag says one, the place does,
         // and that is not for certain.
-        To::Instead { of, with } => now == clean(with) || now == was && fold(&was) != fold(of),
+        To::Instead { of, with } => now == clean(with) || now == was && fold_artist(&was) != fold_artist(of),
         To::Stay => now == was || was == UNKNOWN,
     }
 }
@@ -746,6 +766,7 @@ mod tests {
         assert_eq!(by(&["ARTIST=Mina"]), [new, new]);
         assert_eq!(by(&["ARTIST=mina", "album artist=Mina"]), [new, new]);
         assert_eq!(by(&["ARTIST=Otto", "ARTIST=Mina", "ALBUMARTIST=Mina"]), ["Otto", new]);
+        assert_eq!(by(&["ARTIST=The Mina", "ALBUMARTIST=mina"]), [new, new]);
         assert_eq!(by(&["ALBUMARTIST=Mina"]), [new, new]);
         assert_eq!(by(&["TITLE=Run"]), [new, new]);
     }
@@ -877,6 +898,26 @@ mod tests {
         };
         assert_eq!(why.to_string(), tags::CHANGED);
         assert!(fs::read(&path).unwrap() == other);
+    }
+
+    #[test]
+    fn only_the_song_that_was_shown_is_changed() {
+        let folder = Folder::new("mutty-shown");
+        let path = folder.join("run.flac");
+        fs::write(&path, flac(&["TITLE=Run"])).unwrap();
+        let song: Arc<Song> = library::read_alone(&path).into();
+        let other = flac(&["TITLE=Another song"]);
+        fs::write(&path, &other).unwrap();
+        let tell = Change::Tell(song.clone(), vec![(Fact::Genre, be("Dub"))]);
+        let trash = Change::Trash(song.path.clone(), Expected::Song(song.size));
+        for change in [&tell, &trash] {
+            let why = change.make().err().expect("another song was changed");
+            assert_eq!(why.to_string(), tags::CHANGED);
+        }
+        assert!(fs::read(&path).unwrap() == other);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(trash.make().is_err() && path.is_dir());
     }
 
     fn names(folder: &Path) -> Vec<OsString> {

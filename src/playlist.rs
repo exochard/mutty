@@ -1,5 +1,5 @@
 //! Playlists in `.m3u8` and `.m3u` files: parsing entries, resolving relative
-//! paths without touching the disk, and keeping track order intact.
+//! paths, and keeping track order intact.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -267,7 +267,7 @@ fn format_entry(playlist_dir: &Path, track: &Path) -> Result<String> {
     let dir = normalize(&std::path::absolute(playlist_dir)?);
     let candidate = if let Ok(rel) = abs.strip_prefix(&dir) {
         Some(rel.to_path_buf())
-    } else if let Some(root) = dir.parent().filter(|p| p.parent().is_some())
+    } else if let Some(root) = dir.parent().filter(|p| p.parent().is_some() && !dir.is_symlink())
         && let Ok(rel) = abs.strip_prefix(root)
     {
         Some(Path::new("..").join(rel))
@@ -292,7 +292,9 @@ fn is_plain_m3u_line(text: &str) -> bool {
         && !text.chars().any(char::is_control)
 }
 
-/// Lexically normalize `.` and `..` components without hitting the filesystem.
+/// Without `.` and `..`. The disk is only asked whether `..` stands behind a link,
+/// since above that is the folder it leads to. All other links stay as they are, for
+/// the songs of the library go by such paths too.
 pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -300,6 +302,11 @@ pub fn normalize(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    if out.is_symlink()
+                        && let Ok(there) = out.canonicalize()
+                    {
+                        out = there;
+                    }
                     out.pop();
                 } else if !out.is_absolute() {
                     out.push(comp);
@@ -382,6 +389,29 @@ mod tests {
         assert_eq!(
             pl.tracks,
             vec![PathBuf::from("/music/playlists/a.opus"), PathBuf::from("/abs/y.flac")]
+        );
+    }
+
+    #[test]
+    fn a_folder_above_a_link_is_that_of_the_disk() {
+        let folder = crate::folder::Folder::new("mutty-list-link");
+        let root = folder.canonicalize().unwrap();
+        fs::create_dir_all(root.join("disk/record")).unwrap();
+        fs::create_dir(root.join("lists")).unwrap();
+        for (at, to) in [("lists/link", "disk/record"), ("linked", "lists")] {
+            std::os::unix::fs::symlink(root.join(to), root.join(at)).unwrap();
+        }
+        let tracks = |list: &str| parse_text(&root.join(list), "link/../song.flac\n../song.flac\n").tracks;
+        let there = [root.join("disk/song.flac"), root.join("song.flac")];
+        assert_eq!(tracks("lists/a.m3u"), there);
+        assert_eq!(tracks("linked/a.m3u"), there);
+        // What is written from there leads back to the same song.
+        fs::create_dir_all(root.join("away/lists")).unwrap();
+        std::os::unix::fs::symlink(root.join("away/lists"), root.join("other")).unwrap();
+        let entry = format_entry(&root.join("other"), &root.join("song.flac")).unwrap();
+        assert_eq!(
+            parse_text(&root.join("other/a.m3u"), entry).tracks,
+            [root.join("song.flac")]
         );
     }
 

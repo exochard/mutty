@@ -19,7 +19,8 @@ use crate::queue::Queue;
 
 /// What was kept in another form is not read. A queue holds songs, so theirs
 /// counts too.
-const QUEUE_VERSION: u32 = library::SONG_VERSION * 1000 + 1;
+const PREVIOUS_QUEUE: u32 = library::SONG_VERSION * 1000 + 1;
+const QUEUE_VERSION: u32 = PREVIOUS_QUEUE + 1;
 const PREVIOUS_STAND: u32 = library::SONG_VERSION * 1000 + 2;
 const STAND_VERSION: u32 = PREVIOUS_STAND + 4;
 /// Between two writings while something changes, for the day the power goes.
@@ -150,16 +151,20 @@ impl Keeper {
 
     pub fn read(&mut self) -> (Queue, Saved) {
         let file = self.folder.join("queue");
-        let kept: Option<(u64, Queue)> = read_kept(&file, QUEUE_VERSION);
+        let kept: Option<(u64, Queue, Vec<u32>)> = read_kept(&file, QUEUE_VERSION).or_else(|| {
+            // Up to 0.1.3 nothing was said of what had been heard.
+            let (number, queue) = read_kept(&file, PREVIOUS_QUEUE)?;
+            Some((number, queue, Vec::new()))
+        });
         self.is_foreign = kept.is_none() && file.exists();
-        let (number, queue) = kept.unwrap_or_default();
+        let (number, queue, heard) = kept.unwrap_or_default();
         let (of, mut stand) = self.read_stand();
         if of != number {
             stand.stand.secs = None;
             stand.queue_at = 0;
             stand.lyric_row = None;
         }
-        (self.number, self.queue, self.stand) = (number, queue.resumed(), stand);
+        (self.number, self.queue, self.stand) = (number, queue.resumed(heard), stand);
         (self.queue.clone(), self.stand.clone())
     }
 
@@ -264,12 +269,15 @@ impl Keeper {
             self.queue = queue.clone();
         }
         self.stand = stand.clone();
-        let queue = changed.then(|| queue.clone());
+        let queue = changed.then(|| queue.local());
         let folder = self.folder.clone();
         let number = self.number;
         let save = move || -> Result<()> {
             if let Some(queue) = queue {
-                write_whole(&folder.join("queue"), &pack(QUEUE_VERSION, &(number, queue.local()))?)?;
+                write_whole(
+                    &folder.join("queue"),
+                    &pack(QUEUE_VERSION, &(number, &queue, queue.heard()))?,
+                )?;
             }
             write_whole(&folder.join("stand"), &pack(STAND_VERSION, &(number, &stand))?)
         };
@@ -284,6 +292,9 @@ impl Keeper {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
     use super::*;
     use crate::folder::Folder;
 
@@ -337,6 +348,29 @@ mod tests {
                 ..Turned::default()
             }
         );
+    }
+
+    #[test]
+    fn what_was_heard_is_known_after_a_restart() {
+        let folder = Folder::new("mutty-heard");
+        let mut keeper = Keeper::new();
+        keeper.folder = folder.to_path_buf();
+        let song = |name: &str| Arc::new(library::by_place(Path::new(name), Path::new("/")));
+        let mut queue = Queue::default();
+        queue.replace(["/a", "/b", "/c", "/d"].map(song), 1);
+        queue.jump(2);
+        queue.jump(3);
+        keeper.write(&queue, Saved::default(), true).unwrap();
+        let (mut kept, _) = keeper.read();
+        assert_eq!(kept.at(), Some(3));
+        // Of four songs three have been heard, so only the first comes.
+        kept.toggle_shuffle();
+        assert_eq!((kept.at(), kept.len()), (Some(2), 4));
+        assert_eq!(kept.song(3).unwrap().path, Path::new("/a"));
+        // One that 0.1.3 kept opens without that.
+        let before = pack(PREVIOUS_QUEUE, &(7_u64, &queue)).unwrap();
+        write_whole(&folder.join("queue"), &before).unwrap();
+        assert_eq!(keeper.read().0.at(), Some(3));
     }
 
     #[test]

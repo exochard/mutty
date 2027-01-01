@@ -107,6 +107,7 @@ pub fn controls(c: &mut Canvas, app: &App, area: Rect) {
     };
     let is_fav = app
         .subject()
+        .filter(|_| !app.phone.is_live())
         .is_some_and(|song| app.browser.listening.favorite(&song.path));
     let fav_label = app.settings.symbols.favorite.as_str();
     let fav_style = if is_fav { bold(accent) } else { c.colors.quiet };

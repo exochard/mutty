@@ -278,7 +278,7 @@ fn parse_wish(cmd: &str, facts: &Facts) -> Result<Wish> {
         "shuffle" => match arg.map(str::to_ascii_lowercase).as_deref() {
             Some("on" | "true" | "1") => Ok(Wish::Shuffle(true)),
             Some("off" | "false" | "0") => Ok(Wish::Shuffle(false)),
-            None => Ok(Wish::Shuffle(!facts.is_shuffled)),
+            None => Ok(Wish::ToggleShuffle),
             _ => bail!("shuffle expects on or off"),
         },
         "repeat" => match arg.map(str::to_ascii_lowercase).as_deref() {
@@ -366,7 +366,7 @@ mod tests {
             parse_wish("volume +10", &facts).unwrap(),
             Wish::VolumeBy(10.0)
         ));
-        assert!(matches!(parse_wish("shuffle", &facts).unwrap(), Wish::Shuffle(true)));
+        assert!(matches!(parse_wish("shuffle", &facts).unwrap(), Wish::ToggleShuffle));
         assert!(matches!(
             parse_wish("repeat one", &facts).unwrap(),
             Wish::Repeat(Repeat::One)

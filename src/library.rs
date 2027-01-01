@@ -25,7 +25,7 @@ use crate::art::{self, Art, Store};
 use crate::disk::Disk;
 use crate::playlist::{self, Playlist};
 use crate::term::contain;
-use crate::text::{clean, fold};
+use crate::text::{clean, fold, fold_artist};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Song {
@@ -75,10 +75,9 @@ impl Song {
         if self.album.is_empty() { "No album" } else { &self.album }
     }
 
-    /// Whose record it is, without case, accents or a leading "the".
+    /// Whose record it is, in every spelling the same.
     pub fn owner(&self) -> String {
-        let name = fold(&self.album_artist);
-        name.strip_prefix("the ").unwrap_or(&name).to_string()
+        fold_artist(&self.album_artist)
     }
 
     pub fn shares_record(&self, other: &Song) -> bool {
@@ -268,6 +267,8 @@ pub enum ScanNews {
     /// for them. The others go by their names, or by what they were last time.
     Reading(Vec<Arc<Song>>, usize),
     Playlists(Vec<Playlist>),
+    /// Files that may hold another recording of exactly the same size now.
+    Replaced(Vec<PathBuf>),
     Songs(Vec<Arc<Song>>),
     Failed(String),
 }
@@ -336,6 +337,15 @@ impl Cached {
             && self.art.is_some()
             && (self.changed, self.size) == found.stamp
             && self.beside == beside
+    }
+
+    /// Whether it changed and kept its size, in a format where any recording of the
+    /// same length has that. Elsewhere it is the same one with other tags.
+    fn may_be_another(&self, found: &Found) -> bool {
+        self.changed != UNREAD
+            && self.changed != found.stamp.0
+            && self.size == found.stamp.1
+            && matches!(self.song.format.as_str(), "WAV" | "AIFF")
     }
 }
 
@@ -614,16 +624,22 @@ impl Scanner {
         tell: &impl Fn(ScanNews) -> bool,
     ) -> (Vec<Cached>, usize) {
         let mut songs = Vec::with_capacity(files.len());
-        let mut unread = Vec::new();
+        let (mut unread, mut replaced) = (Vec::new(), Vec::new());
         for found in files {
             let mut before = known.remove(&found.path);
             if let Some(c) = before.take_if(|c| c.is_fresh(&found)) {
                 songs.push(c);
                 continue;
             }
+            if before.as_ref().is_some_and(|c| c.may_be_another(&found)) {
+                replaced.push(found.path.clone());
+            }
             let song = before.map_or_else(|| found.by_place(&self.folder).into(), |c| c.song);
             songs.push(Cached::unread(song));
             unread.push((songs.len() - 1, found));
+        }
+        if !replaced.is_empty() {
+            tell(ScanNews::Replaced(replaced));
         }
         let jobs = in_turn(&unread);
         let next = AtomicUsize::new(0);
@@ -1438,7 +1454,9 @@ mod tests {
             match rx.try_iter().last().unwrap().news {
                 ScanNews::Songs(songs) => Ok(songs.len()),
                 ScanNews::Failed(why) => Err(why),
-                ScanNews::Reading(..) | ScanNews::Playlists(..) => panic!("it is still reading"),
+                ScanNews::Reading(..) | ScanNews::Playlists(..) | ScanNews::Replaced(..) => {
+                    panic!("it is still reading")
+                }
             }
         };
         assert!(told(true).unwrap_err().starts_with("the disk is not there"));
