@@ -168,6 +168,7 @@ impl App {
             Play(Scope::Chosen) if area == Focus::Lyrics && !self.can_seek_lyrics() => {
                 Unavailable("Play a song with synced lyrics first")
             }
+            ShiftLyrics(_) if !self.can_seek_lyrics() => Unavailable("Play a song with synced lyrics first"),
             Play(Scope::Chosen) | Menu => Here,
             Play(_) | Show(_) | Mark(_) if !selection || source => Unavailable("Choose a song or a record"),
             Add(Scope::Album | Scope::Artist) | AddNext(Scope::Album | Scope::Artist) if source => {
@@ -180,7 +181,7 @@ impl App {
             Search if music || source => Here,
             Playlist(_) | Rescan if source => Here,
             Phone(_) | PhoneFiles if area == Focus::Phone => Here,
-            Lyrics(_) if area == Focus::Lyrics => Here,
+            Lyrics(_) | ShiftLyrics(_) if area == Focus::Lyrics => Here,
             Back if area == Focus::Lyrics => Here,
             Tune | Compare | Headphones(_) if area == Focus::Tuning => Here,
             Seek(_) if self.phone.is_live() => Unavailable("Seek on the phone"),

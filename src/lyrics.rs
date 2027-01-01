@@ -1,8 +1,9 @@
 //! Opt-in lyrics: sidecar `.lrc` files first, local cache next, and LRCLIB
 //! (`/api/get` then `/api/search`) only when the lyrics pane is turned on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -15,10 +16,13 @@ use lofty::tag::{ItemKey, TagType};
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
-use crate::library::{Song, pack, read_kept, write_whole};
+use crate::config;
+use crate::library::{Song, UNKNOWN, lock, pack, read_kept, unpack, write_whole};
 use crate::text::{clean, fold};
 
-const VERSION: u32 = 1;
+/// Up to 1 lyrics of other songs were kept as well.
+const VERSION: u32 = 2;
+const SHIFT_VERSION: u32 = 1;
 const LRCLIB_URL: &str = "https://lrclib.net";
 const USER_AGENT: &str = concat!("mutty/", env!("CARGO_PKG_VERSION"));
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -54,6 +58,22 @@ impl Lyrics {
         after.checked_sub(1)
     }
 
+    /// Seconds from `secs` until another line is the active one.
+    pub fn next_change(&self, secs: f64) -> Option<f64> {
+        let Lyrics::Synced(lines) = self else { return None };
+        let next = lines.get(self.active(secs).map_or(0, |line| line + 1))?;
+        Some(next.at - 0.05 - secs)
+    }
+
+    /// Have every line come `ms` later, or sooner when negative.
+    pub fn shift(&mut self, ms: i32) {
+        if let Lyrics::Synced(lines) = self {
+            for line in lines {
+                line.at += f64::from(ms) / 1000.0;
+            }
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Lyrics::Synced(_) => "synced",
@@ -67,8 +87,53 @@ impl Lyrics {
 #[derive(Clone, Debug)]
 pub enum State {
     Loading,
-    Ready { data: Lyrics, local: bool },
+    Ready {
+        /// With the shift already in its times.
+        data: Lyrics,
+        local: bool,
+        /// By how many milliseconds the lines come later than they are marked.
+        shift: i32,
+    },
     Error(String),
+}
+
+/// Songs whose lines were shifted by hand, by the bytes of their paths.
+type Shifts = HashMap<Vec<u8>, i32>;
+
+fn shifts_file() -> PathBuf {
+    config::base_dir("XDG_STATE_HOME", ".local/state").join("mutty/lyric-shifts")
+}
+
+fn read_shifts(file: &Path) -> Result<Shifts> {
+    match fs::read(file) {
+        Ok(bytes) => unpack(SHIFT_VERSION, &bytes).with_context(|| format!("cannot read {}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Shifts::new()),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", file.display())),
+    }
+}
+
+/// The shift that was kept for a song.
+pub fn shift_of(song: &Path) -> Result<i32> {
+    let shifts = read_shifts(&shifts_file())?;
+    Ok(shifts.get(song.as_os_str().as_bytes()).copied().unwrap_or(0))
+}
+
+pub fn keep_shift(song: &Path, ms: i32) -> Result<()> {
+    keep_shift_in(&shifts_file(), song, ms)
+}
+
+/// Another player may have shifted other songs since, so they are read again.
+fn keep_shift_in(file: &Path, song: &Path, ms: i32) -> Result<()> {
+    fs::create_dir_all(file.parent().context("no state folder")?)?;
+    let _turn = lock(&file.with_extension("lock"))?;
+    let mut shifts = read_shifts(file)?;
+    let song = song.as_os_str().as_bytes();
+    if ms == 0 {
+        shifts.remove(song);
+    } else {
+        shifts.insert(song.to_vec(), ms);
+    }
+    write_whole(file, &pack(SHIFT_VERSION, &shifts)?)
 }
 
 type CacheKey = (String, String, u32);
@@ -159,7 +224,8 @@ impl Fetcher {
         let agent = self.agent();
         let artist = song.artist.trim();
         let title = song.title.trim();
-        if title.is_empty() {
+        // Without an artist nothing tells one "Home" from another.
+        if title.is_empty() || artist.is_empty() || artist == UNKNOWN {
             return Ok(Lyrics::NotFound);
         }
 
@@ -186,36 +252,36 @@ impl Fetcher {
         if status == 200 {
             let body = resp.body_mut().read_to_string().context("invalid LRCLIB response")?;
             if let Ok(item) = serde_json::from_str::<LrcLibItem>(&body)
+                && is_same(&item, song)
                 && let Some(parsed) = parse_lrclib_item(&item)
             {
                 return Ok(parsed);
             }
         }
 
-        // 2. Fallback `/api/search?q=...`.
-        let query = if artist.is_empty() {
-            title.to_string()
-        } else {
-            format!("{artist} {title}")
-        };
-        let search_url = format!(
-            "{}/api/search?q={}",
-            self.base_url.trim_end_matches('/'),
-            encode_query(&query)
-        );
-        let mut resp = agent.get(&search_url).call().context("LRCLIB search failed")?;
-        let status = resp.status().as_u16();
-        if status == 429 {
-            self.note_retry_after(&resp);
-            bail!("LRCLIB rate limited");
-        }
-        if status == 200 {
-            let body = resp.body_mut().read_to_string().context("invalid LRCLIB search")?;
-            if let Ok(items) = serde_json::from_str::<Vec<LrcLibItem>>(&body)
-                && let Some(best) = pick_best(&items, song)
-                && let Some(parsed) = parse_lrclib_item(best)
-            {
-                return Ok(parsed);
+        // 2. Fallback `/api/search?q=...`, which finds only what has every word:
+        // first with all artists, then with the first of several.
+        let title = plain_title(title);
+        for name in names(artist).iter().take(2) {
+            let search_url = format!(
+                "{}/api/search?q={}",
+                self.base_url.trim_end_matches('/'),
+                encode_query(&format!("{name} {title}"))
+            );
+            let mut resp = agent.get(&search_url).call().context("LRCLIB search failed")?;
+            let status = resp.status().as_u16();
+            if status == 429 {
+                self.note_retry_after(&resp);
+                bail!("LRCLIB rate limited");
+            }
+            if status == 200 {
+                let body = resp.body_mut().read_to_string().context("invalid LRCLIB search")?;
+                if let Ok(items) = serde_json::from_str::<Vec<LrcLibItem>>(&body)
+                    && let Some(best) = pick_best(&items, song)
+                    && let Some(parsed) = parse_lrclib_item(best)
+                {
+                    return Ok(parsed);
+                }
             }
         }
 
@@ -270,15 +336,134 @@ fn parse_lrclib_item(item: &LrcLibItem) -> Option<Lyrics> {
     None
 }
 
+/// The letters and digits of a text as folded words, without "and", which is
+/// often "&". A text of signs alone stays as it is.
+fn words(text: &str) -> String {
+    let folded = fold(text)
+        .replace('\'', "")
+        .replace('ß', "ss")
+        .replace('æ', "ae")
+        .replace('œ', "oe");
+    let words: Vec<_> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty() && *word != "and")
+        .collect();
+    if words.is_empty() {
+        folded.trim().to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Whether a word introduces guests.
+fn is_guest_word(word: &str) -> bool {
+    matches!(word, "feat" | "ft" | "featuring")
+}
+
+/// The words of a title without its guests and, in brackets or after a dash,
+/// without what tells only of a release. "Live", "Remix" and "Acoustic" stay, so
+/// they match only themselves: another recording has other times, and a remix
+/// often other words.
+fn plain_title(title: &str) -> String {
+    let parts = fold(title)
+        .replace(" - ", "(")
+        .replace(" – ", "(")
+        .replace("re-master", "remaster");
+    let mut kept: Vec<String> = Vec::new();
+    for (at, part) in parts.split(['(', ')', '[', ']']).enumerate() {
+        let part = words(part);
+        let mut own: Vec<&str> = part.split_whitespace().collect();
+        // "Ft. Worth" begins with one, and "No Small Feat" ends with one.
+        if let Some(guests) = own.iter().position(|word| is_guest_word(word))
+            && at + guests > 0
+            && guests + 1 < own.len()
+        {
+            own.truncate(guests);
+        }
+        if at > 0 && own.first() == Some(&"with") {
+            continue;
+        }
+        let tells_release = |word: &&str| {
+            matches!(
+                *word,
+                "remaster" | "remastered" | "official" | "video" | "audio" | "lyric" | "lyrics" | "visualizer"
+            ) || matches!(
+                *word,
+                "explicit"
+                    | "hd"
+                    | "hq"
+                    | "4k"
+                    | "mono"
+                    | "stereo"
+                    | "album"
+                    | "bonus"
+                    | "deluxe"
+                    | "expanded"
+                    | "anniversary"
+                    | "edition"
+            )
+        };
+        if at > 0 && own.iter().any(tells_release) {
+            // "2011", or "50th" before an anniversary.
+            let is_year = |word: &str| {
+                let number = word.strip_suffix("th").unwrap_or(word);
+                (word.len() == 4 || number != word) && number.bytes().all(|b| b.is_ascii_digit())
+            };
+            own.retain(|word| {
+                !tells_release(word)
+                    && !is_year(word)
+                    && !matches!(*word, "music" | "version" | "track" | "digital" | "digitally")
+            });
+        }
+        kept.extend(own.into_iter().map(String::from));
+    }
+    if kept.is_empty() { words(title) } else { kept.join(" ") }
+}
+
+/// What an artist tag can mean: all of it, then each one it names, and "Cash,
+/// Johnny" the other way round.
+fn names(artist: &str) -> Vec<String> {
+    let name = |text: &str| {
+        let name = words(text);
+        name.strip_prefix("the ").map(String::from).unwrap_or(name)
+    };
+    let mut names = vec![name(artist)];
+    let folded = fold(artist);
+    let apart: Vec<_> = folded
+        .split_whitespace()
+        .map(|word| match word.trim_matches(|c: char| !c.is_alphanumeric()) {
+            "and" | "with" | "x" | "vs" => ";",
+            guest if is_guest_word(guest) => ";",
+            _ => word,
+        })
+        .collect();
+    for one in apart.join(" ").split([';', '/', '&', '+']) {
+        names.extend(one.split(',').map(name));
+        if let Some((last, first)) = one.split_once(',') {
+            names.push(name(&format!("{first} {last}")));
+        }
+    }
+    let mut seen = HashSet::new();
+    names.retain(|name| !name.is_empty() && seen.insert(name.clone()));
+    names
+}
+
+/// Whether LRCLIB speaks of this song: the same title, and an artist in common.
+/// Spaces do not count, as in "AC/DC" and "ACDC".
+fn is_same(item: &LrcLibItem, song: &Song) -> bool {
+    let close = |text: &str| text.replace(' ', "");
+    let theirs: Vec<_> = names(&item.artist_name).iter().map(|name| close(name)).collect();
+    close(&plain_title(&item.track_name)) == close(&plain_title(&song.title))
+        && song.artist != UNKNOWN
+        && names(&song.artist).iter().any(|name| theirs.contains(&close(name)))
+}
+
 fn pick_best<'a>(items: &'a [LrcLibItem], song: &Song) -> Option<&'a LrcLibItem> {
-    let want_title = fold(&song.title);
-    let want_artist = fold(&song.artist);
+    let is_synced = |item: &LrcLibItem| item.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty());
     items
         .iter()
         .filter(|item| {
-            item.instrumental
-                || item.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || item.plain_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
+            item.instrumental || is_synced(item) || item.plain_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
         })
         .filter(|item| {
             song.secs <= 1.0
@@ -286,25 +471,9 @@ fn pick_best<'a>(items: &'a [LrcLibItem], song: &Song) -> Option<&'a LrcLibItem>
                     .duration
                     .is_none_or(|d| (d - song.secs).abs() <= DURATION_TOLERANCE)
         })
+        .filter(|item| is_same(item, song))
         .max_by_key(|item| {
-            let mut score = 0i32;
-            let got_title = fold(&item.track_name);
-            let got_artist = fold(&item.artist_name);
-            if got_title == want_title {
-                score += 100;
-            } else if got_title.contains(&want_title) || want_title.contains(&got_title) {
-                score += 40;
-            }
-            if !want_artist.is_empty() {
-                if got_artist == want_artist {
-                    score += 80;
-                } else if got_artist.contains(&want_artist) || want_artist.contains(&got_artist) {
-                    score += 30;
-                }
-            }
-            if item.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                score += 20;
-            }
+            let mut score = if is_synced(item) { 20 } else { 0 };
             if let Some(d) = item.duration
                 && song.secs > 1.0
             {
@@ -321,18 +490,45 @@ fn cache_key(song: &Song) -> CacheKey {
 /// Read a sidecar `.lrc` file beside `audio_path` if present.
 pub fn read_sidecar(audio_path: &Path) -> Option<Lyrics> {
     let lrc = audio_path.with_extension("lrc");
-    let text = fs::read_to_string(&lrc).ok().or_else(|| {
+    let bytes = fs::read(&lrc).ok().or_else(|| {
         let name = lrc.file_name()?.as_encoded_bytes();
         fs::read_dir(lrc.parent()?).ok()?.flatten().find_map(|entry| {
             let path = entry.path();
             let base = path.file_name()?.as_encoded_bytes();
             if base.eq_ignore_ascii_case(name) && path.file_stem() == lrc.file_stem() {
-                return fs::read_to_string(path).ok();
+                return fs::read(path).ok();
             }
             None
         })
     })?;
-    parse_text(&text)
+    parse_text(&decode(&bytes))
+}
+
+/// The text of a lyrics file: UTF-8, UTF-16, or else the letters of Windows,
+/// which has those of Latin-1 and some where that has none.
+fn decode(bytes: &[u8]) -> String {
+    const WINDOWS: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    let wide = |bytes: &[u8], read: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks().0.iter().map(|two| read(*two)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => wide(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => wide(rest, u16::from_be_bytes),
+        // Without a mark the zero beside the first bracket or letter tells.
+        [_, 0, ..] => wide(bytes, u16::from_le_bytes),
+        [0, _, ..] => wide(bytes, u16::from_be_bytes),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => bytes
+                .iter()
+                .map(|&byte| match byte {
+                    0x80..=0x9f => WINDOWS.chars().nth(usize::from(byte) - 0x80).unwrap_or_default(),
+                    _ => char::from(byte),
+                })
+                .collect(),
+        },
+    }
 }
 
 fn embedded(song: &Song) -> Option<Lyrics> {
@@ -408,7 +604,10 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
         if rest.is_empty() {
             continue;
         }
-        if let Some(inner) = rest.strip_prefix("[offset:").and_then(|s| s.strip_suffix(']')) {
+        if let Some((tag, inner)) = rest.split_once(':')
+            && tag.eq_ignore_ascii_case("[offset")
+            && let Some(inner) = inner.strip_suffix(']')
+        {
             if let Ok(ms) = inner.trim().parse::<f64>()
                 && ms.is_finite()
             {
@@ -435,7 +634,7 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
         if stamps.is_empty() {
             continue;
         }
-        let lyric = clean(rest);
+        let lyric = clean(&without_marks(rest));
         for at in stamps {
             lines.push(LyricLine {
                 at: (at - offset_secs).max(0.0),
@@ -447,10 +646,33 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     lines
 }
 
+/// A line without the times of its single words, `<00:12.60>`. Anything else in
+/// angle brackets belongs to the text.
+fn without_marks(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once('<') {
+        text.push_str(before);
+        rest = match after.split_once('>') {
+            Some((tag, after)) if parse_timestamp(tag).is_some() => {
+                // A space on either side of the mark was one between words.
+                let is_apart = text.is_empty() || text.ends_with(' ');
+                if is_apart { after.trim_start() } else { after }
+            }
+            _ => {
+                text.push('<');
+                after
+            }
+        };
+    }
+    text + rest
+}
+
+/// `mm:ss`, `mm:ss.xx` or `mm:ss:xx`.
 fn parse_timestamp(tag: &str) -> Option<f64> {
     let (min, sec) = tag.trim().split_once(':')?;
     let mins: f64 = min.parse().ok()?;
-    let secs: f64 = sec.parse().ok()?;
+    let secs: f64 = sec.replacen(':', ".", 1).parse().ok()?;
     if mins < 0.0 || !(0.0..60.0).contains(&secs) {
         return None;
     }
@@ -462,7 +684,7 @@ fn parse_plain(text: &str) -> Vec<String> {
     text.strip_prefix('\u{feff}')
         .unwrap_or(text)
         .lines()
-        .map(clean)
+        .map(|line| clean(&without_marks(line)))
         .collect()
 }
 
@@ -626,7 +848,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for body in ["{}", "[]", r#"{"plainLyrics":"Found"}"#] {
+            for body in [
+                "{}",
+                "[]",
+                r#"{"trackName":"Song","artistName":"Nowhere","plainLyrics":"Found"}"#,
+            ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0; 2048];
                 let _ = stream.read(&mut buf);
@@ -640,7 +866,7 @@ mod tests {
         });
         let folder = Folder::new("mutty-lyrics-retry");
         let cache = folder.join("lyrics");
-        let song = by_place(Path::new("/nowhere/song.flac"), Path::new("/"));
+        let song = by_place(Path::new("/nowhere/else/song.flac"), Path::new("/"));
         let mut fetcher = Fetcher::with_url(cache.clone(), format!("http://{addr}"));
         assert_eq!(fetcher.fetch(&song, false).unwrap().0, Lyrics::NotFound);
         let found = fetcher.fetch(&song, false).unwrap().0;
@@ -749,5 +975,209 @@ mod tests {
         assert!(rx.recv().unwrap().unwrap_err().to_string().contains("retry in"));
         worker.send((song, false)).unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().0, lyrics);
+    }
+
+    fn is_taken(song: (&str, &str), item: (&str, &str)) -> bool {
+        let song = Song {
+            artist: song.0.into(),
+            title: song.1.into(),
+            secs: 200.0,
+            ..by_place(Path::new("/a/b/c.flac"), Path::new("/"))
+        };
+        let item = LrcLibItem {
+            artist_name: item.0.into(),
+            track_name: item.1.into(),
+            duration: Some(201.0),
+            instrumental: false,
+            synced_lyrics: Some("[00:01]Line".into()),
+            plain_lyrics: None,
+        };
+        pick_best(&[item], &song).is_some()
+    }
+
+    #[test]
+    fn lyrics_of_another_song_are_not_taken() {
+        for (song, item) in [
+            (("Moby", "Play"), ("Moby", "Honey")),
+            (("Moby", "Play"), ("Moby", "02 - Find My Baby - Moby - Play")),
+            (("Adele", "Hello"), ("Lionel Richie", "Hello")),
+            (("Kate Bush", "Home"), ("Bush", "Home")),
+            (("Moby", "No Small Feat"), ("Moby", "No Small")),
+            (("", "Home"), ("", "Home")),
+            (("Unknown artist", "Home"), ("Unknown Artist", "Home")),
+            (("Sigur Rós", "( )"), ("Sigur Rós", "???")),
+            // Another recording has other times, and a remix often other words.
+            (("Radiohead", "Creep"), ("Radiohead", "Creep (Acoustic)")),
+            (("Queen", "Love of My Life (Live)"), ("Queen", "Love of My Life")),
+            (("Moby", "Go (Woodtick Remix)"), ("Moby", "Go (Rainforest Remix)")),
+            (
+                ("Queen", "Jealousy (Live / 2011 Remaster)"),
+                ("Queen", "Jealousy (2011 Remaster)"),
+            ),
+            (("Taylor Swift", "Style"), ("Taylor Swift", "Style (Taylor's Version)")),
+        ] {
+            assert!(!is_taken(song, item), "{song:?} took {item:?}");
+        }
+    }
+
+    #[test]
+    fn lyrics_match_however_title_and_artist_are_written() {
+        for (song, item) in [
+            (("Beyoncé", "Halo"), ("BEYONCE", "halo")),
+            (("Dvořák", "Píseň"), ("Dvorak", "Pisen")),
+            (("David Bowie", "Heroes (2017 Remaster)"), ("David Bowie", "Heroes")),
+            (("AC/DC", "Back in Black"), ("ACDC", "Back in Black - Remastered 2003")),
+            (("a-ha", "Take On Me (Official Video) [4K]"), ("A-ha", "Take on Me")),
+            (
+                ("Beyoncé", "Crazy in Love ft. Jay-Z"),
+                ("Beyoncé feat. JAY-Z", "Crazy In Love"),
+            ),
+            (
+                ("Queen; David Bowie", "Under Pressure"),
+                ("David Bowie & Queen", "Under Pressure"),
+            ),
+            (("Queen, David Bowie", "Under Pressure"), ("Queen", "Under Pressure")),
+            (("Cash, Johnny", "Hurt"), ("Johnny Cash", "Hurt")),
+            (("The Beatles", "Don't Let Me Down"), ("Beatles", "Don’t Let Me Down")),
+            (
+                ("Florence and the Machine", "Cosmic Love"),
+                ("Florence + The Machine", "Cosmic Love"),
+            ),
+            (
+                ("Queen", "Jealousy - Live"),
+                ("Queen", "Jealousy (Live) [2011 Remaster]"),
+            ),
+            (("!!!", "???"), ("!!!", "???")),
+            (("Nirvana", "Lithium (Deluxe Edition)"), ("Nirvana", "Lithium")),
+            (
+                ("Eagles", "Desperado (50th Anniversary Edition)"),
+                ("Eagles", "Desperado"),
+            ),
+            (("Toto", "Africa (Re-Mastered)"), ("Toto", "Africa")),
+            (
+                ("The Kid LAROI", "STAY (with Justin Bieber)"),
+                ("The Kid LAROI", "Stay"),
+            ),
+            (("Rammstein", "Weißes Fleisch"), ("Rammstein", "Weisses Fleisch")),
+            (("Ry Cooder", "Ft. Worth"), ("Ry Cooder", "Ft Worth")),
+        ] {
+            assert!(is_taken(song, item), "{song:?} did not take {item:?}");
+        }
+    }
+
+    #[test]
+    fn an_exact_lookup_that_answers_with_another_song_is_not_taken() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for body in [
+                r#"{"trackName":"Honey","artistName":"Nowhere","plainLyrics":"Wrong"}"#,
+                "[]",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 2048]);
+                let length = body.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        });
+        let dir = Folder::new("mutty-lyrics-exact");
+        let song = by_place(Path::new("/nowhere/else/song.flac"), Path::new("/"));
+        let mut fetcher = Fetcher::with_url(dir.join("lyrics"), format!("http://{addr}"));
+        // Before joining: a wrong song that is taken leaves the server waiting.
+        assert_eq!(fetcher.fetch(&song, false).unwrap().0, Lyrics::NotFound);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_cache_from_before_the_match_was_strict_is_read_anew() {
+        let dir = Folder::new("mutty-lyrics-old");
+        let song = by_place(Path::new("/nowhere/else/song.flac"), Path::new("/"));
+        let wrong = Lyrics::Plain(vec!["Wrong".into()]);
+        let cache = dir.join("lyrics");
+        write_whole(&cache, &pack(1, &[(cache_key(&song), wrong)][..]).unwrap()).unwrap();
+        let mut fetcher = Fetcher::with_url(cache, "http://127.0.0.1:1".into());
+        assert!(fetcher.fetch(&song, false).is_err(), "it has to ask again");
+    }
+
+    #[test]
+    fn time_marks_of_words_are_left_out() {
+        let text = |line: &str| parse_lrc(line)[0].text.clone();
+        assert_eq!(text("[00:12.00]<00:12.00>Hello <00:12.60>world"), "Hello world");
+        assert_eq!(
+            text("[00:12.00] <00:12.00> Hello <00:12:60> world <00:13>"),
+            "Hello world"
+        );
+        assert_eq!(
+            text("[00:12]I <3 you <softly> <00:13.00>now > then <"),
+            "I <3 you <softly> now > then <"
+        );
+        assert_eq!(parse_plain("<00:12.00>Hello"), ["Hello"]);
+    }
+
+    #[test]
+    fn lyrics_files_of_every_encoding_and_stamp_are_read() {
+        let dir = Folder::new("mutty-lrc-bytes");
+        let text = "[Offset: +500]\r\n[00:02:50]Perché no\r\n";
+        let wide = |mark: &[u8], bytes: fn(u16) -> [u8; 2]| {
+            [mark, &text.encode_utf16().flat_map(bytes).collect::<Vec<_>>()].concat()
+        };
+        let files = [
+            text.as_bytes().to_vec(),
+            text.chars().map(|c| c as u8).collect(),
+            wide(b"\xff\xfe", u16::to_le_bytes),
+            wide(b"\xfe\xff", u16::to_be_bytes),
+            wide(b"", u16::to_le_bytes),
+            wide(b"", u16::to_be_bytes),
+        ];
+        for (i, bytes) in files.iter().enumerate() {
+            fs::write(dir.join("song.lrc"), bytes).unwrap();
+            let line = LyricLine {
+                at: 2.0,
+                text: "Perché no".into(),
+            };
+            assert_eq!(
+                read_sidecar(&dir.join("song.mp3")),
+                Some(Lyrics::Synced(vec![line])),
+                "{i}"
+            );
+        }
+        // What Windows writes where Latin-1 has nothing.
+        fs::write(dir.join("song.lrc"), b"Don\x92t").unwrap();
+        assert_eq!(
+            read_sidecar(&dir.join("song.mp3")),
+            Some(Lyrics::Plain(vec!["Don’t".into()]))
+        );
+    }
+
+    #[test]
+    fn a_shift_moves_lines_and_when_the_next_one_comes() {
+        let mut lyrics = Lyrics::Synced(parse_lrc("[00:01]One\n[00:02]Two"));
+        assert_eq!(lyrics.active(1.8), Some(0));
+        assert!((lyrics.next_change(1.8).unwrap() - 0.15).abs() < 1e-6);
+        lyrics.shift(-250);
+        assert_eq!(lyrics.active(1.8), Some(1));
+        assert_eq!(lyrics.next_change(1.8), None);
+        assert!((lyrics.next_change(0.0).unwrap() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_shift_is_kept_for_its_song_until_it_is_zero() {
+        let dir = Folder::new("mutty-shifts");
+        let file = dir.join("state/lyric-shifts");
+        let [one, two] = ["/a/1.mp3", "/a/2.mp3"].map(Path::new);
+        keep_shift_in(&file, one, -250).unwrap();
+        keep_shift_in(&file, two, 500).unwrap();
+        keep_shift_in(&file, one, 0).unwrap();
+        let kept = Shifts::from([(b"/a/2.mp3".to_vec(), 500)]);
+        assert_eq!(read_shifts(&file).unwrap(), kept);
+        // What a later mutty wrote is not replaced.
+        fs::write(&file, pack(SHIFT_VERSION + 1, &7).unwrap()).unwrap();
+        let before = fs::read(&file).unwrap();
+        assert!(keep_shift_in(&file, one, 250).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
     }
 }

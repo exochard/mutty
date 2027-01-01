@@ -770,3 +770,8 @@ R = "rescan"
 ctrl-z = "suspend"
 ctrl-c = "quit"
 q = "quit"
+
+# Keys of one pane, over those above. Panes go by the names in `:focus`.
+[keys.lyrics]
+"," = "lyrics sooner"
+"." = "lyrics later"

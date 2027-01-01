@@ -1057,13 +1057,18 @@ impl App {
             }
             Msg::Lyrics(path, result) => {
                 let state = match result {
-                    Ok((data, local)) => {
+                    Ok((mut data, local)) => {
                         // The file may have fewer lines than when the cursor was saved.
                         if self.queue.current().is_some_and(|song| song.path == path) {
                             let last = data.line_count().checked_sub(1);
                             self.lyric_row = self.lyric_row.zip(last).map(|(row, last)| row.min(last));
                         }
-                        lyrics::State::Ready { data, local }
+                        let shift = lyrics::shift_of(&path).unwrap_or_else(|why| {
+                            self.complain(format!("Timing of lyrics unknown: {why:#}"));
+                            0
+                        });
+                        data.shift(shift);
+                        lyrics::State::Ready { data, local, shift }
                     }
                     Err(why) => lyrics::State::Error(why),
                 };
@@ -3804,6 +3809,30 @@ impl App {
         }
     }
 
+    fn shift_lyrics(&mut self, by: Option<i32>) {
+        let Some(song) = self.queue.current().cloned() else {
+            return;
+        };
+        let Some(lyrics::State::Ready { data, shift, .. }) = self.lyrics.get_mut(&song.path) else {
+            return;
+        };
+        let to = by.map_or(0, |by| shift.saturating_add(by));
+        data.shift(to.saturating_sub(*shift));
+        *shift = to;
+        // The path of a song on the phone holds for one connection only.
+        if !song.on_phone()
+            && let Err(why) = lyrics::keep_shift(&song.path, to)
+        {
+            return self.complain(format!("Timing of lyrics not kept: {why:#}"));
+        }
+        let secs = f64::from(to).abs() / 1000.0;
+        self.say(match to {
+            0 => "Lyrics at their own times".into(),
+            ..0 => format!("Lyrics {secs} s sooner"),
+            _ => format!("Lyrics {secs} s later"),
+        });
+    }
+
     fn open_place(&mut self, place: usize) {
         self.awaited_place = None;
         self.index_row = IndexRow::Place;
@@ -4782,6 +4811,7 @@ impl App {
             | Command::View(_)
             | Command::Toggle(_)
             | Command::Lyrics(_)
+            | Command::ShiftLyrics(_)
             | Command::Theme(_)
             | Command::Rescan
             | Command::Suspend
@@ -4828,6 +4858,7 @@ impl App {
             Command::View(choice) => self.open_view(choice),
             Command::Toggle(name) => self.toggle(name),
             Command::Lyrics(reload) => self.toggle_lyrics(*reload),
+            Command::ShiftLyrics(by) => self.shift_lyrics(*by),
             Command::Play(Scope::Chosen) => match self.context() {
                 Focus::Phone => self.toggle_phone(false),
                 Focus::Lyrics => self.seek_lyric(),

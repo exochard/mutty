@@ -86,7 +86,9 @@ Open an M3U or M3U8 file from the shell, pick it under Playlists, or type `:pl L
 
 Press `L`. For `song.flac`, mutty looks for `song.lrc` beside it, then checks the song’s embedded lyrics. With no local file or cached result, it sends the title, artist, album and duration (when known) to LRCLIB. Lyrics are off by default, and `:lyrics reload` skips the cache.
 
-`j` and `k` pick a line, `Enter` jumps there and `Esc` follows playback again. [See synced sample lyrics](lyrics.webp).
+mutty takes what LRCLIB sends only when the title and an artist are those of the song; otherwise it says that no lyrics were found. Case, accents, guests and words such as “Remastered 2011” or “Official Video” make no difference. Live, acoustic, remixed and edited versions need lyrics of their own, because their timing differs. A song without an artist is not looked up.
+
+`j` and `k` pick a line, `Enter` jumps there and `Esc` follows playback again. If the lines come too late, `,` shows them a quarter second sooner; `.` shows them a quarter second later. mutty remembers this for each song, and `:lyrics reset` goes back to the original times. For music on a phone it lasts until you disconnect, reload the lyrics or quit. [See synced sample lyrics](lyrics.webp).
 
 ### Your files
 

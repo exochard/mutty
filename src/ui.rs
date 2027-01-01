@@ -327,6 +327,7 @@ impl Screen {
         [
             app.playback.is_running().then(second),
             stage::next_change(app),
+            lyrics::next_change(app),
             notes.and_then(|spot| notes::next_change(app, app.settings.pane(&spot.name), across)),
             self.rest,
             app.message_left(),

@@ -86,6 +86,9 @@ pub enum Command {
     Toggle(String),
     /// Toggle opt-in lyrics (`false`) or force a fresh fetch (`true`).
     Lyrics(bool),
+    /// Show the lines so many milliseconds later, or sooner when negative.
+    /// `None` takes them back to their own times.
+    ShiftLyrics(Option<i32>),
     Play(Scope),
     Add(Scope),
     AddNext(Scope),
@@ -225,6 +228,8 @@ impl Command {
             Command::Toggle(name) => name.clone(),
             Command::Lyrics(false) => "lyrics".into(),
             Command::Lyrics(true) => "reload lyrics".into(),
+            Command::ShiftLyrics(Some(_)) => "lyrics sooner, later".into(),
+            Command::ShiftLyrics(None) => "lyrics at their own times".into(),
             Command::Theme(name) => format!("theme {name}"),
             Command::Prompt => "commands".into(),
             Command::Help => "keys".into(),
@@ -277,6 +282,12 @@ pub const COMMANDS: &[(&str, &[Spec])] = &[
             }),
             spec("lyrics", &["reload"], "fetch lyrics again, skipping cache", |c| {
                 matches!(c, Command::Lyrics(true))
+            }),
+            spec("lyrics", &["sooner", "later"], "lines a quarter second {}", |c| {
+                matches!(c, Command::ShiftLyrics(Some(_)))
+            }),
+            spec("lyrics", &["reset"], "lines at their own times again", |c| {
+                matches!(c, Command::ShiftLyrics(None))
             }),
             spec("phone", &[], "wired Android live audio, on or off", |c| {
                 matches!(c, Command::Phone(false))
@@ -651,6 +662,9 @@ impl FromStr for Command {
             ["toggle", name] => Some(Command::Toggle(name.to_string())),
             ["lyrics" | "lyric" | "ly"] => Some(Command::Lyrics(false)),
             ["lyrics" | "lyric" | "ly", "reload"] => Some(Command::Lyrics(true)),
+            ["lyrics" | "lyric" | "ly", "sooner"] => Some(Command::ShiftLyrics(Some(-250))),
+            ["lyrics" | "lyric" | "ly", "later"] => Some(Command::ShiftLyrics(Some(250))),
+            ["lyrics" | "lyric" | "ly", "reset"] => Some(Command::ShiftLyrics(None)),
             ["theme", name] => Some(Command::Theme(name.to_string())),
             ["rescan"] => Some(Command::Rescan),
             ["commands"] => Some(Command::Prompt),

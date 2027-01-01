@@ -2327,6 +2327,35 @@ fn navigate_lyrics_and_seek_without_moving_the_library_cursor() {
 }
 
 #[test]
+fn shifted_lyrics_are_sought_shifted_and_stay_so() {
+    let dir = home("lyrics-shift");
+    let lib = copies(&dir, "music");
+    fs::write(lib.join("4.lrc"), "[00:00.00]First verse\n[00:30.50]Second verse\n").unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.keys("G\r ");
+    t.see("paused");
+    t.keys(":focus lyrics\r");
+    t.see("Second verse");
+    t.keys(",");
+    t.see("Lyrics 0.25 s sooner");
+    t.keys("....");
+    t.see("Lyrics 0.75 s later");
+    let at = |time: &'static str| move |s: &str| s.lines().any(|r| r.contains(time) && r.contains("Second verse"));
+    t.until("the time of the shifted line", at("0:31"));
+    t.keys("j\r");
+    t.see("0:31 / 1:00");
+    // Another player of this home reads it from the disk.
+    let mut t = t.again(&[]);
+    t.until("still shifted", at("0:31"));
+    t.keys(":lyrics reset\r");
+    t.see("Lyrics at their own times");
+    t.until("as marked", at("0:30"));
+}
+
+#[test]
 fn a_shorter_lyric_file_seeks_to_the_line_shown_after_restart() {
     let dir = home("lyrics-restart");
     let folder = copies(&dir.join(".music"), "songs");

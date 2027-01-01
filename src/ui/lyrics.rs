@@ -1,5 +1,7 @@
 //! Synced or plain lyrics for the playing song, hidden until asked for.
 
+use std::time::Duration;
+
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
@@ -11,17 +13,28 @@ use crate::layout::Pane;
 use crate::lyrics::{Lyrics, State};
 use crate::text::{clock, width};
 
+/// When the next line of the song that plays is due.
+pub fn next_change(app: &App) -> Option<Duration> {
+    app.placed.area(Pane::Lyrics)?;
+    let song = app.queue.current().filter(|_| app.playback.is_running())?;
+    let Some(State::Ready { data, .. }) = app.lyrics_for(song) else {
+        return None;
+    };
+    let left = data.next_change(app.playback.position())?;
+    Some(Duration::from_secs_f64(left.max(0.01)))
+}
+
 pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let song = app.subject().filter(|_| !app.phone.is_live());
     let state = song.and_then(|s| app.lyrics_for(s));
     let badge = match state {
         Some(State::Loading) => "fetching…",
-        Some(State::Ready { data, local: true }) => match data {
+        Some(State::Ready { data, local: true, .. }) => match data {
             Lyrics::Synced(_) => "local · synced",
             Lyrics::Plain(_) => "local",
             _ => data.kind(),
         },
-        Some(State::Ready { data, local: false }) => data.kind(),
+        Some(State::Ready { data, local: false, .. }) => data.kind(),
         Some(State::Error(_)) => "offline",
         None => "",
     };
