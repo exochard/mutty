@@ -183,8 +183,13 @@ impl Parts {
         if self.heard.is_multiple_of(Self::STRETCH) {
             let stretch = self.heard / Self::STRETCH;
             if stretch.is_multiple_of(self.every) && self.kept.len() == Self::MOST {
-                let mut place = 0..;
-                self.kept.retain(|_| place.next().is_some_and(|place| place % 2 == 0));
+                for (place, part) in std::mem::take(&mut self.kept).into_iter().enumerate() {
+                    if place % 2 == 0 {
+                        self.kept.push(part);
+                    } else if power(&part) > power(&self.passed[1]) {
+                        self.passed[1] = part;
+                    }
+                }
                 self.every *= 2;
             }
             self.keeping = stretch.is_multiple_of(self.every);
@@ -1058,6 +1063,13 @@ mod tests {
         assert!(without.level > 6.0, "{}", without.level);
         assert!((without.level - behind.level).abs() < 0.5, "{}", behind.level);
         assert!((without.bare_level - behind.bare_level).abs() < 0.5);
+        // Nor does one get lost that is let go of in a long song.
+        let mut parts = Parts::new();
+        for at in 0..Parts::STRETCH * 90 {
+            let is_sound = (Parts::STRETCH * 3..Parts::STRETCH * 4).contains(&at);
+            parts.hear([if is_sound { 0.1 } else { 0.0 }; 2]);
+        }
+        assert!(parts.every > 3 && power(&parts.instead().unwrap().kept[0]) > 1.0);
     }
 
     #[test]

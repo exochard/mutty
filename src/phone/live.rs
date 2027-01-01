@@ -175,12 +175,7 @@ fn complete(track: &mut PhoneTrack, bt: PhoneTrack) {
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
-    let rest = if told.is_empty() {
-        Some("")
-    } else {
-        after(&told, &bt.title)
-    };
-    let album = rest.and_then(|rest| {
+    let album = after(&told, &bt.title).and_then(|rest| {
         if rest.is_empty() {
             Some(rest)
         } else {
@@ -596,6 +591,7 @@ Sessions Stack - have 2 sessions:
         assert_eq!(shown("Hide, null, null", bluetooth), ["Hide", "", ""]);
         assert_eq!(shown("Run, null, null", bluetooth), ["Run", "Mina", "Tides"]);
         assert_eq!(shown("Run, Otto, null", bluetooth), ["Run", "Otto", ""]);
+        assert_eq!(shown("null, null, null", bluetooth), [""; 3]);
     }
 
     #[test]

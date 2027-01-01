@@ -226,7 +226,10 @@ impl Tuning {
     pub fn forget(&mut self, songs: &[PathBuf]) {
         for song in songs {
             self.known.songs.remove(song);
-            self.known.others.remove(song);
+        }
+        // It may have heard the one before.
+        if let Some(old) = self.at_work.take_if(|work| songs.contains(&work.file)) {
+            old.cancelled.store(true, Ordering::Relaxed);
         }
         self.known.save();
     }

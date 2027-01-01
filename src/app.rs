@@ -2432,14 +2432,15 @@ impl App {
         let (taste, rate) = (self.settings.tuning.taste(), self.playback.sample_rate);
         let current = self.queue.current();
         let silence = current.and_then(|song| self.tuning.silence(song, &taste, rate));
-        let silence = silence.as_ref().map(|(file, filter)| Play {
-            file,
-            start: None,
-            end: None,
-            filter: Some(filter),
-        });
-        let set = self.engine.follow_with(silence);
-        self.check(set);
+        if let Some((file, filter)) = silence {
+            let set = self.engine.follow_with_silence(Play {
+                file: &file,
+                start: None,
+                end: None,
+                filter: Some(&filter),
+            });
+            self.check(set);
+        }
     }
 
     // ── Tuning ─────────────────────────────────────────────────────────────

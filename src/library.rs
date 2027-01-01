@@ -277,6 +277,12 @@ const FORMATS: [&str; 14] = [
     "mp3", "flac", "ogg", "opus", "oga", "m4a", "m4b", "aac", "wav", "aiff", "aif", "wv", "ape", "mpc",
 ];
 
+/// Whether any recording of the same length makes a file of the same size.
+pub fn is_raw(file: &Path) -> bool {
+    let end = file.extension().unwrap_or_default();
+    ["wav", "aiff", "aif"].iter().any(|raw| end.eq_ignore_ascii_case(raw))
+}
+
 /// Reading that takes longer than this shows what there is so far, and then
 /// again at every `PACE`.
 const PATIENCE: Duration = Duration::from_millis(150);
@@ -339,13 +345,10 @@ impl Cached {
             && self.beside == beside
     }
 
-    /// Whether it changed and kept its size, in a format where any recording of the
-    /// same length has that. Elsewhere it is the same one with other tags.
+    /// Whether it changed and kept its size, where that says nothing. Elsewhere it is
+    /// the same one with other tags.
     fn may_be_another(&self, found: &Found) -> bool {
-        self.changed != UNREAD
-            && self.changed != found.stamp.0
-            && self.size == found.stamp.1
-            && matches!(self.song.format.as_str(), "WAV" | "AIFF")
+        self.changed != UNREAD && self.changed != found.stamp.0 && self.size == found.stamp.1 && is_raw(&found.path)
     }
 }
 

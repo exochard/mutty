@@ -302,9 +302,11 @@ pub fn normalize(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    if out.is_symlink()
-                        && let Ok(there) = out.canonicalize()
-                    {
+                    if out.is_symlink() {
+                        // Nobody knows where one goes that leads nowhere.
+                        let Ok(there) = out.canonicalize() else {
+                            return path.to_path_buf();
+                        };
                         out = there;
                     }
                     out.pop();
@@ -405,6 +407,8 @@ mod tests {
         let there = [root.join("disk/song.flac"), root.join("song.flac")];
         assert_eq!(tracks("lists/a.m3u"), there);
         assert_eq!(tracks("linked/a.m3u"), there);
+        fs::remove_dir(root.join("disk/record")).unwrap();
+        assert!(!tracks("lists/a.m3u")[0].exists() && tracks("lists/a.m3u")[0] != root.join("lists/song.flac"));
         // What is written from there leads back to the same song.
         fs::create_dir_all(root.join("away/lists")).unwrap();
         std::os::unix::fs::symlink(root.join("away/lists"), root.join("other")).unwrap();

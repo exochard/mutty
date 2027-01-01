@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
-use crate::library::{lock, pack, unpack, write_whole};
+use crate::library::{is_raw, lock, pack, unpack, write_whole};
 use crate::listening::{Listening, Others};
 use crate::tuning::{Shared, TasteKey, VERSION as TUNING_VERSION};
 
@@ -277,8 +277,9 @@ impl Share {
             let plays = own.own_plays().filter(|(_, when)| *when > 0);
             let plays = plays.filter_map(|(path, when)| Some((self.relative(path)?, when)));
             let mut plays: Vec<_> = plays.collect();
-            let played: HashSet<(String, u64)> = plays.iter().cloned().collect();
-            plays.extend(before.plays.into_iter().filter(|play| !played.contains(play)));
+            // By their time, since the same play has another path below another folder.
+            let played: HashSet<u64> = plays.iter().map(|(_, when)| *when).collect();
+            plays.extend(before.plays.into_iter().filter(|(_, when)| !played.contains(when)));
             let history = History { favorites, plays };
             publish(&self.history_file, &serde_json::to_vec(&history)?)
         })
@@ -335,9 +336,10 @@ impl Share {
     }
 
     /// The song there, when it is the same file. What was found out about another
-    /// says nothing.
+    /// says nothing. The size does not tell where it only goes by the length, so each
+    /// device hears those for itself.
     fn same_file(&self, path: &str, size: u64) -> Option<PathBuf> {
-        let path = self.resolve(path)?;
+        let path = self.resolve(path).filter(|path| !is_raw(path))?;
         path.metadata().is_ok_and(|file| file.len() == size).then_some(path)
     }
 }
@@ -455,6 +457,10 @@ mod tests {
             [(here(song), 5, TASTE, numbers)],
             "the other is another file"
         );
+        // Any recording of that length has the size of this one.
+        fs::write(music.join("a.wav"), "music").unwrap();
+        run(&mut desk, vec![recipe("a.wav", 5)]);
+        assert_eq!(phone.others().recipes.len(), 1);
         phone.folders.insert(0, "/not/there".into());
         assert_eq!(phone.others().listening.plays, [(here(song), 7)]);
         fs::remove_file(here(song)).unwrap();

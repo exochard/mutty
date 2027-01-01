@@ -136,6 +136,8 @@ pub struct Play<'a> {
 pub struct Engine {
     mpv: Arc<Mpv>,
     pipe: Option<OwnedFd>,
+    /// What was lined up last to bring the end of a song out of its filter.
+    silence: Option<EntryId>,
     replaygain: ReplayGain,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -171,6 +173,7 @@ impl Engine {
         Ok(Engine {
             mpv,
             pipe: None,
+            silence: None,
             replaygain: audio.replaygain,
             stop,
             thread: Some(thread),
@@ -217,8 +220,10 @@ impl Engine {
     /// go on to. Whether it had gone on to it before, and maybe through it.
     pub fn take_back(&self, on: Option<EntryId>, next: Option<EntryId>) -> Result<bool, mpv::Error> {
         // Nothing but the next song can come after this one, so with this one gone
-        // it has begun.
-        Ok(self.mpv.clear_others()? != on && next.is_some())
+        // it has begun, unless it still waits for the silence behind this one.
+        let now = self.mpv.clear_others()?;
+        let is_silence = now.is_some() && now == self.silence;
+        Ok(now != on && next.is_some() && !is_silence)
     }
 
     /// Line up what follows the song that plays, once nothing else does.
@@ -235,6 +240,12 @@ impl Engine {
             self.mpv.load(play.file, Load::After, &given(options))
         })
         .transpose()
+    }
+
+    /// Line up silence after the song that plays, where nothing else follows.
+    pub fn follow_with_silence(&mut self, silence: Play<'_>) -> Result<(), mpv::Error> {
+        self.silence = self.follow_with(Some(silence))?;
+        Ok(())
     }
 
     /// Set or clear where the song that plays ends, for gapless trimming.
@@ -455,6 +466,16 @@ pub mod tests {
         until(&engine, next);
         assert!(engine.take_back(on, next).unwrap());
         assert_eq!(engine.entry(), next);
+    }
+
+    #[test]
+    fn a_song_behind_the_silence_has_not_begun() {
+        let (_folder, [a, silence, b], mut engine) = songs("mutty-silence", [0.1, 60.0, 60.0]);
+        let on = Some(engine.open(play(&a)).unwrap());
+        engine.follow_with_silence(play(&silence)).unwrap();
+        until(&engine, engine.silence);
+        let next = engine.follow_with(Some(play(&b))).unwrap();
+        assert!(!engine.take_back(on, next).unwrap());
     }
 
     #[test]

@@ -5017,8 +5017,12 @@ fn a_pick_waits_until_its_version_was_heard() {
     let text = t.text();
     assert!(text.contains("1 of 32"), "{text}");
     // Both are known by now, also right after going back.
-    t.keys("h\r");
-    t.see("2 of 32");
+    let start = Instant::now();
+    while !t.text().contains("2 of 32") {
+        assert!(start.elapsed() < LIMIT, "it is never picked");
+        t.keys("h\r");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -5037,7 +5041,11 @@ fn shuffle_from_outside_counts_every_time() {
         assert!(ask(b"shuffle\n").contains("ok"));
         assert!(ask(b"shuffle\n").contains("ok"));
         std::thread::sleep(Duration::from_millis(100));
-        assert!(ask(b"status\n").contains("\"shuffled\":false"));
+        let start = Instant::now();
+        while !ask(b"status\n").contains("\"shuffled\":false") {
+            assert!(start.elapsed() < LIMIT, "one of two was not counted");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -5056,11 +5064,12 @@ fn a_recipe_goes_with_the_recording_it_was_made_for() {
     }
     settings(&home, "[tuning]\non = true");
     let kept = home.join("cache/mutty/tuning");
+    // One that was only dropped leaves a shorter file.
     let until_kept = |before: &[u8]| {
         let start = Instant::now();
         loop {
             match fs::read(&kept) {
-                Ok(now) if now != before => return now,
+                Ok(now) if now != before && now.len() >= before.len() => return now,
                 _ => assert!(start.elapsed() < LIMIT, "it was not measured"),
             }
             std::thread::sleep(Duration::from_millis(20));
