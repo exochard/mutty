@@ -5146,7 +5146,8 @@ mod tests {
             let first = app.playback.entry;
             // mpv goes on, and nothing of that has been heard here.
             let start = Instant::now();
-            while app.engine.entry() == first || app.engine.entry().is_none() {
+            // Asked once at a time: between two answers the first song can open.
+            while app.engine.entry().is_none_or(|entry| Some(entry) == first) {
                 assert!(start.elapsed() < Duration::from_secs(10));
                 std::thread::sleep(Duration::from_millis(1));
             }
