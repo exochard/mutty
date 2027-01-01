@@ -292,6 +292,11 @@ impl Engine {
         self.mpv.command(&["set", "ao", name])
     }
 
+    /// Only for the songs that are opened from now on.
+    pub fn replaygain_next(&mut self, how: ReplayGain) {
+        self.replaygain = how;
+    }
+
     pub fn replaygain(&mut self, how: ReplayGain) -> Result<(), mpv::Error> {
         self.mpv.command(&["set", "replaygain", how.name()])?;
         self.replaygain = how;

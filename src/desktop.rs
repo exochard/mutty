@@ -59,6 +59,8 @@ pub enum Wish {
     SeekTo(u32, f64),
     /// From 0 to 1.
     Volume(f64),
+    /// So many percent up or down.
+    VolumeBy(f64),
     Shuffle(bool),
     Repeat(Repeat),
     Tune,

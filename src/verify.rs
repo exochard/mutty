@@ -629,6 +629,29 @@ fn find_track(song: &Song, tracks: &[OfficialTrack]) -> Option<usize> {
     }
 }
 
+/// What was found out about one album, as an error where a track is suspect.
+pub fn told(album: &str, results: &[(PathBuf, Verdict)]) -> Result<String, String> {
+    let suspects: Vec<_> = { results.iter().filter(|(_, verdict)| verdict.is_suspect()) }
+        .map(|(path, _)| path.file_stem().and_then(|name| name.to_str()).unwrap_or("?"))
+        .collect();
+    let unknown = { results.iter() }
+        .filter(|(_, verdict)| matches!(verdict, Verdict::Unknown))
+        .count();
+    if unknown == results.len() {
+        Ok(format!("{album}: no official release found"))
+    } else if !suspects.is_empty() {
+        Err(format!("{album}: {} suspect ({})", suspects.len(), suspects.join(", ")))
+    } else if unknown > 0 {
+        let known = results.len() - unknown;
+        Ok(format!(
+            "{album}: {known} of {} tracks match official release, {unknown} unknown",
+            results.len()
+        ))
+    } else {
+        Ok(format!("{album}: all tracks match official release"))
+    }
+}
+
 fn classify_track(song: &Song, tracks: &[OfficialTrack], idx: usize) -> Verdict {
     let official = &tracks[idx];
     if official.secs <= 0.0 {
@@ -889,6 +912,24 @@ mod tests {
 
     use super::*;
     use crate::folder::Folder;
+
+    #[test]
+    fn a_track_nobody_knows_is_not_said_to_match() {
+        let official = || Verdict::Official { official_secs: 60.0 };
+        let results = [("1.flac".into(), official()), ("2.flac".into(), Verdict::Unknown)];
+        assert_eq!(
+            told("Tides", &results).unwrap(),
+            "Tides: 1 of 2 tracks match official release, 1 unknown"
+        );
+        assert_eq!(
+            told("Tides", &results[..1]).unwrap(),
+            "Tides: all tracks match official release"
+        );
+        assert_eq!(
+            told("Tides", &results[1..]).unwrap(),
+            "Tides: no official release found"
+        );
+    }
 
     #[test]
     fn an_empty_catalog_result_is_retryable_even_from_an_old_cache() {

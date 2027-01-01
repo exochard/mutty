@@ -599,6 +599,14 @@ impl Browser {
         }
     }
 
+    /// Whether there are more songs of its record, also where the open place shows
+    /// none of them.
+    pub fn has_others(&self, song: &Arc<Song>) -> bool {
+        let one = Listed::new(song.clone());
+        let mut all = self.library.0.iter();
+        all.any(|other| other.song.path != song.path && one.same_record(other))
+    }
+
     /// Search the open place.
     pub fn look_for(&mut self, text: &str) {
         if let Some(search) = &mut self.search

@@ -658,7 +658,7 @@ pub fn found(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     }
     let visible = (room / usize::from(step)).max(1);
     let first = (search.at + 1 + AROUND as usize).saturating_sub(visible);
-    let first = first.min(search.found.len().saturating_sub(visible));
+    let first = first.min(search.found.len().saturating_sub(visible)).min(search.at);
     let song_text = if touch && text.width > 12 {
         text.within(0, 3)
     } else {

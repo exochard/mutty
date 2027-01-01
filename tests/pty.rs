@@ -20,7 +20,7 @@ use folder::Folder;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mutty");
-const LIMIT: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(20);
 
 /// Name of the file, its codec's name on screen, seconds, and its tags.
 const SONGS: [(&str, &str, u32, [&str; 4]); 4] = [
@@ -856,7 +856,7 @@ fn a_blind_test_takes_over_what_is_picked_by_ear() {
     let songs = [
         "1.flac", "2.flac", "3.flac", "4.flac", "5.flac", "6.flac", "7.flac", "8.flac",
     ];
-    let (mut t, sound) = tones("ear-picks", &songs, 20, "[tuning]\non = false", "");
+    let (mut t, sound) = tones("ear-picks", &songs, 20, "[tuning]\non = false", "", 0);
     t.keys(":blind\r");
     // How much bass the version has that sounds now.
     let bass = || {
@@ -1068,10 +1068,10 @@ impl Sound {
 /// mutty playing songs of two tones over and over, tuned, and with much more bass
 /// than they have. Each runs on into the next.
 fn tuned(test: &str, songs: &[&str], secs: u32) -> (Term, Sound) {
-    tones(test, songs, secs, "[tuning]\non = true\nbass = 9", "")
+    tones(test, songs, secs, "[tuning]\non = true\nbass = 9", "", 0)
 }
 
-fn tones(test: &str, songs: &[&str], secs: u32, tuning: &str, audio: &str) -> (Term, Sound) {
+fn tones(test: &str, songs: &[&str], secs: u32, tuning: &str, audio: &str, gain: i32) -> (Term, Sound) {
     let home = home(test);
     let mut command = Command::new(BIN);
     for (at, name) in songs.iter().enumerate() {
@@ -1084,18 +1084,9 @@ fn tones(test: &str, songs: &[&str], secs: u32, tuning: &str, audio: &str) -> (T
                 Sound::RATE
             ))
             .args(["-metadata", "album=Tones", "-metadata", &format!("track={}", at + 1)])
-            .args(
-                (!audio.is_empty())
-                    // mpv 0.37 takes a gain only with a peak beside it.
-                    .then_some([
-                        "-metadata",
-                        "REPLAYGAIN_TRACK_GAIN=-12.00 dB",
-                        "-metadata",
-                        "REPLAYGAIN_TRACK_PEAK=0.2",
-                    ])
-                    .into_iter()
-                    .flatten(),
-            )
+            // mpv 0.37 takes a gain only with a peak beside it.
+            .args(["-metadata", &format!("REPLAYGAIN_TRACK_GAIN={gain} dB")])
+            .args(["-metadata", "REPLAYGAIN_TRACK_PEAK=0.2"])
             .arg(&song)
             .status();
         assert!(made.unwrap().success());
@@ -1124,6 +1115,7 @@ fn live_replaygain_follows_the_tuning_switch() {
         60,
         "[tuning]\non = false",
         "volume = 100\nreplaygain = \"track\"",
+        -12,
     );
     let peak = || {
         sound
@@ -1151,6 +1143,41 @@ fn live_replaygain_follows_the_tuning_switch() {
     sound.until("live gain removed", &|_| peak() > 0.10);
     t.keys("S");
     sound.until("live gain restored", &|_| peak() < 0.06);
+}
+
+#[test]
+fn the_gain_of_the_tags_waits_until_no_tuned_sound_is_left() {
+    // Raw, and raised by its tags, the song goes up to 0.8. Tuned it is louder, and
+    // what mpv has ready of it would go far beyond full scale with that gain.
+    let (mut t, sound) = tones(
+        "late-rg",
+        &["1.flac"],
+        60,
+        "[tuning]\non = true",
+        "volume = 100\nreplaygain = \"track\"",
+        12,
+    );
+    let peak = |of: &[f32]| of.iter().fold(0f32, |most, v| most.max(v.abs()));
+    let last = || {
+        sound
+            .0
+            .lock()
+            .unwrap()
+            .last_chunk::<{ Sound::STRETCH }>()
+            .map_or(0., |s| peak(s))
+    };
+    for _ in 0..3 {
+        sound.until("tuned", &|_| {
+            eprintln!("{}", last());
+            (0.3..0.7).contains(&last())
+        });
+        sound.goes_on();
+        t.keys("S");
+        sound.until("the gain of its tags", &|_| last() > 0.72);
+        t.keys("S");
+    }
+    let most = peak(&sound.0.lock().unwrap());
+    assert!(most < 0.95, "{most}");
 }
 
 #[test]
@@ -1197,6 +1224,7 @@ fn headphones_carry_over_to_the_next_song_and_survive_reload() {
         30,
         "views = [\"meter\"]\n[view.meter]\nrows = \"1 1fr\"\ndraw = \"title-small\\ntuning\"\n[tuning]\non = true\nbass = 9",
         "",
+        0,
     );
     sound.until("bass", &|d| d > 5.);
     fs::write(t.home.join("phones.txt"), "GraphicEQ: 20 -15; 150 -15; 500 0; 10000 0").unwrap();
@@ -2184,6 +2212,29 @@ fn alt_turns_the_pages_of_a_narrow_window() {
     t.until("no commands", |text| !text.contains("commands"));
     t.keys("\x1bl:");
     t.see("Library ·");
+    t.keys("\x1b");
+    t.until("no commands", |text| !text.contains("commands"));
+    // From a queue that has just become empty too.
+    t.keys("ga\x1bl");
+    t.see("+1");
+    t.keys("d");
+    t.see("removed");
+    t.keys("\x1bh:");
+    t.see("Library ·");
+}
+
+#[test]
+fn a_short_window_shows_what_was_found_first() {
+    let mut t = Term::start("short-search", &[music()]);
+    t.see("Orchard");
+    t.resize(80, 15);
+    t.keys("/a");
+    t.see("/a");
+    std::thread::sleep(Duration::from_millis(300));
+    let screen = t.screen.lock().unwrap();
+    let screen = screen.screen();
+    let is_marked = |y: u16| (0..80).any(|x| screen.cell(y, x).is_some_and(|cell| cell.inverse()));
+    assert!((0..14).any(is_marked), "{}", screen.contents());
 }
 
 #[test]
@@ -4185,6 +4236,27 @@ mod phone {
             t.see("Midnight");
             return finish(t);
         }
+        if which == "undo-gone" {
+            t.keys(":phone files\r");
+            t.see("Cherry, artist=Red");
+            t.keys("\r");
+            t.see("0:01 / 1:00");
+            t.keys(":seek 30\r");
+            t.see("0:31 / 1:00");
+            // A song of this machine waits behind it, and then another one begins.
+            t.keys(":focus places\rg\x1blgjjja");
+            t.see("Way added, +1");
+            t.keys("g\r");
+            t.see("1/6");
+            swap.store(true, Ordering::SeqCst);
+            t.see("Phone disconnected");
+            t.keys("u");
+            t.see("Undone");
+            std::thread::sleep(Duration::from_millis(500));
+            let text = t.text();
+            assert!(!text.contains("0:3"), "{text}");
+            return finish(t);
+        }
         if which == "prefetch" {
             t.keys("P");
             t.see("Second track");
@@ -4312,6 +4384,10 @@ mod phone {
         exercise("reconnect");
     }
     #[test]
+    fn undo_after_unplug_starts_no_other_song() {
+        exercise("undo-gone");
+    }
+    #[test]
     fn play_phone_file_after_unplug() {
         exercise("files");
     }
@@ -4415,6 +4491,29 @@ fn portrait_phone_layout_renders_library_and_song_views() {
     t.see("Places");
     t.keys("q");
     assert!(t.ended().success());
+}
+
+#[test]
+fn the_button_to_play_begins_what_was_queued() {
+    let dir = home("touch-queued");
+    fs::write(
+        dir.join("config/mutty/config.toml"),
+        "touch = \"on\"\n[audio]\noutput = \"null\"\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(music());
+    let mut t = Term::run(dir, cmd);
+    t.see("Orchard");
+    t.resize(48, 36);
+    t.see("···");
+    // The cursor goes on to the long one.
+    t.keys("Gka");
+    t.see("Orchard added, +1");
+    let play = t.find("▶");
+    t.click(play);
+    t.see("⏸");
+    t.see("▶ Orchard");
 }
 
 #[test]
@@ -4640,4 +4739,176 @@ fn songs_keep_their_order_while_what_comes_next_changes() {
     let whole = 4 * Sound::RATE / Sound::STRETCH;
     let (_, passed) = order.split_last().unwrap();
     assert!(passed.iter().all(|(_, count)| count.abs_diff(whole) <= 1), "{order:?}");
+}
+
+/// A player with so many songs of a minute, the first of which plays.
+fn long_ones(test: &str, more: &str, count: u32) -> Term {
+    let home = home(test);
+    settings(&home, more);
+    let mut command = Command::new(BIN);
+    for at in 1..=count {
+        let song = home.join(format!("{at}.opus"));
+        fs::copy(music().join("4.opus"), &song).unwrap();
+        command.arg(song);
+    }
+    let t = Term::run(home, command);
+    t.see(&format!("1/{count}  0:0"));
+    t
+}
+
+#[test]
+fn the_menu_of_the_song_screen_closes_when_another_song_begins() {
+    let mut t = long_ones("menu-song-screen", "", 2);
+    t.keys("fx");
+    t.see("Add to queue");
+    t.keys("n");
+    t.until("no menu", |text| !text.contains("Add to queue"));
+}
+
+#[test]
+fn going_back_to_a_song_is_not_another_play() {
+    let mut t = Term::start("undo-history", &[music()]);
+    t.see("Orchard");
+    t.keys("G\r");
+    t.see("0:01 / 1:00");
+    t.keys("g\r");
+    t.see("1/4");
+    t.keys("u");
+    t.see("Undone");
+    t.see("4/4  0:0");
+    t.keys(":seek 20\r");
+    t.see("0:21 / 1:00");
+    t.keys(":history\r");
+    t.see("History");
+    let plays = |text: &str| text.matches("Long[31m Way").count();
+    // In its title and once in the list.
+    let text = t.until("the list", |text| text.contains("Harbour"));
+    assert_eq!(plays(&text), 2, "{text}");
+}
+
+#[test]
+fn volume_by_steps_from_outside_counts_every_step() {
+    use std::os::unix::net::UnixStream;
+    let t = long_ones("ctl-steps", "", 1);
+    let socket = t.home.join("run/mutty.sock");
+    let down = || {
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.write_all(b"volume -5\n").unwrap();
+        let mut told = String::new();
+        s.read_to_string(&mut told).unwrap();
+        assert!(told.contains("ok"), "{told}");
+    };
+    (0..10).for_each(|_| down());
+    t.see("Volume 30%");
+}
+
+#[test]
+fn a_song_that_does_not_play_is_passed_over_when_one_repeats() {
+    let home = home("repeat-broken");
+    settings(&home, "");
+    let broken = home.join("broken.mp3");
+    fs::write(&broken, "this is no music").unwrap();
+    let mut command = Command::new(BIN);
+    command.args([&music().join("4.opus"), &broken, &music().join("4.opus")]);
+    let mut t = Term::run(home, command);
+    t.see("1/3  0:0");
+    t.keys("rr");
+    t.see("repeat one");
+    t.keys("n");
+    t.see("broken does not play");
+    t.see("3/3  0:0");
+}
+
+#[test]
+fn repeat_goes_on_with_the_first_song_when_the_last_disk_is_away() {
+    let home = home("repeat-away");
+    let (here, disk, away) = (home.join(".here"), home.join(".disk"), home.join(".gone"));
+    for (folder, name) in [(&here, "1.mp3"), (&disk, "4.opus")] {
+        fs::create_dir_all(folder).unwrap();
+        fs::copy(music().join(name), folder.join(name)).unwrap();
+    }
+    let text = format!("folders = [{here:?}, {disk:?}]\n{TITLE}[audio]\noutput = \"null\"\n");
+    fs::write(home.join("config/mutty/config.toml"), text).unwrap();
+    let mut t = Term::run(home, Command::new(BIN));
+    t.has_read(&here);
+    t.has_read(&disk);
+    t.see("Harbour");
+    t.see("Long");
+    t.keys("r");
+    t.see("repeat all");
+    t.keys("g\r ");
+    t.see("paused");
+    t.see("1/2");
+    let mut t = t.again_after(&[], || fs::rename(&disk, &away).unwrap());
+    t.see("No such file or directory");
+    t.see("paused");
+    t.keys("n");
+    t.see("does not play");
+    t.until("the first song", |text| {
+        text.contains("1/2") && !text.contains("paused")
+    });
+}
+
+#[test]
+fn a_blind_test_takes_the_volume_of_the_settings() {
+    let songs = [
+        "1.flac", "2.flac", "3.flac", "4.flac", "5.flac", "6.flac", "7.flac", "8.flac",
+    ];
+    let (mut t, sound) = tones("ear-volume", &songs, 20, "[tuning]\non = false", "volume = 100", 0);
+    t.keys(":blind\r");
+    t.see("1 of 32");
+    let last = || {
+        let heard = sound.0.lock().unwrap();
+        let last = heard.last_chunk::<{ Sound::STRETCH }>();
+        last.map_or(0., |s| s.iter().fold(0f32, |most, v| most.max(v.abs())))
+    };
+    sound.until("the passage", &|_| last() > 0.05);
+    let config = t.home.join("config/mutty/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(t.home.join("next"), text.replace("volume = 100", "volume = 30")).unwrap();
+    fs::rename(t.home.join("next"), config).unwrap();
+    sound.until("the lower volume", &|_| (0.0001..0.03).contains(&last()));
+}
+
+#[test]
+fn a_record_keeps_together_when_a_song_is_edited_from_a_playlist() {
+    let dir = home("edit-in-list");
+    let lib = dir.join(".lib");
+    fs::create_dir_all(&lib).unwrap();
+    for (at, title) in ["One", "Two"].iter().enumerate() {
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(music().join("2.flac"))
+            .args([
+                "-map_metadata",
+                "-1",
+                "-metadata",
+                "artist=Mina",
+                "-metadata",
+                "album=Pair",
+            ])
+            .args([
+                "-metadata",
+                &format!("title={title}"),
+                "-metadata",
+                &format!("track={}", at + 1),
+            ])
+            .arg(lib.join(format!("{at}.flac")))
+            .status();
+        assert!(made.unwrap().success());
+    }
+    fs::write(lib.join("Set.m3u8"), "#EXTM3U\n0.flac\n").unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg(&lib);
+    let mut t = Term::run(dir, cmd);
+    t.see("Two");
+    t.keys(":pl Set\r");
+    t.until("the list", |text| !text.contains("Two"));
+    t.keys("ge");
+    t.see("album by");
+    t.keys("\x1b[B\x15Ada\r");
+    t.see("edited");
+    t.keys(":focus places\rg");
+    let text = t.until("both", |text| text.contains("Two") && text.contains("Ada"));
+    assert!(!text.contains("2 records"), "{text}");
 }

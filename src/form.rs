@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::command::Scope;
 use crate::files::{Change, Fact, To};
 use crate::library::{Date, Song};
+use crate::text::fold;
 use crate::typed::Typed;
 
 pub struct Form {
@@ -112,6 +113,8 @@ impl Form {
             new.extend(row.new_one().map_err(|why| (at, why))?.map(|text| (row, text)));
         }
         let is_alone = self.rows.iter().any(|row| row.fact == Fact::Artist);
+        let owner = |song: &Arc<Song>| fold(&song.album_artist);
+        let is_one_owner = self.songs.windows(2).all(|two| owner(&two[0]) == owner(&two[1]));
         let change = |song: &Arc<Song>| {
             let mut facts: Vec<(Fact, To)> = Vec::new();
             for (row, text) in &new {
@@ -121,7 +124,7 @@ impl Form {
                 }
                 // Whoever made a record goes by the new name in its songs too.
                 // Records of several artists only get one for them all.
-                if row.fact == Fact::AlbumArtist && !is_alone && row.was.is_some() && !text.is_empty() {
+                if row.fact == Fact::AlbumArtist && !is_alone && is_one_owner && !text.is_empty() {
                     let to = To::Instead {
                         of: was,
                         with: text.clone(),
@@ -223,6 +226,24 @@ mod tests {
         };
         let told = vec![(Fact::Artist, to.clone()), (Fact::AlbumArtist, to)];
         assert_eq!(facts(&form), [("Run".into(), told.clone()), ("Hide".into(), told)]);
+    }
+
+    #[test]
+    fn a_new_name_reaches_every_spelling_of_the_old_one() {
+        let songs = vec![song("Run", "Mina", "Mina", 1), song("Hide", "MINA", "MINA", 2)];
+        let mut form = Form::new(String::new(), songs, Scope::Artist, false);
+        type_in(&mut form, "artist", "Ada");
+        let told = |of: &str| {
+            let to = To::Instead {
+                of: of.into(),
+                with: "Ada".into(),
+            };
+            vec![(Fact::Artist, to.clone()), (Fact::AlbumArtist, to)]
+        };
+        assert_eq!(
+            facts(&form),
+            [("Run".into(), told("Mina")), ("Hide".into(), told("MINA"))]
+        );
     }
 
     #[test]

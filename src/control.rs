@@ -267,13 +267,13 @@ fn parse_wish(cmd: &str, facts: &Facts) -> Result<Wish> {
         }
         "volume" => {
             let raw = arg.context("volume needs 0..100 or +/-delta")?;
-            let current = facts.volume * 100.0;
-            let next = if raw.starts_with('+') || raw.starts_with('-') {
-                current + number(raw).context("invalid volume delta")?
+            if raw.starts_with('+') || raw.starts_with('-') {
+                // From what it is by then, which these facts may not tell yet.
+                Ok(Wish::VolumeBy(number(raw).context("invalid volume delta")?))
             } else {
-                number(raw).context("invalid volume level")?
-            };
-            Ok(Wish::Volume((next / 100.0).clamp(0.0, 1.0)))
+                let level = number(raw).context("invalid volume level")?;
+                Ok(Wish::Volume((level / 100.0).clamp(0.0, 1.0)))
+            }
         }
         "shuffle" => match arg.map(str::to_ascii_lowercase).as_deref() {
             Some("on" | "true" | "1") => Ok(Wish::Shuffle(true)),
@@ -362,7 +362,10 @@ mod tests {
         assert!(matches!(parse_wish("toggle", &facts).unwrap(), Wish::PlayPause));
         assert!(matches!(parse_wish("next", &facts).unwrap(), Wish::Skip(Step::Next)));
         assert!(matches!(parse_wish("seek +15", &facts).unwrap(), Wish::SeekBy(d) if (d - 15.0).abs() < 1e-6));
-        assert!(matches!(parse_wish("volume +10", &facts).unwrap(), Wish::Volume(v) if (v - 0.6).abs() < 1e-6));
+        assert!(matches!(
+            parse_wish("volume +10", &facts).unwrap(),
+            Wish::VolumeBy(10.0)
+        ));
         assert!(matches!(parse_wish("shuffle", &facts).unwrap(), Wish::Shuffle(true)));
         assert!(matches!(
             parse_wish("repeat one", &facts).unwrap(),

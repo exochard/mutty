@@ -35,7 +35,7 @@ use crate::notes::Notes;
 use crate::phone::{MediaKey, Phone, PhoneEvent};
 use crate::playlist::{Edit, Playlist};
 use crate::prompt::{self, Choice};
-use crate::queue::{Coming, Queue};
+use crate::queue::{Coming, Queue, Repeat};
 use crate::resume::{Chosen, Keeper, Saved, Stand, Turned};
 use crate::sync::{Heard, Sync};
 use crate::text::clean;
@@ -899,6 +899,7 @@ impl App {
                 }
             }
             Wish::Volume(share) => self.turn_volume(Volume::To(share * 100.0)),
+            Wish::VolumeBy(percent) => self.turn_volume(Volume::By(percent)),
             Wish::Shuffle(on) if on == self.queue.shuffled => {}
             Wish::Shuffle(_) => return self.run(&Command::Shuffle),
             Wish::Repeat(repeat) => self.reorder(|queue| queue.repeat = repeat),
@@ -1019,7 +1020,8 @@ impl App {
                 }
             }
             // Two players at once would be no test.
-            Msg::Desktop(wish) if self.blind.is_some() && !matches!(wish, Wish::Quit | Wish::Volume(_)) => {}
+            Msg::Desktop(wish)
+                if self.blind.is_some() && !matches!(wish, Wish::Quit | Wish::Volume(_) | Wish::VolumeBy(_)) => {}
             Msg::Desktop(wish) => {
                 let next = self.wished(wish);
                 self.level_blind();
@@ -1124,6 +1126,7 @@ impl App {
         // A volume set by hand stays until the file names another.
         if new.volume != old.volume {
             self.set_volume(new.volume);
+            self.level_blind();
         }
         if self.settings.folders != before.folders {
             let folder_places = places(&self.settings.folders, self.here.as_ref());
@@ -2211,6 +2214,10 @@ impl App {
                         self.queue.forget(&gone);
                         for before in &mut self.before {
                             before.queue = before.queue.local();
+                            // What was cut off went with the phone.
+                            if matches!(before.sound, Sound::Cut { .. }) && before.queue.at().is_none() {
+                                before.sound = Sound::Began;
+                            }
                         }
                         self.say("Phone disconnected");
                     }
@@ -2517,8 +2524,19 @@ impl App {
         self.tuning.is_on = on;
         self.tuning.is_raw = false;
         self.settle();
-        self.even_out();
+        let is_tuned = self.playback.is_playing() && self.playback.filter.is_some();
         self.put_filter();
+        if !on && is_tuned && self.settings.audio.replaygain != ReplayGain::No {
+            // mpv turns up what it has ready as well, and tuned sound would go far over
+            // full scale with that gain. So that is dropped, and `heard` sets the gain
+            // once the song runs again.
+            self.engine.replaygain_next(self.settings.audio.replaygain);
+            if self.playback.phase == Phase::Open {
+                self.go_to(self.playback.position());
+            }
+        } else {
+            self.even_out();
+        }
         self.follow();
         true
     }
@@ -2580,7 +2598,12 @@ impl App {
         let title = self.queue.current().map(|s| s.title.clone()).unwrap_or_default();
         self.complain(format!("{title} does not play: {why}"));
         let is_away = |song: &Arc<Song>| self.away.iter().any(|folder| song.path.starts_with(folder));
-        let mut ahead = (self.queue.at().unwrap_or(0)..self.queue.len()).filter_map(|at| self.queue.song(at));
+        let places = self
+            .queue
+            .at()
+            .into_iter()
+            .chain(self.queue.ahead_places(self.queue.len()));
+        let mut ahead = places.filter_map(|at| self.queue.song(at));
         // With their disk away it would only take long to run through them all,
         // and a queue of broken files on repeat would go round for ever.
         if ahead.all(is_away) || self.playback.next.is_none() || is_all {
@@ -2588,6 +2611,16 @@ impl App {
             if let Some(first) = self.playback.failed.take() {
                 self.queue.restore(first.queue);
                 self.stay(first.secs);
+            }
+        } else if self.queue.repeat == Repeat::One
+            && let Some(next) = self.queue.beside(Step::Next)
+        {
+            // Again would be no better, so it is passed over like any other.
+            let (failed, paused) = (self.playback.failed.take(), self.playback.paused);
+            self.play_place(next);
+            self.playback.failed = failed;
+            if paused {
+                self.hold(true);
             }
         }
     }
@@ -2829,7 +2862,11 @@ impl App {
                 match self.queue.len() {
                     // They went with the phone, and what plays was not among them.
                     0 => self.halt(),
-                    _ => self.play_from(self.queue.at().unwrap_or(0), at),
+                    _ => {
+                        self.play_from(self.queue.at().unwrap_or(0), at);
+                        // It is the same play as before, and history has it.
+                        self.playback.continuing = true;
+                    }
                 }
                 if paused {
                     self.hold(true);
@@ -2887,9 +2924,12 @@ impl App {
     /// Put what was chosen among the added songs, as the first or the last of
     /// them. What is in the queue moves there.
     fn add(&mut self, scope: Scope, first: bool) {
+        // A part of the queue is a range of places, and the next song may begin at
+        // any moment, which takes it out of what comes.
+        self.settle();
         let (songs, is_one) = self.chosen(scope);
         if songs.is_empty() {
-            return;
+            return self.follow();
         }
         let what = told(&songs);
         let in_queue = scope == Scope::Chosen && self.focus == Pane::Queue;
@@ -2915,9 +2955,10 @@ impl App {
     /// Take what was chosen out of the queue. From the library that is only what
     /// was added.
     fn remove(&mut self) {
+        self.settle();
         let (songs, _) = self.chosen(Scope::Chosen);
         if songs.is_empty() {
-            return;
+            return self.follow();
         }
         let what = told(&songs);
         let here = self.coming_at().filter(|_| self.focus == Pane::Queue);
@@ -2953,8 +2994,9 @@ impl App {
 
     /// Move the part of the queue under the cursor.
     fn carry(&mut self, step: Step) {
+        self.settle();
         let Some(part) = self.coming_at().filter(|_| self.focus == Pane::Queue) else {
-            return;
+            return self.follow();
         };
         let id = self.queue.id(part.songs.start);
         let songs: Vec<_> = part.songs.clone().filter_map(|i| self.queue.song(i).cloned()).collect();
@@ -3210,8 +3252,12 @@ impl App {
         });
     }
 
-    /// The part of the queue under the cursor, by its first song.
+    /// The part of the queue under the cursor, by its first song, or the song that
+    /// its own screen is about.
     fn queued_row(&self) -> Option<u32> {
+        if self.focus == Pane::About {
+            return self.queue.id(self.queue.at()?);
+        }
         let part = self.coming_at().filter(|_| self.focus == Pane::Queue)?;
         self.queue.id(part.songs.start)
     }
@@ -3388,28 +3434,14 @@ impl App {
         if let Some(err) = news.error {
             self.complain(format!("Verify {}: {err}", news.album));
         } else {
-            let suspects: Vec<_> = news
-                .results
-                .iter()
-                .filter(|(_, v)| v.is_suspect())
-                .map(|(p, _)| p.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string())
-                .collect();
-            let unknown = news.results.iter().all(|(_, v)| matches!(v, Verdict::Unknown));
+            let told = verify::told(&news.album, &news.results);
             for (path, verdict) in news.results {
                 self.verdicts.insert(path, verdict);
             }
             if news.total == 1 {
-                if unknown {
-                    self.say(format!("{}: no official release found", news.album));
-                } else if suspects.is_empty() {
-                    self.say(format!("{}: all tracks match official release", news.album));
-                } else {
-                    self.complain(format!(
-                        "{}: {} suspect ({})",
-                        news.album,
-                        suspects.len(),
-                        suspects.join(", ")
-                    ));
+                match told {
+                    Ok(told) => self.say(told),
+                    Err(told) => self.complain(told),
                 }
             } else if news.done == news.total {
                 let total_suspect = self.verdicts.values().filter(|v| v.is_suspect()).count();
@@ -3433,8 +3465,7 @@ impl App {
         if !songs.iter().any(|song| files::is_written(song)) {
             return self.complain(format!("The tags of {} files cannot be edited", songs[0].format));
         }
-        let record = self.browser.alike(&songs[0], Scope::Album);
-        let has_others = record.iter().any(|other| other.path != songs[0].path);
+        let has_others = self.browser.has_others(&songs[0]);
         self.form = Some(Form::new(name, songs, scope, has_others));
     }
 
@@ -3712,7 +3743,9 @@ impl App {
     /// With no cursor the layout includes closed drawers for list navigation.
     fn lists(&self, cursor: Option<Pane>) -> Vec<(Pane, Rect)> {
         let placed = self.place(self.tab, &self.hidden, cursor);
-        let lists = placed.focusable().filter(|spot| self.has_rows(spot.pane));
+        // From a queue that has become empty the way out is the same.
+        let has_rows = |pane| pane == self.focus || self.has_rows(pane);
+        let lists = placed.focusable().filter(|spot| has_rows(spot.pane));
         lists.map(|spot| (spot.pane, spot.area)).collect()
     }
 
@@ -4310,13 +4343,7 @@ impl App {
     fn tap_control(&mut self, control: PhoneControl) {
         match control {
             PhoneControl::Previous => self.skip(Step::Previous),
-            PhoneControl::PlayPause => {
-                if self.playback.is_on() || self.phone.is_live() {
-                    self.pause();
-                } else {
-                    self.play_row();
-                }
-            }
+            PhoneControl::PlayPause => self.pause(),
             PhoneControl::Next => self.skip(Step::Next),
             PhoneControl::Tune => self.tune(),
             PhoneControl::Favorite => self.favorite_subject(),
