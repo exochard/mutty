@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail, ensure};
-use mutty_filter::chain::{CENTRES, Filter, NUMBERS, Shape, heard};
+use mutty_filter::chain::{BASS_SHELF, CENTRES, Filter, NUMBERS, Shape, heard};
 use mutty_filter::{CONTROLS, JOINED, SENT, SONG};
 #[cfg(not(target_os = "android"))]
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -44,7 +44,7 @@ pub const LABEL: &str = "mutty";
 const EASE: f32 = 0.6;
 
 /// Recipes made another way than this version makes them are made again.
-pub(crate) const VERSION: u32 = 13;
+pub(crate) const VERSION: u32 = 14;
 
 /// Whether songs are tuned, and what has been found out for it.
 pub struct Tuning {
@@ -416,7 +416,7 @@ pub fn tone_at(recipe: &Recipe, at: f64) -> f64 {
         .filter(|(_, gain)| gain.abs() > 1e-4)
         .map(|(band, gain)| recipe.bands[band].filter(rate, band, (*gain).into()).gain(rate, at))
         .sum();
-    stage1 + stage2
+    stage1 + stage2 + Filter::bass(rate, recipe.bass.into()).gain(rate, at)
 }
 
 const FILTER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/filter.so"));
@@ -488,7 +488,18 @@ fn written(controls: [f32; CONTROLS]) -> io::Result<String> {
 /// the room adds: 0.5 dB as it is meant and 1.7 at twice that, in the middle of 30
 /// songs. Recipes are shared between devices, so they are not made without one.
 fn level_without_room(recipe: &Recipe) -> f32 {
-    recipe.level + 10.0 * (1.0 + 4.0 * recipe.around * recipe.around).log10()
+    recipe.level + louder_by_room(recipe) as f32
+}
+
+/// The same for its bass, of which the room would have cost that much.
+fn bass_without_room(recipe: &Recipe) -> f32 {
+    (recipe.bass - louder_by_room(recipe) as f32).max(0.0)
+}
+
+/// Decibels that a song gets louder by the room around it.
+fn louder_by_room(recipe: &Recipe) -> f64 {
+    let around = f64::from(recipe.around);
+    10.0 * (1.0 + 4.0 * around * around).log10()
 }
 
 /// What `written_eq` plays of a recipe.
@@ -498,6 +509,7 @@ fn equalized(recipe: Recipe) -> Recipe {
         bands: recipe.bands,
         preamp: recipe.preamp,
         hp_tone: recipe.hp_tone,
+        bass: bass_without_room(&recipe),
         level: level_without_room(&recipe),
         bare_level: recipe.bare_level,
         mix: recipe.mix,
@@ -560,6 +572,11 @@ fn written_eq(recipe: Recipe) -> String {
                 Shape::High => parts.push(format!("highshelf=f={f:.1}:t=q:w={q:.3}:g={db:.2}")),
                 Shape::Peak => parts.push(format!("equalizer=f={f:.1}:t=q:w={q:.3}:g={db:.2}")),
             }
+        }
+        let db = f64::from(bass_without_room(&recipe) * recipe.mix);
+        if db > 0.05 {
+            let [f, q] = BASS_SHELF;
+            parts.push(format!("lowshelf=f={f:.1}:t=q:w={q:.3}:g={db:.2}"));
         }
     }
     parts.push("alimiter=limit=0.966:attack=5:release=50:level=disabled".to_string());

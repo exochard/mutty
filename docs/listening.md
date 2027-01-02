@@ -92,7 +92,7 @@ At 85% strength and 48 kHz, RMS error fell from 0.190 to 0.024 dB. The largest e
 
 ### Attacks and loudness
 
-A peak near the ceiling now leaves less room for extra strike. The room returns as the peak decays. Output trim follows both stages, so gain chosen for a headphone profile cannot change what the strike and unmasking detectors hear.
+A peak near the ceiling now leaves less room for extra strike. The room returns as the peak decays. Output trim follows both stages, so gain chosen for a headphone profile cannot change what the strike detector hears.
 
 With CMF, the attack residual on Time Limit fell from −37.50 to −45.22 dB and on Playing God from −45.02 to −49.55 dB. Enter Sandman moved from −43.30 to −43.25 dB. Across the eight full songs the largest loudness loss against the decoder fell from 2.23 to 1.04 LU with CMF, and from 1.41 to 0.57 LU with tuning alone.
 
@@ -109,3 +109,18 @@ The minimum of the three right-hand sides satisfies all three. Any larger gain v
 ### Cost
 
 On the same desktop, median recipe time across the eight already decoded songs fell from 637 to 480 ms without CMF and from 741 to 607 ms with it. The playback probe included loudness metering and passage capture. Its median cost per stereo frame fell from 65.0 to 60.5 ns without CMF and from 84.5 to 80.1 ns with it. These are separate runs from the single-song timing above.
+
+## Bass behind a headphone profile
+
+2 January 2027. Thirty songs, a minute of each, tuned against the decoded source at equal loudness, in decibels. Each figure is the median.
+
+| | 60–120 Hz | 120–300 Hz | 3–8 kHz |
+| --- | --- | --- | --- |
+| CMF Buds Pro 2, before | −1.1 | −2.5 | +2.6 |
+| CMF Buds Pro 2, now | +0.1 | −1.7 | +1.9 |
+| No profile, before | +0.3 | −0.4 | +0.9 |
+| No profile, now | +0.3 | −0.3 | +0.7 |
+
+A profile for bass-heavy earbuds takes bass out, and matching the loudness afterwards raised everything else. The room took a little more in the same way. Each song now gets a shelf below 180 Hz behind the headphone filters, as large as it takes to leave 25–140 Hz where the song had it. Bass turned down in the settings stays down.
+
+Two stages are gone: one that thinned the low mids while they covered other parts, and one that raised quiet passages. What they changed lay 35 dB below the music in the median song.

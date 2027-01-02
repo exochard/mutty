@@ -651,7 +651,7 @@ replaygain = "no"
 output = ""
 
 # mutty's own sound. It hears each song in the background and gives back what
-# that is short of: bass or treble, the edge of drums, quiet detail, width. Quiet
+# that is short of: bass or treble, the edge of drums, width. Quiet
 # songs come up to the loudness of streaming, louder ones stay as they are. `S`
 # switches it on and off, and `c` plays the song as it is, equally loud, to
 # compare. While it is on, replaygain rests.
@@ -665,7 +665,8 @@ treble = 0
 # The room around a song, which puts it outside the head on earphones. Percent, up
 # to 200, 0 for none.
 room = 100
-# Headphone correction: empty for none, a built-in name (cmf-buds-pro-2), or
+# Headphone correction, which never leaves a song with less bass than it has:
+# empty for none, a built-in name (cmf-buds-pro-2), or
 # the path to an AutoEq ParametricEQ.txt or GraphicEQ.txt file.
 headphones = ""
 # Percent of the headphone curve to apply, up to 100.

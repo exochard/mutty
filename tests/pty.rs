@@ -1230,10 +1230,11 @@ fn headphones_carry_over_to_the_next_song_and_survive_reload() {
         0,
     );
     sound.until("bass", &|d| d > 5.);
-    fs::write(t.home.join("phones.txt"), "GraphicEQ: 20 -15; 150 -15; 500 0; 10000 0").unwrap();
+    fs::write(t.home.join("phones.txt"), "GraphicEQ: 20 0; 500 0; 1000 -12; 20000 -12").unwrap();
     t.keys(":headphones phones.txt\r");
     t.see("Headphones: phones.txt");
-    sound.until("profile", &|d| d < 0.);
+    // Bass that a profile takes is given back, so this one takes from the rest.
+    sound.until("profile", &|d| d > 15.);
     let path = t.home.join("config/mutty/config.toml");
     let text = fs::read_to_string(&path).unwrap();
     fs::write(t.home.join("next"), format!("{text}\n# reload")).unwrap();
@@ -1242,7 +1243,7 @@ fn headphones_carry_over_to_the_next_song_and_survive_reload() {
     assert!(t.see("2/2").contains("phones"));
     sound.goes_on();
     // It begins as it is, until it has been measured for these headphones.
-    sound.until("profile in the next song", &|d| d < 0.);
+    sound.until("profile in the next song", &|d| d > 15.);
 }
 
 #[test]

@@ -91,19 +91,23 @@ pub struct Loudness {
 impl Loudness {
     pub fn new() -> Self {
         Loudness {
-            // The two filters of BS.1770-4, given for 48 kHz.
-            filters: [
-                Filter::new(
-                    [1.53512485958697, -2.69169618940638, 1.19839281085285],
-                    [1.0, -1.69065929318241, 0.73248077421585],
-                ),
-                Filter::new([1.0, -2.0, 1.0], [1.0, -1.99004745483398, 0.99007225036621]),
-            ],
+            filters: Self::weights(),
             memories: Default::default(),
             sum: 0.0,
             count: 0,
             tenths: Vec::new(),
         }
+    }
+
+    /// The two filters of BS.1770-4, given for 48 kHz.
+    fn weights() -> [Filter; 2] {
+        [
+            Filter::new(
+                [1.53512485958697, -2.69169618940638, 1.19839281085285],
+                [1.0, -1.69065929318241, 0.73248077421585],
+            ),
+            Filter::new([1.0, -2.0, 1.0], [1.0, -1.99004745483398, 0.99007225036621]),
+        ]
     }
 
     pub fn hear(&mut self, sound: Pair) {
@@ -237,6 +241,12 @@ impl Parts {
 fn power(part: &[[f32; 2]]) -> f64 {
     part.iter().flatten().map(|v| f64::from(*v).powi(2)).sum()
 }
+
+/// What counts as the bass of a song, in Hertz.
+const BASS: [f64; 2] = [25.0, 140.0];
+/// The most that is given back of it, in decibels: more than any headphone curve
+/// takes.
+const BASS_MOST: f64 = 30.0;
 
 /// Hears a song once and keeps what a recipe is made from.
 pub struct Measure {
@@ -419,8 +429,6 @@ impl Measure {
         // masters combine gentle strike with peak-safe sustain breathing (`contrast`).
         let strike = 0.65 * space * strength;
         let contrast = (1.0 - space * 0.75) * 0.90 * like * strength;
-        let unmask = 0.75 * like * strength;
-        let detail = 0.22 * strength;
 
         let mut recipe = Recipe::PLAIN;
         if let Some(hp) = &taste.headphones {
@@ -435,17 +443,78 @@ impl Measure {
             }
             recipe.preamp = hp.preamp * strength as f32;
         }
+        let tone = fit(&self.curve(taste)).map(|gain| gain as f32);
+        recipe.around = (AROUND * taste.room) as f32;
+        // What the listener asked for on top is theirs, also where it is less.
+        let own = Taste {
+            bass: 0.0,
+            treble: 0.0,
+            ..taste.clone()
+        };
+        let needed = match (taste.bass, taste.treble) {
+            (0.0, 0.0) => tone,
+            _ => fit(&self.curve(&own)).map(|gain| gain as f32),
+        };
+        recipe.bass = self.missing_bass(&Recipe { tone: needed, ..recipe });
         Recipe {
-            tone: fit(&self.curve(taste)).map(|gain| gain as f32),
+            tone,
             strike: strike as f32,
             contrast: contrast as f32,
-            unmask: unmask as f32,
-            detail: detail as f32,
             room: (room * strength) as f32,
             stage: stage as f32,
-            around: (AROUND * taste.room) as f32,
             ..recipe
         }
+    }
+
+    /// Decibels of bass that a recipe leaves the song short of, once it is as loud
+    /// as before: a headphone curve takes some, and so does a room, which is loud
+    /// above the bass only. A tuned song never has less bass than the song itself.
+    fn missing_bass(&self, recipe: &Recipe) -> f32 {
+        let hertz = |bin: usize| bin as f64 * RATE as f64 / WINDOW as f64;
+        let weights = Loudness::weights();
+        // The power of every bin in the song and behind the curves, and how much it
+        // counts for the loudness.
+        let bins: Vec<(f64, [f64; 2], f64)> = (bin_index(20.0)..bin_index(20_000.0))
+            .map(|bin| {
+                let (at, [left, right, ..]) = (hertz(bin), self.powers[bin]);
+                let weight: f64 = weights.iter().map(|filter| filter.gain(RATE as f64, at)).sum();
+                let before = left + right;
+                let given = super::tone_at(recipe, at);
+                (
+                    at,
+                    [before, before * 10f64.powf(given / 10.0)],
+                    10f64.powf(weight / 10.0),
+                )
+            })
+            .collect();
+        let room = super::louder_by_room(recipe);
+        let short = |bass: f64| {
+            let shelf = Filter::bass(RATE as f64, bass);
+            let (mut low, mut loud) = ([1e-20; 2], [1e-20; 2]);
+            for (at, [before, after], weight) in &bins {
+                let after = after * 10f64.powf(shelf.gain(RATE as f64, *at) / 10.0);
+                for (side, power) in [*before, after].into_iter().enumerate() {
+                    loud[side] += power * weight;
+                    if (BASS[0]..BASS[1]).contains(at) {
+                        low[side] += power;
+                    }
+                }
+            }
+            room + decibels(loud[1] / loud[0]) - decibels(low[1] / low[0])
+        };
+        // More of the shelf always leaves less short, so halving finds the least.
+        let (mut least, mut most) = (0.0, BASS_MOST);
+        if short(0.0) <= 0.0 {
+            return 0.0;
+        }
+        while most - least > 0.05 {
+            let middle = (least + most) / 2.0;
+            match short(middle) > 0.0 {
+                true => least = middle,
+                false => most = middle,
+            }
+        }
+        most as f32
     }
 
     /// The recipe with levels at which the treated song and the raw song are
@@ -1118,6 +1187,66 @@ mod tests {
     }
 
     #[test]
+    fn a_headphone_curve_takes_no_bass_from_a_song() {
+        let bass = |x: f64| Filter::low_pass(RATE as f64, x, std::f64::consts::FRAC_1_SQRT_2);
+        let mut measure = Measure::new();
+        // Bass, a tune and some treble, in balance.
+        let even_song = |t: f64| {
+            let wave: f64 = [
+                (60.0, 0.3),
+                (100.0, 0.2),
+                (220.0, 0.12),
+                (700.0, 0.1),
+                (3000.0, 0.05),
+                (9000.0, 0.02),
+            ]
+            .iter()
+            .map(|(at, size)| (at * t).sin() * size)
+            .sum();
+            [wave; 2]
+        };
+        sound(12, even_song).for_each(|pair| measure.hear(pair));
+        let taste = Taste {
+            headphones: Some(Arc::new(Headphones::load("cmf-buds-pro-2").unwrap())),
+            headphones_strength: 1.0,
+            ..even()
+        };
+        let low = |recipe: Recipe| {
+            let mut chain = Chain::new(RATE as f64, recipe);
+            let (filter, mut a, mut b) = (bass(140.0), Memory::default(), Memory::default());
+            let heard = sound(12, even_song).map(|pair| b.pass(&filter, a.pass(&filter, chain.pass(pair)))[0].powi(2));
+            decibels(heard.sum())
+        };
+        let recipe = measure.recipe(&taste);
+        assert!(recipe.bass > 0.5, "{}", recipe.bass);
+        let more = low(recipe) - low(Recipe { mix: 0.0, ..recipe });
+        assert!((-0.2..1.5).contains(&more), "{more}");
+        // Nor does one that takes nearly all of it.
+        let harsh = Headphones::parse(
+            "GraphicEQ: 20 -14; 200 -14; 400 0; 10000 0",
+            std::path::Path::new("GraphicEQ.txt"),
+        );
+        let recipe_of = |taste: &Taste| measure.recipe(taste);
+        let steep = recipe_of(&Taste {
+            headphones: Some(Arc::new(harsh.unwrap())),
+            ..taste.clone()
+        });
+        let more = low(steep) - low(Recipe { mix: 0.0, ..steep });
+        assert!(steep.bass > 6.0 && more > -0.5, "{} {more}", steep.bass);
+        // Less of it by one's own choice stays less.
+        let less = measure.recipe(&Taste { bass: -4.0, ..taste });
+        assert_eq!(less.bass, recipe.bass);
+        assert!(low(less) < low(recipe) - 1.0);
+        // Nothing is given back where nothing was taken.
+        let plain = Taste {
+            strength: 0.0,
+            room: 0.0,
+            ..even()
+        };
+        assert_eq!(measure.recipe(&plain).bass, 0.0);
+    }
+
+    #[test]
     fn stage_1_and_stage_2_curves_remain_independent() {
         let mut measure = Measure::new();
         sound(8, song).for_each(|pair| measure.hear(pair));
@@ -1129,7 +1258,6 @@ mod tests {
         assert_eq!(no_hp.tone, with_hp.tone);
         assert_eq!(no_hp.stage, with_hp.stage);
         assert_eq!(no_hp.strike, with_hp.strike);
-        assert_eq!(no_hp.unmask, with_hp.unmask);
         assert_ne!(with_hp.hp_tone, [0.0; CENTRES.len()]);
         assert_eq!(no_hp.hp_tone, [0.0; CENTRES.len()]);
     }

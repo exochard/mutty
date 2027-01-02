@@ -200,9 +200,10 @@ mod tests {
         assert!((loudness(&raw) - loudness(&low)).abs() < 0.1);
         // Without its tone nothing is left of a tuning that is an equalizer's.
         let recipe = passage.measure.recipe(&more);
-        assert!(recipe.strike + recipe.contrast + recipe.unmask + recipe.detail > 0.0);
+        assert!(recipe.strike + recipe.contrast > 0.0);
         let bare = |recipe| Recipe {
             tone: Recipe::PLAIN.tone,
+            bass: 0.0,
             level: 0.0,
             bare_level: 0.0,
             ..recipe
