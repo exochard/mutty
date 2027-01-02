@@ -3811,14 +3811,19 @@ fn editing_a_playlist_preserves_hidden_rows_and_undo_restores_the_bytes() {
     t.keys(":pl Night Set\r");
     t.see("4 songs");
     fs::write(&file, "external.mp3\n").unwrap();
-    t.keys(":unlist\r");
+    // Undo and an open question go by what was there when they came up. The list
+    // itself is read again after every change, so it can know the new text.
+    t.keys("u");
     t.see("playlist changed");
     assert_eq!(fs::read_to_string(&file).unwrap(), "external.mp3\n");
+    t.keys(":pl Set\r");
+    t.see("Playlist: ");
     t.keys(":trash-playlist\r");
     t.see("Move to the trash");
+    fs::write(&file, "another.mp3\n").unwrap();
     t.keys("\r");
     t.see("playlist changed");
-    assert_eq!(fs::read_to_string(&file).unwrap(), "external.mp3\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "another.mp3\n");
 }
 
 #[test]
