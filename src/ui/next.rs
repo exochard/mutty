@@ -1,5 +1,6 @@
 //! What comes next, in the order it will be heard: what was added and every
 //! record beside its sleeve, and the rest of the record that plays song by song.
+//! Where two sleeves have no room below each other, everything takes one row.
 
 use ratatui::layout::Rect;
 use ratatui::text::Span;
@@ -38,7 +39,9 @@ struct Places {
 }
 
 impl Places {
-    fn of(parts: &[Coming], song_step: u16) -> Self {
+    /// `whole` is how many rows a record takes, or a song that was added.
+    fn of(parts: &[Coming], song_step: u16, whole: u16) -> Self {
+        let has_sleeves = whole == RECORD;
         let mut places = Places {
             parts: Vec::with_capacity(parts.len()),
             rest: None,
@@ -50,17 +53,17 @@ impl Places {
                 && let Some(rest) = places.rest
             {
                 // Beside its sleeve there are at least as many rows as that is high.
-                places.rows = places.rows.max(rest + i32::from(RECORD));
+                places.rows = places.rows.max(rest + i32::from(whole));
             }
-            places.rows += i32::from(i > 0 && (is_whole(part) || begins));
+            places.rows += i32::from(has_sleeves && i > 0 && (is_whole(part) || begins));
             if begins {
                 places.rest = Some(places.rows);
             }
             places.parts.push(places.rows);
-            places.rows += i32::from(if is_whole(part) { RECORD } else { song_step });
+            places.rows += i32::from(if is_whole(part) { whole } else { song_step });
         }
         if let Some(rest) = places.rest {
-            places.rows = places.rows.max(rest + i32::from(RECORD));
+            places.rows = places.rows.max(rest + i32::from(whole));
         }
         places
     }
@@ -80,7 +83,7 @@ pub fn rows(queue: &Queue, touch: bool) -> u16 {
         // What is said instead, with a free row above and below.
         return 3;
     }
-    let rows = i32::from(HEAD) + Places::of(queue.coming(), song_step(touch)).rows;
+    let rows = i32::from(HEAD) + Places::of(queue.coming(), song_step(touch), RECORD).rows;
     rows.try_into().unwrap_or(u16::MAX)
 }
 
@@ -113,7 +116,6 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i3
     let ground = Cells::of(area);
     let at = ground.within(PAD, PAD);
     let y = i32::from(area.y);
-    let names = c.sleeve_width(RECORD) + GAP;
     let Some(last) = parts.len().checked_sub(1) else {
         let label = if app.queue.current().is_some() {
             "Nothing queued next"
@@ -132,7 +134,12 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i3
         .unwrap_or(0);
     let touch = app.settings.touch.is_on();
     let song_step = song_step(touch);
-    let places = Places::of(parts, song_step);
+    let mut places = Places::of(parts, song_step, RECORD);
+    let is_low = !touch && area.height < HEAD + 2 * RECORD + 1 && places.rows > i32::from(area.height);
+    let whole = if is_low { 1 } else { RECORD };
+    if is_low {
+        places = Places::of(parts, song_step, whole);
+    }
     // A short queue needs the free row above it for itself.
     let head = (i32::from(area.height) - places.rows.min(i32::from(RECORD))).clamp(0, i32::from(HEAD));
     let first = y + head;
@@ -145,7 +152,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i3
     let top = if free {
         scroll.clamp(0, max_top)
     } else {
-        let bottom = places.parts[here] + i32::from(if is_whole(&parts[here]) { RECORD } else { song_step });
+        let bottom = places.parts[here] + i32::from(if is_whole(&parts[here]) { whole } else { song_step });
         // With room for no more than a part of its row, that begins with its name.
         (bottom + 1 - room)
             .min(places.rows - room)
@@ -157,7 +164,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i3
         height: room as u16,
         ..area
     };
-    let indent = names;
+    let indent = if is_low { 0 } else { c.sleeve_width(RECORD) + GAP };
     let right_pad = if touch && at.width > indent + TIME + 4 { 3 } else { 0 };
     let entry_at = at.within(0, right_pad);
     // A name comes before the time.
@@ -169,7 +176,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i3
     let names = entry_at.within(indent, time);
     let plays_on = parts.iter().find(|part| !is_whole(part));
     let song = plays_on.and_then(|part| app.queue.song(part.songs.start));
-    if let (Some(song), Some(rest)) = (song, places.rest) {
+    if let (Some(song), Some(rest), false) = (song, places.rest, is_low) {
         c.sleeve(song, at.x, first + rest - top, RECORD, false);
     }
     let marks = Marks::of(app);
@@ -181,11 +188,15 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i3
         if y >= c.clip.bottom().into() {
             break;
         }
-        let height = if is_whole(part) { RECORD } else { song_step };
-        let fill_height = if is_whole(part) { RECORD } else { 1 };
+        let height = if is_whole(part) { whole } else { song_step };
+        let fill_height = if is_whole(part) { whole } else { 1 };
         // Half a record would be a name without its artist. Only its sleeve is cut.
         let is_here = focused && i == here;
-        let least = i32::from(if is_whole(part) { TEXT.min(c.clip.height) } else { 1 });
+        let least = i32::from(if is_whole(part) {
+            TEXT.min(whole).min(c.clip.height)
+        } else {
+            1
+        });
         if !is_here && !free && (y + least > c.clip.bottom().into() || y < c.clip.y.into()) {
             continue;
         }
@@ -206,6 +217,7 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect, scroll: i3
             which: added,
             marks: &marks,
             is_here,
+            is_low,
         };
         entry.draw(c, entry_at, names, y);
         if let Some(id) = app.queue.id(part.songs.start) {
@@ -228,6 +240,8 @@ struct Entry<'a> {
     which: Option<usize>,
     marks: &'a Marks<'a>,
     is_here: bool,
+    /// Without a sleeve, all of it in one row.
+    is_low: bool,
 }
 
 impl Entry<'_> {
@@ -245,7 +259,9 @@ impl Entry<'_> {
         let sign = self.which.map(|which| format!("{}  ", which_added(which)));
         let sign = sign.as_deref().unwrap_or_default();
         if is_whole(part) {
-            c.sleeve(song, at.x, y, RECORD, false);
+            if !self.is_low {
+                c.sleeve(song, at.x, y, RECORD, false);
+            }
             // One song of a record is told by its name.
             let (told, below) = match part.songs.len() {
                 1 => (song.title.as_str(), joined(&[&song.artist, &song.album])),
@@ -255,8 +271,17 @@ impl Entry<'_> {
                 }
             };
             c.text(names, y, sign, name);
-            c.text(names.within(width(sign) as u16, 0), y, told, bold(name));
-            c.text(names, y + 1, &below, quiet);
+            let after = names.within(width(sign) as u16, 0);
+            c.text(after, y, told, bold(name));
+            if self.is_low {
+                let rest = after.within(width(told) as u16 + GAP, 0);
+                // A few letters of it would tell nothing.
+                if usize::from(rest.width) >= width(&below).min(NAME.into()) {
+                    c.text(rest, y, &below, quiet);
+                }
+            } else {
+                c.text(names, y + 1, &below, quiet);
+            }
         } else {
             c.text(names, y, &song.title, name);
         }
@@ -284,15 +309,16 @@ mod tests {
     fn records_stand_apart_from_the_songs_before_them() {
         // `a` is a song that was added, `A` a record, `s` a song that is left of
         // the record that plays, `R` a record of the list.
-        let of = |kinds: &str| {
+        let of_rows = |kinds: &str, whole: u16| {
             let part = |(i, kind): (usize, char)| Coming {
                 songs: i..i + 1,
                 is_added: kind.eq_ignore_ascii_case(&'a'),
                 is_record: kind.is_uppercase(),
             };
-            let places = Places::of(&kinds.chars().enumerate().map(part).collect::<Vec<_>>(), 1);
+            let places = Places::of(&kinds.chars().enumerate().map(part).collect::<Vec<_>>(), 1, whole);
             (places.rest, places.parts, places.rows)
         };
+        let of = |kinds: &str| of_rows(kinds, RECORD);
         assert_eq!(of("sssRR"), (Some(0), vec![0, 1, 2, 4, 8], 11));
         // A single song still has a whole sleeve beside it.
         assert_eq!(of("sR"), (Some(0), vec![0, 4], 7));
@@ -300,5 +326,7 @@ mod tests {
         assert_eq!(of("aaAass"), (Some(16), vec![0, 4, 8, 12, 16, 17], 19));
         assert_eq!(of("aR"), (None, vec![0, 4], 7));
         assert_eq!(of(""), (None, vec![], 0));
+        // Without sleeves nothing stands apart.
+        assert_eq!(of_rows("aasR", 1), (Some(2), vec![0, 1, 2, 3], 4));
     }
 }

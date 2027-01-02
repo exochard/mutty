@@ -2298,10 +2298,8 @@ fn narrow_panes_still_show_their_commands() {
     t.see("Queue ·");
     t.see("save the queue as a new playlist");
     t.keys("move down\r");
-    // There is room for one song, and the cursor is on it.
-    t.until("queue reordered", |screen| {
-        next(screen).first().is_some_and(|s| s.starts_with("+2 Harbour"))
-    });
+    // Without room for two sleeves each song has one row.
+    t.see("+2  Harbour  Mina · Tides");
 }
 
 #[test]

@@ -64,7 +64,10 @@ pub fn bearings(text: &str, size: u16) -> [u16; 2] {
             .map_or(0, |rows| rows.iter().fold(0, |all, row| all | row))
     };
     let (first, last) = (rows(text.chars().next()), rows(text.chars().last()));
-    [first.leading_zeros() % 8, last.trailing_zeros() % 8].map(|dots| dots as u16 / across(size))
+    // The smallest letters are less than eight dots wide.
+    let beyond = 8 - (size * across(size)).min(8);
+    let [before, after] = [first.leading_zeros() % 8, last.trailing_zeros() % 8].map(|dots| dots as u16);
+    [before, after.saturating_sub(beyond)].map(|dots| dots / across(size))
 }
 
 /// The dots of a letter that lie side by side in a cell. In the largest size
@@ -145,5 +148,13 @@ mod tests {
         // The free room of an L is at its right.
         let [before, after] = bearings("L", 8);
         assert!(before + after < 8 && after > 0);
+        // No letter is moved over the edge by more than it leaves free.
+        for size in [SMALL, 4, 8] {
+            for of in "0123456789:".chars() {
+                let (one, free) = (letter(of, size).unwrap(), bearings(&of.to_string(), size)[1]);
+                let is_free = |x| (0..size).all(|y| dots(&one, size, x, y) == 0);
+                assert!((size - free..size).all(is_free), "{of} in {size}");
+            }
+        }
     }
 }
