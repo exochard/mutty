@@ -253,7 +253,7 @@ impl Canvas<'_, '_> {
         for letter in text.chars() {
             let place = Cells { x, width: size };
             x += size;
-            let Some(letter) = letters::letter(letter) else {
+            let Some(letter) = letters::letter(letter, size) else {
                 continue;
             };
             for seen in self.seen(place, y, size).positions() {

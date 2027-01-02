@@ -514,7 +514,7 @@ draw = """
 # title: the heading. places: the one above the places in the index.
 # text: *bold*, ~quiet~, ^accent^. A line that starts with "8x " or "4x " has
 #   letters of so many rows, drawn with dots, or smaller ones where they do not
-#   fit. What follows a | goes to the right, in a size of its own if it has one.
+#   fit. "3x " has them for a clock only. What follows a | goes to the right, in a size of its own if it has one.
 #   Text between two fields shows while both have something to tell. The wave has
 #   one line, of plain letters.
 #   Fields: title artist album year format state elapsed length left volume
@@ -522,7 +522,7 @@ draw = """
 # columns: no mark title artist album year date genre format kbps khz size time
 #   file, with a size as in a view. mark shows what plays, what was added to the
 #   queue and what is marked. While a title has too little room, those that
-#   matter least step aside. In the queue they are for the songs that were added.
+#   matter least step aside.
 # found: the same for what a search finds.
 # sleeve: rows of a sleeve. sleeve_short: the same for a record whose songs all
 #   fit beside one of that size. name: rows of the letters of a record's name, 1, 4
@@ -534,25 +534,25 @@ draw = """
 text = "4x *{title}*"
 
 [pane.title-clock]
-text = "| 4x ~{elapsed}~"
+text = "| 3x ~{elapsed}~"
 
 [pane.title-small]
-text = "4x *{title}* | 4x ~{elapsed}~"
+text = "4x *{title}* | 3x ~{elapsed}~"
 
 [pane.title-moment]
-text = "4x ~{elapsed}~ | ~{length}~"
+text = "3x ~{elapsed}~ | 1x ~{shuffle}  {repeat}~  *{state}*"
 
 [pane.title-by]
-text = "^{favorite}^  *^{artist}^*  {year}  {album}"
+text = "^{favorite}^  *^{artist}^* · {album} · {year}"
 
 [pane.title-state]
 text = "| ~{shuffle}  {repeat}~  *{state}*"
 
 [pane.title-info]
-text = "^{favorite}^  *^{artist}^*  {year}  {album} | ~{format}  {volume}  {shuffle}  {repeat}~  *{state}*  ~{length}~"
+text = "^{favorite}^  *^{artist}^* · {album} · {year} | ~{format}  {volume}  {shuffle}  {repeat}~  *{state}*  ~{length}~"
 
 [pane.title-by-small]
-text = "^{favorite}^  *^{artist}^*  {year}  {album} | ~{shuffle}  {repeat}~  *{state}*  ~{length}~"
+text = "^{favorite}^  *^{artist}^* · {album} · {year} | ~{shuffle}  {repeat}~  *{state}*  ~{length}~"
 
 [pane.title-phone]
 text = "*{title}* | ~{elapsed}~"
@@ -612,7 +612,6 @@ title = "Tuning"
 
 [pane.queue]
 title = "Next"
-columns = "title:3fr artist:2fr"
 
 # ── Colours ────────────────────────────────────────────────────────────────
 # Written over the theme, for example accent = "#ff8800". A colour is #rrggbb, a
@@ -637,6 +636,7 @@ playing = "▶"
 paused = "⏸"
 marked = "●"
 favorite = "♥"
+instrumental = "♪♪♪"
 record = "■"
 line = "━"
 shuffle = "shuffle"

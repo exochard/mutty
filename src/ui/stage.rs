@@ -85,7 +85,12 @@ fn slot(app: &App, slot: Slot) -> String {
         Slot::Year => song.and_then(|s| s.year()).map(|y| y.to_string()),
         // As mpv decodes it, which a file's name does not always tell.
         Slot::Format if p.is_playing() && p.sample_rate > 0.0 => {
-            let codec = p.codec.split('_').next().unwrap_or_default().to_uppercase();
+            let codec = p.codec.split('_').next().unwrap_or_default();
+            // Written as it is everywhere else, where that is the same.
+            let codec = match song {
+                Some(song) if song.format.eq_ignore_ascii_case(codec) => song.format.clone(),
+                _ => codec.to_uppercase(),
+            };
             Some(format!("{codec} {} kHz", p.sample_rate / 1000.0))
         }
         Slot::Format => song.map(|s| s.format.clone()),
@@ -417,7 +422,10 @@ pub fn next_change(app: &App) -> Option<Duration> {
     if app.phone.is_live() {
         return Some(Duration::from_millis(50));
     }
-    let bars = app.placed.area(Pane::Wave)?.width;
+    // The cells that were drawn, and no others: with a step of another length the
+    // mark would move now too early and now too late.
+    let drawn = app.hits.iter().find(|(_, hit)| matches!(hit, Hit::Timeline));
+    let bars = drawn.map(|(area, _)| *area).or(app.placed.area(Pane::Wave))?.width;
     let growing = app.analysis.as_ref().is_some_and(|a| !a.is_done());
     let step = app.length() / f64::from(bars.max(1));
     let moving = (app.playback.is_running() && step > 0.0).then(|| {

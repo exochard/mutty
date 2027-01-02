@@ -145,6 +145,8 @@ pub struct Symbols {
     /// Beside a song that is marked.
     pub marked: String,
     pub favorite: String,
+    /// In place of the lyrics of a song without words.
+    pub instrumental: String,
     /// Before the name of a record, in its colour.
     #[serde(deserialize_with = "letter")]
     pub record: char,
@@ -471,8 +473,8 @@ fn columns(text: &str) -> Result<Columns> {
     text.split_whitespace().map(column).collect()
 }
 
-/// The rows that letters can have.
-const SIZES: [u16; 3] = [1, 4, 8];
+/// The rows that letters can have. Of three rows there are only digits.
+const SIZES: [u16; 4] = [1, 3, 4, 8];
 
 /// `4x {title}` is four times as large.
 fn text_line(line: &str) -> Result<TextLine> {
@@ -485,7 +487,10 @@ fn text_line(line: &str) -> Result<TextLine> {
     // Without a size of its own the right side goes with the left one.
     let (own, right) = sized(right).unwrap_or((size, right.to_string()));
     for size in [size, own] {
-        ensure!(SIZES.contains(&size), "text can be 1x, 4x or 8x as large, not {size}x");
+        ensure!(
+            SIZES.contains(&size),
+            "text can be 1x, 3x, 4x or 8x as large, not {size}x"
+        );
     }
     Ok(TextLine {
         text: Template::parse(&format!("{left}|{right}"))?,
@@ -510,6 +515,8 @@ fn takes(pane: Pane) -> &'static [&'static str] {
         Pane::Lyrics | Pane::Tuning => &["title"],
         Pane::Index => &["title", "places"],
         Pane::Records => &["columns", "found", "sleeve", "sleeve_short", "name", "title"],
+        // The queue had columns up to 0.1.3. A file that still has them goes on
+        // working, and they do nothing.
         Pane::Queue => &["title", "columns"],
         Pane::About => &["title", "facts"],
         Pane::Tabs | Pane::Nav | Pane::Controls | Pane::Cover | Pane::Line => &[],
@@ -523,7 +530,7 @@ fn pane_style(file: &PaneFile) -> Result<PaneStyle> {
         Some(OneOrMore::More(lines)) => lines,
     };
     let name = file.name.unwrap_or(1);
-    ensure!(SIZES.contains(&name), "name can be 1, 4 or 8, not {name}");
+    ensure!(name != 3 && SIZES.contains(&name), "name can be 1, 4 or 8, not {name}");
     Ok(PaneStyle {
         title: file.title.clone().unwrap_or_default(),
         places: file.places.clone().unwrap_or_default(),
@@ -1006,6 +1013,7 @@ mod tests {
         assert!(error("[colors]\naccent = \"#12\"").contains("colors.accent: \"#12\" is not a colour"));
         assert!(error("[keys]\n\"shift-1\" = \"pause\"").contains("\"shift-1\" is not a key"));
         assert!(error("[symbols]\nline = \"12\"").contains("is not one character"));
+        assert!(parse("test", "[pane.queue]\ncolumns = \"title:3fr artist:2fr\"", None).is_ok());
         assert!(error("[pane.records]\ncolumns = \"mood:3\"").contains("pane.records: \"mood\" is not a column"));
         assert!(error("[pane.records]\ncolour = 1").contains("pane.records has no \"colour\"; it has columns, found"));
         assert!(
@@ -1013,7 +1021,7 @@ mod tests {
         );
         assert!(error("[pane.recrods]\nname = 2").contains("pane.recrods: there is no such pane"));
         assert!(error("[pane.records-smal]\nname = 4").contains("pane.records-smal is not part of any view"));
-        assert!(error("[pane.title]\ntext = \"3x {title}\"").contains("pane.title: text can be 1x, 4x or 8x"));
+        assert!(error("[pane.title]\ntext = \"5x {title}\"").contains("pane.title: text can be 1x, 3x, 4x or 8x"));
         assert!(error("[pane.wave]\ntext = \"4x {state}\"").contains("pane.wave: the wave has one line"));
         assert!(error("[pane.records]\nname = 3").contains("pane.records: name can be 1, 4 or 8, not 3"));
         assert!(error("[colors]\nbackground = \"blue\"").contains("colors.background: \"blue\" is not #rrggbb"));

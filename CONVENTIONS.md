@@ -12,6 +12,16 @@ These apply to every change in this repository.
 - A new look or key belongs in `default.toml`. A new ability is a command first, and a key then runs it.
 - Before adding a dependency, say what it does here and what the tree already has. Remove what a change leaves unused in the same change.
 
+## Screen
+
+- A song leads with its title. Who made it and the record follow on one line: `Artist · Album`. A record leads with its name, and its songs are counted in the same place. Lists ordered by artist, as the index, are the exception.
+- Facts of one line are joined by ` · `, and a fact that is not known leaves no gap.
+- Say a thing once. A name, a length or a cover that stands beside the same one goes, and so does a mark for which the words are already there.
+- What is drawn tells something about the music. A line or a bar that looks the same for every song is ornament.
+- A part keeps its size. What is longer scrolls inside it and tells where one is, as `31 / 92 songs` does.
+- What moves has one beat, worked out from the cells it was drawn in.
+- A sign can stand for a word where it cannot be misread. It is set in `[symbols]`.
+
 ## Failure
 
 - Files, tags, settings and terminals are outside input. Handle what they get wrong without a panic, and name the file or the line in the message.

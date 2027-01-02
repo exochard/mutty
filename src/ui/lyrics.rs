@@ -28,25 +28,25 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
     let song = app.subject().filter(|_| !app.phone.is_live());
     let state = song.and_then(|s| app.lyrics_for(s));
     let badge = match state {
-        Some(State::Loading) => "fetching…",
-        Some(State::Ready { data, local: true, .. }) => match data {
-            Lyrics::Synced(_) => "local · synced",
-            Lyrics::Plain(_) => "local",
-            _ => data.kind(),
+        // Where there are no lines, what stands in their place says why.
+        Some(State::Ready { data, local, .. }) => match (data, local) {
+            (Lyrics::Synced(_), true) => "local · synced",
+            (Lyrics::Plain(_), true) => "local",
+            (Lyrics::Synced(_) | Lyrics::Plain(_), false) => data.kind(),
+            (Lyrics::Instrumental | Lyrics::NotFound, _) => "",
         },
-        Some(State::Ready { data, local: false, .. }) => data.kind(),
-        Some(State::Error(_)) => "offline",
-        None => "",
+        Some(State::Loading | State::Error(_)) | None => "",
     };
     let area = c.heading(
         area,
         vec![called(c, app, Pane::Lyrics, style.title.clone())],
         vec![Span::styled(badge, c.colors.quiet)],
     );
-    let top_pad = u16::from(area.height >= 7);
+    // A free row above and below, where there is room.
+    let pad = u16::from(area.height >= 7);
     let area = Rect {
-        y: area.y + top_pad,
-        height: area.height.saturating_sub(top_pad),
+        y: area.y + pad,
+        height: area.height - 2 * pad,
         ..area
     };
     let at = Cells::of(area).within(PAD, PAD);
@@ -79,7 +79,12 @@ pub fn draw(c: &mut Canvas, app: &App, style: &PaneStyle, area: Rect) {
             data: Lyrics::Instrumental,
             ..
         }) => {
-            c.text(at, i32::from(area.y), "Instrumental", c.colors.quiet);
+            c.text(
+                at,
+                i32::from(area.y),
+                &app.settings.symbols.instrumental,
+                c.colors.quiet,
+            );
         }
         Some(State::Ready {
             data: Lyrics::NotFound, ..

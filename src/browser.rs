@@ -143,6 +143,13 @@ pub struct Scroll {
     pub top: i32,
     pub open: Option<usize>,
     pub height: u16,
+    /// The first song that shows of an open record with more than stand beside
+    /// its sleeve.
+    #[serde(skip)]
+    pub list: usize,
+    /// The record that was open before, and the same of it: it stays as it was left.
+    #[serde(skip)]
+    pub left: Option<(usize, usize)>,
     /// When set, touch scrolling moves `top` directly without cursor clamping.
     #[serde(skip)]
     pub free: bool,

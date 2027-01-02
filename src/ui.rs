@@ -251,7 +251,7 @@ fn room_to_type(area: Rect, count: &str) -> usize {
 pub fn rows(app: &App, pane: Pane, name: &str, room: u16, is_framed: bool, is_phone: bool) -> u16 {
     match pane {
         Pane::Records => records::rows(app, app.settings.pane(name), room, is_phone),
-        _ => match next::rows(&app.queue) {
+        _ => match next::rows(&app.queue, app.settings.touch.is_on()) {
             0 => 0,
             rows => rows.saturating_add(if is_framed { 0 } else { 2 }),
         },
@@ -560,6 +560,12 @@ fn tabs(c: &mut Canvas, app: &App, area: Rect) {
         c.hit(place, area.y.into(), 1, Hit::Tab(i));
         at = at.within(wide + 3, 0);
     }
+}
+
+/// Facts that belong together in one text, without those that are not known.
+fn joined(facts: &[&str]) -> String {
+    let known: Vec<&str> = facts.iter().copied().filter(|fact| !fact.is_empty()).collect();
+    known.join(" · ")
 }
 
 fn counted(count: usize, of: &str) -> String {

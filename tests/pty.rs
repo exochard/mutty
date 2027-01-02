@@ -451,7 +451,8 @@ fn songs_of_every_kind_follow_each_other() {
     t.see("Orchard");
     t.keys("g\r");
     for (_, codec, _, _) in SONGS {
-        t.see(&format!("{codec} 4"));
+        let wanted = format!("{codec} 4").to_lowercase();
+        t.until(&wanted, |text| text.to_lowercase().contains(&wanted));
     }
 }
 
@@ -1448,7 +1449,7 @@ fn a_search_narrows_as_it_is_typed() {
     };
     t.see("Orchard");
     t.keys("/ott");
-    let text = found(&t, "ott", "  2 songs");
+    let text = found(&t, "ott", "1 artist · 2 songs");
     assert!(!text.contains("Lantern") && text.contains("Fields"), "{text}");
     t.keys("o orchzzz");
     found(&t, "otto orchzzz", "  0 songs");
@@ -1475,7 +1476,7 @@ fn the_mouse_chooses_plays_and_seeks() {
     t.see("4/4");
     // The middle of the wave, which is below the title and as wide as that.
     let (end, _) = t.find("/ 1:00");
-    let (start, y) = t.find("Otto  Fields");
+    let (start, y) = t.find("Otto · Fields");
     t.click(((start + end + 6) / 2, y + 1));
     t.until("half a minute", |text| {
         text.contains("0:30 /") || text.contains("0:31 /")
@@ -1497,15 +1498,15 @@ fn a_click_beside_what_was_found_ends_the_search() {
     let mut t = Term::start("search-mouse", &[music()]);
     t.see("Orchard");
     t.keys("G\rga");
-    t.see("+1    ");
+    t.see("+1  ");
     t.keys("/orch");
     t.see("/orch");
-    let queued = t.find("+1        Harbour ");
+    let queued = t.find("+1  Harbour ");
     t.click(queued);
     t.until("the records again", |text| !text.contains("/orch"));
     // The records are shorter than what was found. One click more, long after
     // the first, plays nothing.
-    let queued = t.find("+1        Harbour ");
+    let queued = t.find("+1  Harbour ");
     std::thread::sleep(Duration::from_millis(450));
     t.click(queued);
     std::thread::sleep(Duration::from_millis(450));
@@ -1520,11 +1521,11 @@ fn a_search_keeps_the_cursor_until_it_ends() {
     let mut t = Term::start("search-cursor", &[music()]);
     t.see("Orchard");
     t.keys("G\rga");
-    t.see("+1    ");
+    t.see("+1  ");
     t.keys("/orch");
     t.see("/orch");
     // The wheel turns the list below it, and a search has only one.
-    let queued = t.find("+1        Harbour ");
+    let queued = t.find("+1  Harbour ");
     t.keys(&format!("\x1b[<65;{};{}M", queued.0 + 1, queued.1 + 1));
     t.keys("\ra");
     t.see("Orchard added, +2");
@@ -1601,14 +1602,15 @@ fn a_new_music_folder_is_read_without_a_restart() {
 
 /// What stands below "Next", without the pictures.
 fn next(text: &str) -> Vec<String> {
-    let after = text.lines().skip_while(|line| !line.contains("  Next")).skip(3);
+    let after = text.lines().skip_while(|line| !line.contains("  Next")).skip(1);
     let words = after.map(|line| {
         line.trim_start_matches([' ', '▀', '▄', '█'])
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
     });
-    words.filter(|line| !line.is_empty()).collect()
+    // Each name has who made it and the record below it.
+    words.filter(|line| !line.is_empty() && !line.contains(" · ")).collect()
 }
 
 #[test]
@@ -1629,16 +1631,16 @@ fn what_is_added_comes_next_and_can_be_taken_back() {
     // One behind the other, and one before both of them.
     t.keys("gaa");
     t.see("Lantern added, +2");
-    comes(&t, &["+1 Harbour Mina 0:01", "+2 Lantern Mina 0:01"]);
+    comes(&t, &["+1 Harbour 0:01", "+2 Lantern 0:01"]);
     t.keys("A");
     t.see("Orchard plays next");
-    let text = comes(&t, &["+1 Orchard Otto 0:01", "+2 Harbour", "+3 Lantern"]);
+    let text = comes(&t, &["+1 Orchard 0:01", "+2 Harbour", "+3 Lantern"]);
     // The record shows it too.
     assert!(text.contains(" 1    0:01    +1 Orchard"), "{text}");
     // They stay when something else is played, before the rest of that list.
     t.keys("g\r");
     t.see("1/6");
-    comes(&t, &["+1 Orchard", "+2 Lantern", "Tides", "Lantern"]);
+    comes(&t, &["+1 Orchard", "+2 Lantern", "Lantern"]);
     // In the queue a song moves instead of being there twice.
     t.keys("\x1bjja");
     comes(&t, &["+1 Orchard", "+2 Lantern"]);
@@ -1646,7 +1648,7 @@ fn what_is_added_comes_next_and_can_be_taken_back() {
     comes(&t, &["+1 Lantern", "+2 Orchard"]);
     t.keys("d");
     t.see("Orchard removed");
-    comes(&t, &["+1 Lantern", "Tides"]);
+    comes(&t, &["+1 Lantern 0:01", "Lantern 0:01"]);
     t.keys("uu");
     t.see("Undone: Orchard moved");
     comes(&t, &["+1 Orchard", "+2 Lantern"]);
@@ -1654,7 +1656,9 @@ fn what_is_added_comes_next_and_can_be_taken_back() {
     t.keys("C");
     t.see("Cleared what comes next");
     t.until("nothing", |text| {
-        next(text).iter().all(|line| line.starts_with("Cleared"))
+        next(text)
+            .iter()
+            .all(|line| line.starts_with("Cleared") || line.starts_with("Nothing queued"))
     });
     t.keys("u");
     comes(&t, &["+1 Orchard"]);
@@ -2294,9 +2298,49 @@ fn narrow_panes_still_show_their_commands() {
     t.see("Queue ·");
     t.see("save the queue as a new playlist");
     t.keys("move down\r");
+    // There is room for one song, and the cursor is on it.
     t.until("queue reordered", |screen| {
-        next(screen).first().is_some_and(|s| s.starts_with("+1 Lantern"))
+        next(screen).first().is_some_and(|s| s.starts_with("+2 Harbour"))
     });
+}
+
+#[test]
+fn the_mark_on_the_wave_moves_in_even_steps() {
+    let mut t = Term::start("even-steps", &[music()]);
+    t.see("Orchard");
+    // A minute on the cells of the wave: about two steps in three seconds.
+    t.keys("gj\r");
+    t.see("0:01 /");
+    // It is the only cell of the wave in a colour of its own.
+    let mark = || {
+        let screen = t.screen.lock().unwrap();
+        let screen = screen.screen();
+        let ink = |y: u16, x: u16| {
+            screen
+                .cell(y, x)
+                .filter(|c| "▄█".contains(c.contents()) && c.has_contents())
+        };
+        let y = (0..12).find(|y| (20..120).filter(|x| ink(*y, *x).is_some()).count() > 80)?;
+        let inks: Vec<_> = (20..120).filter_map(|x| Some((x, ink(y, x)?.fgcolor()))).collect();
+        let is_alone = |(_, color): &&(u16, _)| inks.iter().filter(|(_, other)| other == color).count() == 1;
+        inks.iter().find(is_alone).map(|(x, _)| *x)
+    };
+    let (mut last, mut steps, until) = (mark(), Vec::new(), Instant::now() + Duration::from_secs(9));
+    while Instant::now() < until {
+        let now = mark();
+        if now != last {
+            (last, _) = (now, steps.push(Instant::now()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let gaps: Vec<u128> = steps.windows(2).map(|w| (w[1] - w[0]).as_millis()).collect();
+    assert!(gaps.len() > 6, "{gaps:?}");
+    // A busy machine may hold one of them back.
+    let mut sorted = gaps.clone();
+    sorted.sort_unstable();
+    let usual = sorted[sorted.len() / 2];
+    let uneven = gaps.iter().filter(|gap| gap.abs_diff(usual) > 150).count();
+    assert!(uneven * 4 <= gaps.len(), "{gaps:?}");
 }
 
 #[test]

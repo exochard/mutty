@@ -46,7 +46,7 @@ pub fn draw_over(c: &mut Canvas, app: &App, window: Rect) -> usize {
     let title = match page.hidden() {
         0 => NAME.into(),
         hidden => format!(
-            "{NAME}  ·  {}–{} / {}",
+            "{NAME} · {}–{} / {}",
             top + 1,
             top + usize::from(page.body.height),
             hidden + usize::from(page.body.height)
