@@ -123,4 +123,4 @@ On the same desktop, median recipe time across the eight already decoded songs f
 
 A profile for bass-heavy earbuds takes bass out, and matching the loudness afterwards raised everything else. The room took a little more in the same way. Each song now gets a shelf below 180 Hz behind the headphone filters, as large as it takes to leave 25–140 Hz where the song had it. Bass turned down in the settings stays down.
 
-Two stages are gone: one that thinned the low mids while they covered other parts, and one that raised quiet passages. What they changed lay 35 dB below the music in the median song.
+Three stages are gone: one thinned the low mids while they covered other parts, one raised quiet passages, and one dipped the sound after a hit. In the median song each changed something about 35 dB below the music. The lift on drum hits, at 24 dB below, stays. Without the third stage every band in the table moved by less than 0.1 dB.

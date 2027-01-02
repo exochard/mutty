@@ -1,6 +1,6 @@
 //! What mutty does to the samples of a song:
-//! - Stage 1 (universal musical refinement): adaptive tone, transient
-//!   strike / peak-safe micro-contrast, and coloration-free ITD+ILD headphone staging with Mid/Side clarity.
+//! - Stage 1 (universal musical refinement): adaptive tone, transient strike,
+//!   and coloration-free ITD+ILD headphone staging with Mid/Side clarity.
 //! - Stage 2 (hardware calibration): optional headphone correction curve,
 //!   applied after musical dynamics so detection always hears the music itself,
 //!   and a shelf for the bass that the curve would take from the song.
@@ -38,16 +38,10 @@ const SPLITS: [f64; 2] = [140.0, 2800.0];
 /// Decibels by which two of the three have to rise at once to be a strike. The
 /// one after it counts for less, and beyond another three all of it counts.
 const STRIKE_FROM: f64 = 5.0;
-/// Lower onset threshold for peak-safe sustain breathing (`contrast`), kept
-/// above guitar-chord beating so steady chords stay untouched.
-const CONTRAST_FROM: f64 = 4.5;
 /// Milliseconds in which a strike dies away.
 const STRIKE_LASTS: f64 = 50.0;
 /// The most a strike is lifted in each of the three, in decibels.
 const STRIKE_MOST: [f64; 3] = [6.5, 5.5, 5.0];
-/// The most post-transient sustain breathing dips in each band, in decibels.
-/// Subtractive only, so it adds rhythmic separation without raising true peak.
-const CONTRAST_MOST: [f64; 3] = [1.2, 2.2, 1.8];
 
 /// The loudest a sample may be, or the wave between two samples. Most records
 /// are made to come this close to the limit, and any lower they would have to be
@@ -96,8 +90,6 @@ pub struct Recipe {
     pub hp_tone: [f32; CENTRES.len()],
     /// How much of a sudden rise is lifted on dynamic recordings.
     pub strike: f32,
-    /// Peak-safe micro-contrast (post-transient sustain breathing for dense/hot masters).
-    pub contrast: f32,
     /// Below zero, how much of the low end crosses to the other side with ITD;
     /// above, how much more the sides are given.
     pub room: f32,
@@ -127,14 +119,13 @@ const HP_TONE: usize = CENTRES.len();
 const PREAMP: usize = HP_TONE + CENTRES.len();
 const SHAPES: usize = PREAMP + 1;
 const STRIKE: usize = SHAPES + 3 * CENTRES.len();
-const CONTRAST: usize = STRIKE + 1;
-const ROOM: usize = STRIKE + 2;
-const STAGE: usize = STRIKE + 3;
-const AROUND: usize = STRIKE + 4;
-const BASS: usize = STRIKE + 5;
-const LEVEL: usize = STRIKE + 6;
-const BARE_LEVEL: usize = STRIKE + 7;
-const MIX: usize = STRIKE + 8;
+const ROOM: usize = STRIKE + 1;
+const STAGE: usize = STRIKE + 2;
+const AROUND: usize = STRIKE + 3;
+const BASS: usize = STRIKE + 4;
+const LEVEL: usize = STRIKE + 5;
+const BARE_LEVEL: usize = STRIKE + 6;
+const MIX: usize = STRIKE + 7;
 
 impl Recipe {
     /// The song as it is, but for the limiter.
@@ -148,7 +139,6 @@ impl Recipe {
         preamp: 0.,
         hp_tone: [0.0; CENTRES.len()],
         strike: 0.0,
-        contrast: 0.0,
         room: 0.0,
         stage: 0.0,
         around: 0.0,
@@ -174,7 +164,6 @@ impl Recipe {
         }
         numbers[STRIKE..].copy_from_slice(&[
             self.strike,
-            self.contrast,
             self.room,
             self.stage,
             self.around,
@@ -204,25 +193,14 @@ impl Recipe {
                 },
             }
         });
-        let [
-            strike,
-            contrast,
-            room,
-            stage,
-            around,
-            bass,
-            level,
-            bare_level,
-            mix,
-            glide,
-        ] = std::array::from_fn(|i| numbers[STRIKE + i]);
+        let [strike, room, stage, around, bass, level, bare_level, mix, glide] =
+            std::array::from_fn(|i| numbers[STRIKE + i]);
         Recipe {
             tone,
             hp_tone,
             bands,
             preamp: numbers[PREAMP],
             strike,
-            contrast,
             room,
             stage,
             around,
@@ -474,9 +452,8 @@ impl Lift {
     }
 }
 
-/// How suddenly one band gets louder, how dense its sustain is, and how quiet
-/// it is for this song: its level now against those before, in decibels, so
-/// that quiet and loud music are treated alike.
+/// How suddenly one band gets louder: its level now against those before, in
+/// decibels, so that quiet and loud music are treated alike.
 #[derive(Clone, Copy, Default)]
 struct Rise {
     /// The loudest of the last milliseconds. In the bass that spans half a wave,
@@ -485,15 +462,8 @@ struct Rise {
     now: f64,
     before: f64,
     elapsed: usize,
-    /// Its level over the last quarter of a second, and over the last seconds.
-    lately: f64,
-    usual: f64,
     /// What the last strike is still lifted by.
     lift: f64,
-    /// Two envelopes of recent multi-band hits: `hit_slow - hit_fast` isolates
-    /// the post-attack sustain tail so hits pop without touching steady notes.
-    hit_fast: f64,
-    hit_slow: f64,
     gains: [f64; Rise::EASE.len()],
 }
 
@@ -521,37 +491,19 @@ impl Rise {
         };
         toward(&mut self.now, 0.7, 0.03);
         toward(&mut self.before, follow, follow);
-        toward(&mut self.lately, 0.004, 0.004);
-        toward(&mut self.usual, 0.0005, 0.0005);
         decibels(self.now.max(1e-10)) - decibels(self.before.max(1e-10))
     }
 
-    /// The gain in decibels: strike lift and peak-safe sustain contrast.
-    /// It moves no faster than one hears as loudness: any faster
-    /// would sound rough.
-    fn gain(&mut self, strike: f64, hit: f64, band: usize, contrast: f64, headroom: f64) -> f64 {
+    /// The gain in decibels. It moves no faster than one hears as loudness, since
+    /// anything faster would sound rough.
+    fn gain(&mut self, strike: f64, band: usize, headroom: f64) -> f64 {
         // Ease into the boost ceiling so the sharpest hits leave room
         // for the headphone filters before reaching the limiter.
         let limit = STRIKE_MOST[band];
         let lift = limit * (strike.max(0.) / limit).tanh();
         self.lift = lift.min(headroom).max(self.lift * (-1.0 / STRIKE_LASTS).exp());
-        let quiet = decibels(self.usual) - decibels(self.lately);
-        // What is far below the music is its end, or noise.
-        let is_music = ((36.0 - quiet) / 12.0).clamp(0.0, 1.0);
-        // Peak-safe micro-contrast: `hit_slow - hit_fast` is 0 on steady notes
-        // and during the initial ~35 ms of a hit, then dips gently in the
-        // post-attack sustain tail (~40..200 ms) so drums breathe on hot masters
-        // without raising true peak or modulating steady tones.
-        let follow = |env: &mut f64, up: f64, down: f64| {
-            *env += (hit - *env) * if hit > *env { up } else { down };
-        };
-        follow(&mut self.hit_fast, 0.35, 0.025);
-        follow(&mut self.hit_slow, 0.12, 0.006);
-        let tail = ((self.hit_slow - self.hit_fast) * 2.2).clamp(0.0, 1.0);
-        let pocket = -contrast * tail * CONTRAST_MOST[band] * is_music;
-
         self.gains.rotate_right(1);
-        self.gains[0] = self.lift + pocket;
+        self.gains[0] = self.lift;
         self.gains
             .iter()
             .zip(Self::EASE)
@@ -1020,7 +972,7 @@ impl Chain {
         if self.gliding {
             self.advance_recipe();
         }
-        let [strike, contrast] = [STRIKE, CONTRAST].map(|at| self.values[at].now);
+        let strike = self.values[STRIKE].now;
 
         let powers = std::mem::take(&mut self.powers).map(|power| power / self.millisecond as f64);
         let rises: [f64; 3] = std::array::from_fn(|band| self.rises[band].hear(powers[band], band));
@@ -1029,13 +981,12 @@ impl Chain {
         let [a, b, c] = rises;
         let second = a.min(b).max(a.max(b).min(c));
         let hit = ((second - STRIKE_FROM) / 2.8).clamp(0.0, 1.0);
-        let pulse = ((second - CONTRAST_FROM) / 2.4).clamp(0.0, 1.0);
         // Preserve the attack of a hit that already fills the available
         // range. Adding gain here only forces the limiter to take it back.
         let headroom = (-decibels((self.peak / CEILING).powi(2))).max(0.);
         self.peak *= (-1. / STRIKE_LASTS).exp();
         for band in 0..3 {
-            let gain = factor(self.rises[band].gain(strike * hit * rises[band], pulse, band, contrast, headroom));
+            let gain = factor(self.rises[band].gain(strike * hit * rises[band], band, headroom));
             let (now, step) = &mut self.gains[band];
             *step = (gain - *now) / self.millisecond as f64;
         }
@@ -1123,14 +1074,13 @@ mod tests {
                 RATE,
                 Recipe {
                     strike: 1.,
-                    contrast: 1.,
                     ..Recipe::PLAIN
                 },
             );
             for (i, v) in tone(440., size, 0.1).enumerate() {
                 let v = v * (i as f64 / 2400.).min(1.);
                 chain.pass([v; 2]);
-                assert!(chain.rises.iter().all(|r| r.lift == 0. && r.hit_fast == 0.));
+                assert!(chain.rises.iter().all(|r| r.lift == 0.));
             }
         }
     }
@@ -1291,7 +1241,6 @@ mod tests {
             tone: [3.0, -2.0, 1.0, 0.0, 2.0, -1.0, 0.0, 2.0, -1.5, 3.0, -3.0, 2.0, 1.0, 4.0],
             hp_tone: [-4.0, -3.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, -2.0, 0.0, 1.0],
             strike: 1.0,
-            contrast: 0.7,
             stage: 0.7,
             around: 0.2,
             bass: 1.5,
@@ -1338,7 +1287,6 @@ mod tests {
         };
         let recipe = Recipe {
             strike: 1.0,
-            contrast: 1.0,
             ..Recipe::PLAIN
         };
         let mut chains = [recipe, Recipe::PLAIN].map(|recipe| Chain::new(RATE, recipe));
@@ -1541,43 +1489,6 @@ mod tests {
         assert!(measure_side_delta(60.0) < -3.0, "sub-bass side must be anchored");
         assert!(measure_side_delta(1500.0) > 1.5, "1.5 kHz side space must open");
         assert!(measure_side_delta(9000.0) > 2.5, "9 kHz side air must be lifted");
-    }
-
-    #[test]
-    fn contrast_breathes_sustain_tail_without_raising_peak() {
-        let recipe = Recipe {
-            contrast: 1.0,
-            ..Recipe::PLAIN
-        };
-        let mut c = Chain::new(RATE, recipe);
-        let mut p = Chain::new(RATE, Recipe::PLAIN);
-        let (mut peak_t, mut peak_p) = (0.0f64, 0.0f64);
-        let (mut tail_t, mut tail_p) = (0.0f64, 0.0f64);
-        // Quiet lead-in, then a sudden broadband hit at 0.5 s that sustains.
-        for i in 0..48_000 {
-            let amp = if i < 24_000 { 0.04 } else { 0.45 };
-            let v = amp
-                * ((TAU * 90.0 * i as f64 / RATE).sin()
-                    + (TAU * 900.0 * i as f64 / RATE).sin()
-                    + (TAU * 4200.0 * i as f64 / RATE).sin())
-                / 3.0;
-            let t = c.pass([v, v])[0];
-            let b = p.pass([v, v])[0];
-            if (24_000..26_000).contains(&i) {
-                peak_t = peak_t.max(t.abs());
-                peak_p = peak_p.max(b.abs());
-            }
-            if (27_000..31_000).contains(&i) {
-                tail_t += t * t;
-                tail_p += b * b;
-            }
-        }
-        assert!(peak_t <= peak_p * 1.005, "contrast raised peak: {peak_t} > {peak_p}");
-        assert!(
-            decibels(tail_t / tail_p) < -0.3,
-            "sustain tail not breathed: {:.2} dB",
-            decibels(tail_t / tail_p)
-        );
     }
 
     #[test]

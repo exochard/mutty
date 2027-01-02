@@ -31,9 +31,8 @@ const MAX_SHAVE_999: f64 = 2.5;
 const MAX_SHAVE_PEAK: f64 = 5.5;
 
 /// Decibels between the loudness of a song and its highest peak. Below the
-/// first, a master is compressed hard enough that peak-safe sustain contrast
-/// works better than positive transient boost; above the second, positive
-/// transient lift has ample headroom.
+/// first, a master is pressed too hard to lift its hits; above the second they
+/// have all the room they need.
 const CREST: [f64; 2] = [7.5, 13.5];
 
 /// The balance is looked at in steps of a sixth of an octave.
@@ -397,8 +396,6 @@ impl Measure {
     /// Stage 1 (universal musical refinement) + Stage 2 (hardware calibration),
     /// prior to level matching.
     fn treatment(&self, taste: &Taste) -> Recipe {
-        let balance = self.balance();
-        let like = likeness(&balance);
         let strength = taste.strength;
         let one_sided = self.one_sided();
         let width = self.width();
@@ -425,10 +422,8 @@ impl Measure {
         // the opening between it and the stage instead of stacking both.
         let stage = 0.5 * stereo_present * not_too_wide * (1. - room.max(0.)) * strength;
 
-        // Open tracks get crisp positive transient punch (`strike`); dense/hot
-        // masters combine gentle strike with peak-safe sustain breathing (`contrast`).
+        // Only hits with room above them are lifted.
         let strike = 0.65 * space * strength;
-        let contrast = (1.0 - space * 0.75) * 0.90 * like * strength;
 
         let mut recipe = Recipe::PLAIN;
         if let Some(hp) = &taste.headphones {
@@ -459,7 +454,6 @@ impl Measure {
         Recipe {
             tone,
             strike: strike as f32,
-            contrast: contrast as f32,
             room: (room * strength) as f32,
             stage: stage as f32,
             ..recipe
@@ -1017,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn open_drums_get_strike_and_pressed_masters_get_contrast() {
+    fn only_open_drums_are_struck() {
         let open = |t: f64| {
             let beat = (t / std::f64::consts::TAU * 2.0).fract();
             song(t).map(|v| v * 0.1 + (90.0 * t).sin() * (-beat * 30.0).exp() * 0.8)
@@ -1026,7 +1020,6 @@ mod tests {
         let pressed_r = recipe_of(pressed);
         assert!(open_r.strike > 0.2, "{open_r:?}");
         assert_eq!(pressed_r.strike, 0.0);
-        assert!(pressed_r.contrast > 0.1, "{pressed_r:?}");
     }
 
     #[test]
